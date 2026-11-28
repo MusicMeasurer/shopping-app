@@ -49,15 +49,26 @@ test('temporary indicator preview preserves static artwork and isolates animatio
   const preview = page.getByRole('group', { name: 'Предварительный просмотр индикаторов' })
   await expect(preview).toBeVisible()
   const icons = preview.locator('svg.sync-preview-icon')
-  await expect(icons).toHaveCount(4)
+  await expect(icons).toHaveCount(5)
   expect(await icons.evaluateAll(nodes => nodes.map(node => [
     node.getAttribute('data-state'), getComputedStyle(node).animationName, getComputedStyle(node).animationDuration,
   ]))).toEqual([
     ['waiting', 'sync-preview-wait', '2s'],
     ['running', 'sync-preview-spin', '1.8s'],
+    ['conflict', 'sync-live-conflict', '3s'],
     ['error', 'sync-preview-error', '3s'],
     ['success', 'sync-preview-success', '7s'],
   ])
+  const conflict = preview.locator('svg[data-state="conflict"]')
+  const error = preview.locator('svg[data-state="error"]')
+  expect(await conflict.locator('path').getAttribute('d')).not.toBe(await error.locator('path').getAttribute('d'))
+  expect(await conflict.evaluate(node => getComputedStyle(node).color)).toBe(await error.evaluate(node => getComputedStyle(node).color))
+  const pulseOffsets = await conflict.evaluate(node => {
+    const animation = node.getAnimations()[0]
+    const effect = animation?.effect as KeyframeEffect | null
+    return effect?.getKeyframes().filter(frame => Number(frame.opacity) === .3).map(frame => frame.computedOffset)
+  })
+  expect(pulseOffsets).toEqual([.1,.3,.5])
   const running = preview.locator('svg[data-state="running"]')
   const geometry = await running.locator('path').evaluateAll(nodes => nodes.map(node => node.getAttribute('d')))
   expect(geometry).toEqual([
