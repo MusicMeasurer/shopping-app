@@ -11,6 +11,9 @@ export interface SyncWork {
   itemChange?: { operationId: string; before?: Item; after: Item; addition: boolean; deletion?: boolean; cancelling: boolean; canCancel: boolean; editable?: boolean }
   kind: SyncWorkKind
   listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'create'
+  completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
+  /** True only when the durable request has no prepared server intent. */
+  canCancelList?: boolean
   /** Feed transport can carry either entity; retry still uses kind. */
   scope?: SyncScope
   phase: 'waiting' | 'running' | 'error'

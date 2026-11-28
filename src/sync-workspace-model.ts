@@ -73,12 +73,21 @@ export function projectSyncWork(work: readonly SyncWork[], listName: (id: string
     if (row.phase === 'error' && canRetry) actions.push({id:'retry',label:'Повторить синхронизацию',disabled:!online})
     if (change && !change.cancelling && (row.phase === 'waiting' || row.phase === 'error'))
       actions.push({id:'cancel-item',label:change.deletion?'Отменить удаление':'Отменить изменения',disabled:!change.canCancel || locked(change.after.listId)})
-    return {id:row.id,listIds:row.listIds,itemIds:row.itemIds,state:row.phase,counted:row.kind!=='feed',
+    return {id:row.id,listIds:row.listIds,itemIds:row.itemIds ?? row.completionItems?.map(item=>item.id),state:row.phase,counted:row.kind!=='feed',
       title:change?.after.name ?? (row.listAction ? workTitles[row.listAction] : row.itemIds?.map(itemName).filter(Boolean).join(', ') || (row.kind==='feed'?'Обновление данных':row.kind==='items'?'Изменение товара':'Изменение списка')),
       context:row.listIds.map(id=>listName(id) ?? 'Скрытый или недоступный список').join(' → '),
       description:change?.cancelling?'Отмена ожидает подтверждения сервера.':row.phase==='error'?'Результат не подтверждён.':row.phase==='running'?'Выполняется синхронизация.':'Ожидает синхронизации.',
       details:change ? [{label:'Последнее подтверждённое состояние',value:change.addition?'Товара ранее не было':change.before?formatItem(change.before):'Нет подтверждённого снимка'},
         {label:'Текущее состояние',value:change.deletion?'Товар ожидает подтверждения удаления':formatItem(change.after)}] : undefined,
+      children:row.completionItems?.map(item=>({id:item.id,title:item.name??itemName(item.id)??'Товар',status:item.archive===undefined?'Ожидает завершения':item.archive?'Ожидает архивирования':'Ожидает удаления без архива'})),
       actions}
   })
+}
+
+export type PendingItemIntent = 'delete' | 'archive' | 'complete'
+export function completionItemIntents(work: readonly SyncWork[]): Map<string,PendingItemIntent> {
+  const result = new Map<string,PendingItemIntent>()
+  for (const row of work) for (const item of row.completionItems ?? [])
+    result.set(item.id,item.archive===undefined?'complete':item.archive?'archive':'delete')
+  return result
 }

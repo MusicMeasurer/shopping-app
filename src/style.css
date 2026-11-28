@@ -568,3 +568,11 @@ nav .list-conflict-marker{
 .shopping-e4 .item-pending-delete .item{cursor:default}
 .shopping-e4 .item-pending-delete .pending-delete-mark{display:grid;place-items:center;flex:0 0 24px;width:24px;color:#d64545;font-style:italic;font-weight:750;font-size:23px;line-height:1;text-decoration:none}
 .shopping-e4 .item-pending-delete .pending-delete-text{text-decoration-line:line-through;text-decoration-style:double;text-decoration-color:#d64545;text-decoration-thickness:1.5px}
+
+/* Pending list and item intents are display-only. */
+.list-intent-mark{display:grid;place-items:center;pointer-events:none;color:#b24b36;font-weight:700}
+.list-toolbar .list-intent-mark{width:34px;height:38px;min-width:34px;border-radius:9px;background:#eef3eb}
+@media(max-width:380px){.list-toolbar .list-intent-mark{width:30px;min-width:30px;height:36px}}
+.shopping-e4 .item-pending-complete .item{cursor:default}
+.pending-complete-mark{display:grid;place-items:center;flex:0 0 24px;color:#846a26;font-size:23px}
+.pending-complete-text{text-decoration:line-through;text-decoration-color:#846a26}

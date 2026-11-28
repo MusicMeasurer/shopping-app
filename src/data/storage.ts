@@ -537,8 +537,26 @@ export function createStorage(name = 'shopping-app') {
         if (merge) add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', false, undefined, undefined, 'merge')
       }
       const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
-      for (const row of requests) add(row.operationId, [row.localListId], 'lists', false, undefined, undefined, completionAction(row.mode))
-      for (const { intent } of completions) add(intent.operationId, [intent.localListId], 'lists', false, undefined, undefined, completionAction(intent.mode))
+      for (const row of requests) {
+        add(row.operationId, [row.localListId], 'lists', false, undefined, undefined, completionAction(row.mode))
+        const work = rows.get(row.operationId)
+        if (work) {
+          work.completionItems = (JSON.parse(row.items) as CompletionItems)
+            .filter(([, , purchased]) => row.mode !== 'archive_purchased' || purchased)
+            .map(([id,name,purchased]) => ({ id,name,archive:row.mode==='all_purchased' ||
+              ((row.mode==='marked_only'||row.mode==='archive_purchased')&&purchased) }))
+          work.canCancelList = !completions.some(({intent})=>intent.operationId===row.operationId)
+        }
+      }
+      for (const { intent } of completions) {
+        if (!rows.has(intent.operationId)) add(intent.operationId, [intent.localListId], 'lists', false, undefined, undefined, completionAction(intent.mode))
+        const work = rows.get(intent.operationId)
+        if (work) {
+          work.completionItems ??= intent.itemIds.map(id=>({id,archive:intent.mode==='marked_only'?undefined:
+            intent.mode==='all_purchased'||intent.mode==='archive_purchased'}))
+          work.canCancelList = false
+        }
+      }
       for (const change of feed?.deferred ?? []) add('deferred:' + change.entity + ':' +
         (change.entity === 'list' ? change.listId : change.itemId), [local.get(change.listId) ?? change.listId], 'feed', false, change.entity === 'list' ? 'lists' : 'items')
       return [...rows.values()]

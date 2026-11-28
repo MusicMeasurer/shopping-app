@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SyncIndicator } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, type SyncRow } from './sync-workspace-model'
+import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, completionItemIntents, type SyncRow } from './sync-workspace-model'
 const rows: SyncRow[] = [
   { id:'waiting', listIds:['b'], itemIds:['y'], state:'waiting', counted:true, title:'Ожидание', description:'Товар ожидает' },
   { id:'error', listIds:['a'], state:'error', counted:false, title:'Ошибка', description:'Ошибка обмена' },
@@ -64,4 +64,14 @@ describe('unified sync workspace presentation', () => {
   expect(syncOperationCount(rows)).toBe(1)
   expect(rows[0]).toMatchObject({title:'Объединение списков',listIds:['a','b']})
   expect(rows[1]).toMatchObject({context:'Скрытый или недоступный список',counted:false,actions:[{id:'retry',disabled:true}]})
+})
+
+it('projects archived and deleted children without counting them as operations', () => {
+  const work = [{id:'completion',kind:'lists' as const,listIds:['l'],phase:'waiting' as const,listAction:'complete' as const,completionItems:[{id:'a',name:'A',archive:true},{id:'b',name:'B',archive:false},{id:'c'}]}]
+  expect([...completionItemIntents(work)]).toEqual([['a','archive'],['b','delete'],['c','complete']])
+  const projected = projectSyncWork(work,id=>id,id=>id,item=>item.name,false,false,()=>true)
+  expect(syncOperationCount(projected)).toBe(1)
+  expect(projected[0].itemIds).toEqual(['a','b','c'])
+  expect(projected[0].children?.map(child=>child.status)).toEqual(['Ожидает архивирования','Ожидает удаления без архива','Ожидает завершения'])
+  expect(firstSyncTarget(projected,{itemId:'b'})).toBe('completion')
 })

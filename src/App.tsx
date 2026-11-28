@@ -20,7 +20,7 @@ import { WorkspaceViewport } from './WorkspaceViewport'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
 import { SyncIndicator, SyncIndicatorIcon, syncIndicatorLabels, type DisplaySyncIndicatorState } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { projectSyncWork, syncOperationCount, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
+import { projectSyncWork, syncOperationCount, completionItemIntents, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
 import { useListSyncIndicators } from './hooks/useListSyncIndicators'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef, type FormEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
@@ -439,6 +439,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [contentSize, setContentSize] = useState<'large' | 'standard'>(() => {
     try { return localStorage.getItem('shopping-content-size') === 'standard' ? 'standard' : 'large' } catch { return 'large' }
   })
+  const [showPendingElements, setShowPendingElements] = useState(() => { try { return localStorage.getItem('shopping-show-pending-elements') === 'true' } catch { return false } })
+  const [draftShowPending, setDraftShowPending] = useState(showPendingElements)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsKeyboardFocus, setSettingsKeyboardFocus] = useState(false)
   const [draftCardSize, setDraftCardSize] = useState(cardSize)
@@ -447,6 +449,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     setSettingsKeyboardFocus(fromKeyboard)
     setDraftCardSize(cardSize)
     setDraftContentSize(contentSize)
+    setDraftShowPending(showPendingElements)
     setSettingsOpen(true)
   }
   function chooseCardSize(value: 'large' | 'standard') {
@@ -690,9 +693,38 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if(dx<0&&!showArchive){openArchive();setMenuTarget(null)}
     if(dx>0&&showArchive)setShowArchive(false)
   }
+  const [itemConflicts, setItemConflicts] = useState<ItemDeletionConflict[]>([])
+  const [conflictsRead, setConflictsRead] = useState<number>()
+  const [syncEntry, setSyncEntry] = useState<SyncEntry>()
+  const lastSyncRequest = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (syncRequest !== undefined && lastSyncRequest.current !== syncRequest) {
+      lastSyncRequest.current = syncRequest
+      setSyncEntry({})
+    }
+  },[syncRequest])
+  const [conflictId, setConflictId] = useState<string>()
+  const [resolvingConflict, setResolvingConflict] = useState(false)
+  const [conflictError, setConflictError] = useState('')
+  useEffect(() => {
+    let active = true
+    if (accountId !== null) void storage.readItemDeletionConflicts(accountId).then(rows => {
+      if (active) { setItemConflicts(rows); setConflictsRead(refreshRevision) }
+    }).catch(() => {})
+    return () => { active = false }
+  }, [storage, accountId, refreshRevision])
+  const listConflicts = itemConflicts.filter(conflict => conflict.localListId === active)
+  const selectedConflict = listConflicts.find(conflict => conflict.operationId === conflictId)
+  const syncView = useListSyncIndicators(storage, accountId, refreshRevision, draftRevision, itemConflicts.map(row => row.localListId))
+  const cardSync = syncView.lists
   const mergedSources = new Set(queuedMerges.map(row => row.source.localListId))
   const mergedLists = new Set(queuedMerges.flatMap(row => [row.source.localListId, row.target.localListId]))
   const pendingCompletions = new Map((localCompletions ?? []).map(row => [row.localListId, row]))
+  function listIntent(id: ListId) {
+    const queued = pendingCompletions.get(id) ?? listOperations.find(row=>row.localListId===id && (row.phase!=='error'||!!row.retry))
+    if (queued) return queued.mode==='delete_list'?'delete':queued.mode==='archive_purchased'?'archive_purchased':'complete'
+    return syncView.inventory.find(row=>row.listIds.includes(id) && (row.listAction==='delete'||row.listAction==='complete'||row.listAction==='archive_purchased'||row.listAction==='merge'))?.listAction
+  }
   const semanticEnabled = workspaceSemanticFeedEnabled && accountId !== null
   const semanticListSignature = JSON.stringify(accountCloudLists.map(row => [row.id, cloudBoundLists[row.id]]))
   const lastLiveViewport = useRef({ x: 0, y: 0, rail: 0 })
@@ -729,8 +761,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const visibleLists = (accountId === null && localLists !== null ? localLists : (accountId !== null ? [...accountCloudLists.map(row => ({ ...row, symbol: accountSymbols[row.id] ?? defaultListSymbol })), ...drafts] : lists.map(row => ({ ...row, kind: 'permanent' as const })))).filter(row => {
     if (lostListIds.has(cloudBoundLists[row.id] ?? row.id)) return false
     if (localCopy && mergedSources.has(row.id)) return false
-    const queued = pendingCompletions.get(row.id)
-    return !queued || (queued.mode !== 'delete_list' && (row.kind !== 'oneoff' || queued.mode === 'archive_purchased'))
+    const intent = listIntent(row.id)
+    return showPendingElements || (intent !== 'delete' && !(row.kind === 'oneoff' && intent === 'complete'))
   })
   useEffect(() => {
     if (!semanticEnabled || !accountId || semanticRunning.current) return
@@ -815,33 +847,11 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const timer = window.setTimeout(() => setWriteNotice(''), 5000)
     return () => window.clearTimeout(timer)
   }, [shopping.writeError])
-  const hiddenCompletionItems = new Set((localCompletions ?? []).flatMap(row => row.hiddenItemIds))
+  const completionIntents = completionItemIntents(syncView.inventory)
+  for (const row of localCompletions ?? []) for (const id of row.hiddenItemIds) if (!completionIntents.has(id)) completionIntents.set(id,row.mode==='archive_purchased'?'archive':row.mode==='delete_list'?'delete':'complete')
+  const hiddenCompletionItems = new Set(completionIntents.keys())
   const visibleItems = shopping.items.filter(item => !hiddenCompletionItems.has(item.id) && (!localCopy || !mergedLists.has(item.listId)))
   if (localCopy) for (const merge of queuedMerges) visibleItems.push(...merge.result)
-  const [itemConflicts, setItemConflicts] = useState<ItemDeletionConflict[]>([])
-  const [conflictsRead, setConflictsRead] = useState<number>()
-  const [syncEntry, setSyncEntry] = useState<SyncEntry>()
-  const lastSyncRequest = useRef<number | undefined>(undefined)
-  useEffect(() => {
-    if (syncRequest !== undefined && lastSyncRequest.current !== syncRequest) {
-      lastSyncRequest.current = syncRequest
-      setSyncEntry({})
-    }
-  },[syncRequest])
-  const [conflictId, setConflictId] = useState<string>()
-  const [resolvingConflict, setResolvingConflict] = useState(false)
-  const [conflictError, setConflictError] = useState('')
-  useEffect(() => {
-    let active = true
-    if (accountId !== null) void storage.readItemDeletionConflicts(accountId).then(rows => {
-      if (active) { setItemConflicts(rows); setConflictsRead(refreshRevision) }
-    }).catch(() => {})
-    return () => { active = false }
-  }, [storage, accountId, refreshRevision])
-  const listConflicts = itemConflicts.filter(conflict => conflict.localListId === active)
-  const selectedConflict = listConflicts.find(conflict => conflict.operationId === conflictId)
-  const syncView = useListSyncIndicators(storage, accountId, refreshRevision, draftRevision, itemConflicts.map(row => row.localListId))
-  const cardSync = syncView.lists
   const [syncItemId, setSyncItemId] = useState<string>()
   const [itemCancellationBusy, setItemCancellationBusy] = useState(false)
   const [itemCancellationError, setItemCancellationError] = useState('')
@@ -920,7 +930,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     return state && state !== 'success' ? [change.after] : []
   })
   const pendingDeletionIds = new Set(pendingDeletionItems.map(item => item.id))
-  const rows = sortShoppingItems([...visibleItems, ...pendingDeletionItems].filter(item => item.listId === active && !hiddenIds.has(item.id) &&
+  const pendingCompletionItems = shopping.items.filter(item=>completionIntents.has(item.id)&&!pendingDeletionIds.has(item.id)&&!visibleItems.some(value=>value.id===item.id))
+  const rows = sortShoppingItems([...visibleItems, ...(showPendingElements ? [...pendingDeletionItems,...pendingCompletionItems] : [])].filter(item => item.listId === active && !hiddenIds.has(item.id) &&
     (!semanticEnabled || visibleLists.some(row => row.id === active)) &&
     (!semanticEnabled || item.id !== (semanticPresented?.origin.itemId ?? semanticPending?.origin.itemId))), sort)
   const [deleteListId, setDeleteListId] = useState<ListId | null>(null)
@@ -966,10 +977,15 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const id=operation.operationId ?? [...workspaceRows.values()].find(row=>row.listIds.includes(operation.localListId) && syncView.inventory.some(work=>work.id===row.id && (work.listAction==='delete'||work.listAction==='complete'||work.listAction==='archive_purchased')))?.id ?? 'list-status:'+operation.localListId
     const previous=workspaceRows.get(id)
     if (previous?.state==='conflict') continue
-    workspaceRows.set(id,{id,listIds:[operation.localListId],state:operation.phase==='queued'?'waiting':operation.phase,counted:previous?.counted ?? !!operation.operationId,
+    workspaceRows.set(id,{...previous,id,listIds:[operation.localListId],state:operation.phase==='queued'?'waiting':operation.phase,counted:previous?.counted ?? !!operation.operationId,
       title:previous?.title ?? (operation.mode==='delete_list'?'Удаление списка':operation.mode==='archive_purchased'?'Завершение покупок':'Завершение списка'),context:operation.name,
       description:operation.message ?? previous?.description ?? 'Ожидает подтверждения.',actions:[...(operation.retry?[{id:'retry-list',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]),
       ...(operation.dismiss?[{id:'dismiss-list',label:operation.retry||operation.phase==='queued'?'Отменить операцию':'Закрыть'}]:[])]})
+  }
+  for (const work of syncView.inventory) {
+    const row = workspaceRows.get(work.id)
+    if (localCopy && work.canCancelList && row && row.state!=='running')
+      workspaceRows.set(work.id,{...row,actions:[...(row.actions??[]),{id:'cancel-list',label:'Отменить операцию'}]})
   }
   if (completionError||cloudListError||(profileSyncState==='error' && ![...workspaceRows.values()].some(row=>row.state==='error')))
     workspaceRows.set('account-error',{id:'account-error',listIds:[],state:'error',counted:false,title:'Ошибка обмена',description:completionError||cloudListError||'Не удалось подтвердить синхронизацию профиля.',actions:onRetryAccountSync?[{id:'retry-account',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]})
@@ -992,6 +1008,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         setItemConflicts(latest); throw new Error('Conflict changed')
       }
       await onResolveItemDeletion(current,actionId==='keep-item'); return
+    }
+    if(actionId==='cancel-list' && localCopy && work?.canCancelList && accountId) {
+      const request=(await storage.readAccountCompletionRequests(accountId)).find(value=>value.operationId===rowId)
+      if(!request||!await storage.cancelUnsentAccountCompletion(request)) throw new Error('Operation already started')
+      storage.listSyncLedger.discard(accountId,rowId,[])
+      await shopping.refresh(); onQueued?.(); return
     }
     if(actionId==='cancel-item' && work?.itemChange && accountId) {
       const change=work.itemChange, id=change.after.id
@@ -1304,6 +1326,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   const openIndicator = list ? listIndicator(list) : undefined
   function menuTrigger(row: (typeof visibleLists)[number], source: 'card' | 'heading') {
+    const intent = listIntent(row.id)
+    if (intent==='delete'||intent==='complete'||intent==='archive_purchased'||intent==='merge')
+      return <span className="menu-trigger list-intent-mark" role="img" aria-label={intent==='delete'?'Удаление списка ожидает подтверждения':intent==='merge'?'Объединение списков ожидает подтверждения':'Завершение списка ожидает подтверждения'}>{intent==='delete'?'X':intent==='merge'?'⇄':'▣'}</span>
     return <button type="button" className="menu-trigger"
       aria-label={source === 'heading' ? 'Действия со списком' : `Действия со списком «${row.name}»`}
       aria-expanded={menuTarget?.id === row.id && menuTarget.source === source} aria-haspopup="menu"
@@ -1368,15 +1393,18 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         <label><input type="radio" name="content-size" checked={draftContentSize === 'standard'} onChange={() => setDraftContentSize('standard')}/> Стандартный</label>
         <label><input type="radio" name="content-size" checked={draftContentSize === 'large'} onChange={() => setDraftContentSize('large')}/> Крупный</label>
       </fieldset>
+      <label><input type="checkbox" checked={draftShowPending} onChange={event=>setDraftShowPending(event.target.checked)}/> Отображать удаляемые/завершенные элементы до синхронизации</label>
       <button type="button" onClick={() => { setSettingsOpen(false); onOpenProfileMenu() }}>Настройка профиля</button>
       {syncDiagnosticsEnabled && <SyncDiagnosticsControl />}
       <div className="dialog-buttons">
         <button type="button" onClick={() => setSettingsOpen(false)}>
-          {draftCardSize === cardSize && draftContentSize === contentSize ? 'Закрыть' : 'Отмена'}
+          {draftCardSize === cardSize && draftContentSize === contentSize && draftShowPending === showPendingElements ? 'Закрыть' : 'Отмена'}
         </button>
-        <button type="button" disabled={draftCardSize === cardSize && draftContentSize === contentSize} onClick={() => {
+        <button type="button" disabled={draftCardSize === cardSize && draftContentSize === contentSize && draftShowPending === showPendingElements} onClick={() => {
           chooseCardSize(draftCardSize)
           chooseContentSize(draftContentSize)
+          setShowPendingElements(draftShowPending)
+          try { localStorage.setItem('shopping-show-pending-elements',String(draftShowPending)) } catch { /* storage disabled */ }
           setSettingsOpen(false)
         }}>Сохранить</button>
       </div>
@@ -1641,12 +1669,15 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       {syncView.cancellationNotice && accountId && <p role="status">{syncView.cancellationNotice}
         <button type="button" onClick={() => storage.listSyncLedger.dismissCancellationNotice(accountId)}>Понятно</button></p>}
       {shopping.loading ? <p role="status">Загружаем покупки…</p> : rows.length === 0 ? (listConflicts.length || activeNameConflicts.length ? null : <div className="empty"><h3>Здесь начинается ваш список</h3><p>Добавьте первый товар в поле выше.</p></div>) : <ul>{rows.map(item => {
-        const sync = syncView.items.get(item.id)
-        const deleting = pendingDeletionIds.has(item.id)
-        const disabled = deleting || shopping.busy || activeListLocked || itemSyncLocked(item, true)
+        const intent = completionIntents.get(item.id)
+        const sync = syncView.items.get(item.id) ?? (intent ? cardSync.get(item.listId) : undefined)
+        const deleting = pendingDeletionIds.has(item.id) || intent==='delete'
+        const completing = !deleting && !!intent
+        const disabled = deleting || completing || shopping.busy || activeListLocked || itemSyncLocked(item, true)
         const itemText = item.name + (item.quantity !== undefined || item.unit ? ` · ${[item.quantity, item.unit].filter(value => value !== undefined).join(' ')}` : '')
-        return <li key={item.id} data-item-id={item.id} className={deleting ? 'item-pending-delete' : item.purchased ? 'purchased' : ''}>
+        return <li key={item.id} data-item-id={item.id} className={deleting ? 'item-pending-delete' : completing ? 'item-pending-complete' : item.purchased ? 'purchased' : ''}>
           {deleting ? <div className="item"><span className="pending-delete-mark" role="img" aria-label="Удаление ожидает подтверждения">X</span><span className="pending-delete-text">{itemText}</span></div>
+            : completing ? <div className="item"><span className="pending-complete-mark" role="img" aria-label={intent==='archive'?'Архивирование ожидает подтверждения':'Завершение ожидает подтверждения'}>▣</span><span className="pending-complete-text">{itemText}</span></div>
             : <label className="item"><input type="checkbox" checked={item.purchased} disabled={disabled}
               onChange={() => { if (!disabled) void shopping.toggle(item) }}/><span>{itemText}</span></label>}
           <button type="button" aria-label={`Изменить ${item.name}`} disabled={disabled}
@@ -1658,7 +1689,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
                 onClick={() => { if (!disabled && !itemSyncLocked(item)) void shopping.remove(item.id) }}>×</button>}
         </li>
       })}</ul>}
-      {rows.some(item => !pendingDeletionIds.has(item.id)) && remaining === 0 && <p className="complete" role="status">Всё куплено. Можно завершить список!</p>}
+      {visibleItems.some(item => item.listId===active) && !activeListLocked && remaining === 0 && <p className="complete" role="status">Всё куплено. Можно завершить список!</p>}
     </section>}
     {!showArchive && syncItemId && <WorkspaceDialog className="e4-editor item-sync-dialog"
       label={selectedSyncState ? syncIndicatorLabels[selectedSyncState] : 'Состояние синхронизации'}
