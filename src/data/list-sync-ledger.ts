@@ -10,6 +10,7 @@ export interface SyncWork {
   itemIds?: readonly string[]
   itemChange?: { operationId: string; before?: Item; after: Item; addition: boolean; deletion?: boolean; cancelling: boolean; canCancel: boolean; editable?: boolean }
   kind: SyncWorkKind
+  listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'create'
   /** Feed transport can carry either entity; retry still uses kind. */
   scope?: SyncScope
   phase: 'waiting' | 'running' | 'error'
@@ -154,6 +155,24 @@ export class ListSyncLedger {
   }
   reset(account: string) {
     this.accounts.delete(account); this.successes.delete(account); this.listSuccesses.delete(account); this.itemSuccesses.delete(account); this.cancellationNotices.delete(account); this.settled.delete(account); this.retries.delete(account); this.changed()
+  }
+  /** Account inventory for the workspace: preserve durable snapshots, overlay live phase,
+   * and exclude settled operations even while the last IndexedDB read is stale. */
+  inventory(account: string, queued: readonly SyncWork[]): SyncWork[] {
+    const result = new Map<string, SyncWork>()
+    const active = this.accounts.get(account)
+    const settled = this.settled.get(account)
+    for (const row of queued) {
+      if (settled?.has(row.id)) continue
+      const live = active?.get(row.id)
+      result.set(row.id, { ...row, phase: row.phase === 'error' ? 'error' : live?.phase ?? row.phase })
+    }
+    for (const row of active?.values() ?? []) {
+      if (settled?.has(row.id) || result.has(row.id)) continue
+      const { durable: _durable, ...work } = row
+      result.set(row.id, work)
+    }
+    return [...result.values()]
   }
   /** Only a confirmed operation starts the five-second success window. No
    * account-wide transport status, timer, or empty poll creates a success. */

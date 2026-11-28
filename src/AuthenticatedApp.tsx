@@ -1421,7 +1421,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           if (attempted.has(request.operationId)) continue
           attempted.add(request.operationId)
           const { localListId, remoteListId, mode, operationId } = request
-          const status = { accountId, localListId, name: request.name, mode, fromLocalCopy: 'fromLocalCopy' in request && request.fromLocalCopy }
+          const status = { accountId, operationId, localListId, name: request.name, mode, fromLocalCopy: 'fromLocalCopy' in request && request.fromLocalCopy }
           setListOperation({ ...status, phase: 'running' })
           try {
             if (await verifiedAccountId(client) !== accountId || !stillActive()) throw new Error('Account changed')
@@ -1949,6 +1949,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       }} />}
     {client && offlineAccount && <p role="status">Локальный профиль: нет сети. Облако недоступно до повторной проверки аккаунта.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={!!offlineAccount} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
+      onRetryAccountSync={currentAccount && readyAccount === currentAccount ? retrySync : undefined}
       onRetryListSync={currentAccount && readyAccount === currentAccount ? (id, kinds, itemId) => void retryListSync(id, kinds, itemId) : undefined}
       onResolveItemName={client && currentAccount && readyAccount === currentAccount && syncOnline ? async decision => {
         const listId = decision.change.listId

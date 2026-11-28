@@ -506,9 +506,9 @@ export function createStorage(name = 'shopping-app') {
       const local = new Map(mappings.map(row => [row.remoteListId, row.localListId]))
       const known = new Map(versions.map(row => [row.itemId, row.remoteListId]))
       const rows = new Map<string, SyncWork>()
-      const add = (id: string, listIds: (string | undefined)[], kind: SyncWork['kind'], error = false, scope?: SyncWork['scope'], itemIds?: readonly string[]) => {
+      const add = (id: string, listIds: (string | undefined)[], kind: SyncWork['kind'], error = false, scope?: SyncWork['scope'], itemIds?: readonly string[], listAction?: SyncWork['listAction']) => {
         const ids = [...new Set(listIds.filter((v): v is string => !!v))]
-        if (ids.length) rows.set(id, { id, listIds: ids, kind, ...(scope ? { scope } : {}), ...(itemIds ? { itemIds } : {}), phase: error ? 'error' : 'waiting' })
+        if (ids.length) rows.set(id, { id, listIds: ids, kind, ...(scope ? { scope } : {}), ...(itemIds ? { itemIds } : {}), ...(listAction ? { listAction } : {}), phase: error ? 'error' : 'waiting' })
       }
       for (const row of operations) {
         const op = row.operation
@@ -529,15 +529,16 @@ export function createStorage(name = 'shopping-app') {
             canCancel: !row.deferred && !row.cancellationId }
         }
       }
-      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict)
+      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
       for (const row of mappings) {
         for (const change of row.pendingMetadata ?? []) add(change.operationId,
-          [change.localListId, change.targetId ? local.get(change.targetId) : undefined], 'lists')
+          [change.localListId, change.targetId ? local.get(change.targetId) : undefined], 'lists', false, undefined, undefined, change.change.action)
         const merge = row.pendingMerge
-        if (merge) add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists')
+        if (merge) add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', false, undefined, undefined, 'merge')
       }
-      for (const row of requests) add(row.operationId, [row.localListId], 'lists')
-      for (const { intent } of completions) add(intent.operationId, [intent.localListId], 'lists')
+      const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
+      for (const row of requests) add(row.operationId, [row.localListId], 'lists', false, undefined, undefined, completionAction(row.mode))
+      for (const { intent } of completions) add(intent.operationId, [intent.localListId], 'lists', false, undefined, undefined, completionAction(intent.mode))
       for (const change of feed?.deferred ?? []) add('deferred:' + change.entity + ':' +
         (change.entity === 'list' ? change.listId : change.itemId), [local.get(change.listId) ?? change.listId], 'feed', false, change.entity === 'list' ? 'lists' : 'items')
       return [...rows.values()]

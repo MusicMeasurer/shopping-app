@@ -172,3 +172,27 @@ describe('indicator receipt and retry edge cases', () => {
     await storage.close()
   })
 })
+
+ describe('unified workspace inventory', () => {
+  it('joins live and durable rows by ID, preserves snapshots, and retains independent errors', () => {
+    const ledger = new ListSyncLedger()
+    const item = createItem('L','Milk')
+    const row: SyncWork = { ...waiting('edit','L'), itemIds:[item.id], itemChange:{operationId:'edit',after:item,addition:true,cancelling:false,canCancel:true} }
+    ledger.begin('a','edit',['L'],'items')
+    ledger.begin('a','feed',['M'],'feed',false)
+    ledger.fail('a','feed')
+    expect(ledger.inventory('a',[row])).toEqual([{...row,phase:'running'}, {id:'feed',listIds:['M'],kind:'feed',scope:undefined,itemIds:undefined,phase:'error'}])
+    expect(ledger.inventory('b',[])).toEqual([])
+    ledger.confirm('a','edit',['L'])
+    expect(ledger.inventory('a',[row]).map(value=>value.id)).toEqual(['feed'])
+    ledger.clearFeedErrors('a','M')
+    expect(ledger.inventory('a',[row])).toEqual([])
+  })
+  it('preserves both affected lists and durable action identity', () => {
+    const ledger = new ListSyncLedger()
+    const row: SyncWork = {id:'merge',listIds:['L','M'],kind:'lists',phase:'waiting',listAction:'merge'}
+    ledger.begin('a','merge',['L','M'],'lists')
+    ledger.fail('a','merge')
+    expect(ledger.inventory('a',[row])).toEqual([{...row,phase:'error'}])
+  })
+})

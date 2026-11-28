@@ -28,7 +28,7 @@ export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy 
   }, [emptySuccess])
   useEffect(() => {
     let target: string | undefined
-    if (!initialized.current && readiness !== 'loading') {
+    if (!initialized.current && rows.length > 0) {
       initialized.current = true
       target = firstSyncTarget(rows, entry)
     } else if (expanded && !rows.some(row => row.id === expanded)) {

@@ -247,13 +247,14 @@ test('INC-A1: remote deletion against an offline edit exposes review, converges 
     await expect(page.locator('.profile-menu-trigger').getByText('Синхронизировано', { exact: false })).not.toBeVisible()
     // Conflict must survive deferral, and the saved offline quantity must still be visible in the decision.
     await conflict.click()
-    const review = page.getByRole('dialog', { name: 'Конфликт удаления' })
+    const review = page.getByRole('dialog', { name: 'Синхронизация', exact:true })
     await expect(review).toContainText('2 л')
-    await review.getByRole('button', { name: 'Позже', exact: true }).click()
+    await review.getByRole('button', { name: 'Назад', exact: true }).click()
     await expect(conflict).toBeVisible()
     await conflict.click()
     await review.getByRole('button', { name: 'Подтвердить удаление', exact: true }).click()
-    await expect(review).toHaveCount(0, { timeout: SERVER_WRITE_TIMEOUT })
+    await expect(review.getByText(itemName,{exact:true})).toHaveCount(0,{timeout:SERVER_WRITE_TIMEOUT})
+    if(await review.isVisible()) await review.getByRole('button',{name:'Назад',exact:true}).click()
     await expect(conflict).toHaveCount(0, { timeout: REMOTE_UPDATE_TIMEOUT })
     await page.getByRole('checkbox', { name: keepName + ' · 1 л', exact: true }).click()
     await expect.poll(() => lab.itemRows(id), { timeout: SERVER_WRITE_TIMEOUT }).toEqual([

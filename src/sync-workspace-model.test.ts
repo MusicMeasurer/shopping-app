@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SyncIndicator } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, type SyncRow } from './sync-workspace-model'
+import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, type SyncRow } from './sync-workspace-model'
 const rows: SyncRow[] = [
   { id:'waiting', listIds:['b'], itemIds:['y'], state:'waiting', counted:true, title:'Ожидание', description:'Товар ожидает' },
   { id:'error', listIds:['a'], state:'error', counted:false, title:'Ошибка', description:'Ошибка обмена' },
@@ -55,4 +55,13 @@ describe('unified sync workspace presentation', () => {
     expect(listCancellationAvailability('partial')).toBe('unavailable')
     expect(listCancellationAvailability('complete')).toBe('unavailable')
   })
+})
+
+ it('projects one parent per ID, retains hidden work and excludes feed from the count', () => {
+  const work = [{id:'m',listIds:['a','b'],kind:'lists',phase:'waiting',listAction:'merge'}, {id:'f',listIds:['missing'],kind:'feed',phase:'error'}] as const
+  const rows = projectSyncWork([...work,work[0]], id=>id==='a'?'A':undefined,()=>undefined,item=>item.name,false,true,()=>false)
+  expect(rows).toHaveLength(2)
+  expect(syncOperationCount(rows)).toBe(1)
+  expect(rows[0]).toMatchObject({title:'Объединение списков',listIds:['a','b']})
+  expect(rows[1]).toMatchObject({context:'Скрытый или недоступный список',counted:false,actions:[{id:'retry',disabled:true}]})
 })

@@ -1,4 +1,6 @@
 import type { DisplaySyncIndicatorState } from './SyncIndicator'
+import type { SyncWork } from './data/list-sync-ledger'
+import type { Item } from './domain/shopping'
 
 // A projection of the account-scoped ledger, not a second operation store.
 export type SyncRowState = Exclude<DisplaySyncIndicatorState, 'success'>
@@ -59,4 +61,24 @@ export function listCancellationAvailability(state: 'unsent' | 'unknown' | 'conf
   if (state === 'unsent' || state === 'confirmed_zero') return 'available'
   if (state === 'unknown') return 'verify'
   return 'unavailable'
+}
+
+const workTitles: Record<NonNullable<SyncWork['listAction']>, string> = {delete:'Удаление списка',complete:'Завершение списка',archive_purchased:'Завершение покупок',merge:'Объединение списков',rename:'Переименование списка',kind:'Изменение типа списка',reorder:'Изменение порядка списков',create:'Создание списка'}
+export function projectSyncWork(work: readonly SyncWork[], listName: (id: string) => string | undefined,
+  itemName: (id: string) => string | undefined, formatItem: (item: Item) => string, online: boolean,
+  canRetry: boolean, locked: (id: string) => boolean): SyncRow[] {
+  return [...new Map(work.map(row => [row.id,row])).values()].map(row => {
+    const change = row.itemChange
+    const actions: NonNullable<SyncRow['actions']>[number][] = []
+    if (row.phase === 'error' && canRetry) actions.push({id:'retry',label:'Повторить синхронизацию',disabled:!online})
+    if (change && !change.cancelling && (row.phase === 'waiting' || row.phase === 'error'))
+      actions.push({id:'cancel-item',label:change.deletion?'Отменить удаление':'Отменить изменения',disabled:!change.canCancel || locked(change.after.listId)})
+    return {id:row.id,listIds:row.listIds,itemIds:row.itemIds,state:row.phase,counted:row.kind!=='feed',
+      title:change?.after.name ?? (row.listAction ? workTitles[row.listAction] : row.itemIds?.map(itemName).filter(Boolean).join(', ') || (row.kind==='feed'?'Обновление данных':row.kind==='items'?'Изменение товара':'Изменение списка')),
+      context:row.listIds.map(id=>listName(id) ?? 'Скрытый или недоступный список').join(' → '),
+      description:change?.cancelling?'Отмена ожидает подтверждения сервера.':row.phase==='error'?'Результат не подтверждён.':row.phase==='running'?'Выполняется синхронизация.':'Ожидает синхронизации.',
+      details:change ? [{label:'Последнее подтверждённое состояние',value:change.addition?'Товара ранее не было':change.before?formatItem(change.before):'Нет подтверждённого снимка'},
+        {label:'Текущее состояние',value:change.deletion?'Товар ожидает подтверждения удаления':formatItem(change.after)}] : undefined,
+      actions}
+  })
 }

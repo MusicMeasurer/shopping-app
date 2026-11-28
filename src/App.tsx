@@ -18,9 +18,11 @@ import { ListHeading } from './ListHeading'
 import { WorkspaceDialog } from './WorkspaceDialog'
 import { WorkspaceViewport } from './WorkspaceViewport'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
-import { SyncIndicator, SyncIndicatorIcon, syncIndicatorLabels } from './SyncIndicator'
+import { SyncIndicator, SyncIndicatorIcon, syncIndicatorLabels, type DisplaySyncIndicatorState } from './SyncIndicator'
+import { SyncWorkspace } from './SyncWorkspace'
+import { projectSyncWork, syncOperationCount, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
 import { useListSyncIndicators } from './hooks/useListSyncIndicators'
-import type { SyncWorkKind, SyncIndicatorState } from './data/list-sync-ledger'
+import type { SyncWorkKind } from './data/list-sync-ledger'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef, type FormEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { placeList, orderLists, orderArchives } from './domain/ordering'
@@ -37,6 +39,7 @@ import { DeleteProfileButton, ProfileBadge, ProfileMenu, ProfileTransferPreferen
 import type { LocalProfile, LocalProfileRegistry } from './data/local-profiles'
 export interface ListOperationStatus {
   accountId: string
+  operationId?: string
   localListId: string
   name: string
   fromLocalCopy?: boolean
@@ -48,7 +51,7 @@ export interface ListOperationStatus {
 }
 
 type ResolveItemDeletion = (conflict: ItemDeletionConflict, keepItem: boolean) => Promise<void>
-export function App({ storage, accountId = null, cloudOffline = false, onQueued, refreshRevision = 0, headerActions, accountMenu, onCompleteCloudList, cloudBoundLists = {}, listOperations = [], completionNotice, completionError, accountCloudLists = [], onCreateCloudList, onChangeCloudList, cloudListBusy = false, cloudListError, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, cloudMerge }: { storage: Storage; accountId?: string | null; cloudOffline?: boolean; onQueued?: () => void; refreshRevision?: number; headerActions?: ReactNode; accountMenu?: { open: boolean; setOpen: (open: boolean) => void; content: (profile: LocalProfile | undefined) => ReactNode; busy: boolean; name?: string; syncState?: ProfileSyncState; onSelectLocal: () => void; onOpenLinked: (profile: LocalProfile, previousProfileId?: string) => void; sessionAccount?: string | null; removeAuthorizedLocalCopy?: (profileId: string, accountId: string) => Promise<void>; checkLocalProfile?: (account: string) => Promise<boolean>; hiddenAccountIds?: ReadonlySet<string> }; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[]) => void; cloudBoundLists?: Record<string, string>; listOperations?: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; cloudMerge?: ListMergeActions; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists?: { id: string; name: string; kind: 'permanent' | 'oneoff' }[] }) {
+export function App({ storage, accountId = null, cloudOffline = false, onQueued, refreshRevision = 0, headerActions, accountMenu, onCompleteCloudList, cloudBoundLists = {}, listOperations = [], completionNotice, completionError, accountCloudLists = [], onCreateCloudList, onChangeCloudList, cloudListBusy = false, cloudListError, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, cloudMerge, onRetryAccountSync }: { onRetryAccountSync?: () => void; storage: Storage; accountId?: string | null; cloudOffline?: boolean; onQueued?: () => void; refreshRevision?: number; headerActions?: ReactNode; accountMenu?: { open: boolean; setOpen: (open: boolean) => void; content: (profile: LocalProfile | undefined) => ReactNode; busy: boolean; name?: string; syncState?: ProfileSyncState; onSelectLocal: () => void; onOpenLinked: (profile: LocalProfile, previousProfileId?: string) => void; sessionAccount?: string | null; removeAuthorizedLocalCopy?: (profileId: string, accountId: string) => Promise<void>; checkLocalProfile?: (account: string) => Promise<boolean>; hiddenAccountIds?: ReadonlySet<string> }; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[]) => void; cloudBoundLists?: Record<string, string>; listOperations?: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; cloudMerge?: ListMergeActions; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists?: { id: string; name: string; kind: 'permanent' | 'oneoff' }[] }) {
   // Never mount a legacy guest workspace before resolving the durable cutover
   // marker. Otherwise a stale guest view could attempt writes after cutover.
   const [guestProfile, setGuestProfile] = useState<string | null | undefined>(undefined)
@@ -82,6 +85,11 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
   const localAccount = savedAccount?.profileId === localProfileId ? savedAccount : null
   const [queuedMerges, setQueuedMerges] = useState<{ account: string; rows: Awaited<ReturnType<Storage['readQueuedListMerges']>> }>()
   const mergeAccount = localAccount?.id ?? accountId
+  const [syncRequest, setSyncRequest] = useState<{account: string; sequence: number}>()
+  const [syncCount, setSyncCount] = useState<{account: string; count: number}>()
+  const reportSyncCount = useCallback((account: string, count: number) => {
+    setSyncCount(current => current?.account === account && current.count === count ? current : {account,count})
+  },[])
   useEffect(() => {
     if (!mergeAccount) return
     let current = true
@@ -296,6 +304,9 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     } : undefined}>
     {displayedProfile && pendingProfiles.has(displayedProfile.id) &&
       <p className="profile-delete-hint">Для удаления копии сначала синхронизируйте изменения.</p>}
+    {mergeAccount && <button type="button" onClick={() => {
+      closeMenu(); setSyncRequest(current => ({account:mergeAccount,sequence:(current?.sequence ?? 0)+1}))
+    }}>Синхронизация{syncCount?.account === mergeAccount && syncCount.count > 0 ? ` (${syncCount.count})` : ''}</button>}
     {accountMenu?.content(profile)}
     {accountMenu && accountId === null && profile && !profile.cloudAccountId &&
       <ProfileTransferPreference checked={!!profile.skipTransferPrompt} disabled={actionsBusy}
@@ -407,7 +418,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     </WorkspaceDialog>}
     {(!registry?.profiles.find(row => row.id === guestProfile)?.cloudAccountId || accountId !== null || localAccount) && <ShoppingWorkspace key={accountId ?? guestProfile ?? 'legacy-guest'} storage={storage} accountId={accountId ?? localAccount?.id ?? null} cloudStatus={
       accountId !== null ? (cloudOffline ? 'paused' : 'connected') : localAccount ? 'signed-out' : undefined
-    } queuedMerges={queuedMerges?.account === mergeAccount ? queuedMerges?.rows : undefined} localCompletions={localAccount?.completions.operations} onCompleteCloudList={onCompleteCloudList} cloudMerge={cloudMerge} cloudBoundLists={localAccount?.bindings ?? cloudBoundLists} listOperations={listOperations} completionNotice={completionNotice} completionError={completionError} accountCloudLists={localAccount?.lists ?? accountCloudLists} onCreateCloudList={onCreateCloudList} onResolveItemDeletion={onResolveItemDeletion} onResolveItemName={onResolveItemName} onRetryListSync={localAccount ? undefined : onRetryListSync} onChangeCloudList={localAccount ? changeSavedAccountList : onChangeCloudList} cloudListBusy={cloudListBusy} cloudListError={cloudListError} guestProfileId={accountId === null ? (guestProfile ?? null) : null} onQueued={localAccount ? localChangesQueued : onQueued} refreshRevision={refreshRevision + localSyncRevision} headerActions={<>{headerActions}{profileMenu}</>} onOpenProfileMenu={() => setMenuOpen(true)} cloudArchive={localAccount ? <PurchaseHistory snapshots={localAccount.archive} actions={snapshot => {
+    } queuedMerges={queuedMerges?.account === mergeAccount ? queuedMerges?.rows : undefined} localCompletions={localAccount?.completions.operations} onCompleteCloudList={onCompleteCloudList} cloudMerge={cloudMerge} cloudBoundLists={localAccount?.bindings ?? cloudBoundLists} listOperations={listOperations} completionNotice={completionNotice} completionError={completionError} accountCloudLists={localAccount?.lists ?? accountCloudLists} onCreateCloudList={onCreateCloudList} onResolveItemDeletion={onResolveItemDeletion} onResolveItemName={onResolveItemName} onRetryListSync={localAccount ? undefined : onRetryListSync} onChangeCloudList={localAccount ? changeSavedAccountList : onChangeCloudList} cloudListBusy={cloudListBusy} cloudListError={cloudListError} guestProfileId={accountId === null ? (guestProfile ?? null) : null} onQueued={localAccount ? localChangesQueued : onQueued} refreshRevision={refreshRevision + localSyncRevision} headerActions={<>{headerActions}{profileMenu}</>} onOpenProfileMenu={() => setMenuOpen(true)} syncRequest={syncRequest?.account === mergeAccount ? syncRequest.sequence : undefined} onSyncCount={reportSyncCount} profileSyncState={accountMenu?.syncState} onRetryAccountSync={localAccount ? undefined : onRetryAccountSync} cloudArchive={localAccount ? <PurchaseHistory snapshots={localAccount.archive} actions={snapshot => {
       const request = snapshot.pending && localAccount.completions.unsent.find(row => row.operationId === snapshot.id)
       return request ? <button type="button" onClick={() => {
         void storage.cancelUnsentAccountCompletion(request).then(localChangesQueued)
@@ -419,7 +430,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
   </>
 }
 
-function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, onQueued, refreshRevision, headerActions, onCompleteCloudList, cloudBoundLists, listOperations, completionNotice, completionError, accountCloudLists, onCreateCloudList, onChangeCloudList, cloudListBusy, cloudListError, onOpenProfileMenu, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, cloudMerge, localCompletions, queuedMerges = [] }: { queuedMerges?: Awaited<ReturnType<Storage['readQueuedListMerges']>>; localCompletions?: Awaited<ReturnType<Storage['readLocalCompletionView']>>['operations']; storage: Storage; accountId: string | null; cloudStatus?: CloudStatus; guestProfileId: string | null; onQueued?: () => void; refreshRevision: number; headerActions?: ReactNode; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[]) => void; cloudBoundLists: Record<string, string>; listOperations: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; onOpenProfileMenu: () => void; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; cloudMerge?: ListMergeActions; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists: { id: string; name: string; kind: 'permanent' | 'oneoff' }[] }) {
+function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, onQueued, refreshRevision, headerActions, onCompleteCloudList, cloudBoundLists, listOperations, completionNotice, completionError, accountCloudLists, onCreateCloudList, onChangeCloudList, cloudListBusy, cloudListError, onOpenProfileMenu, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, cloudMerge, localCompletions, queuedMerges = [], syncRequest, onSyncCount, profileSyncState, onRetryAccountSync }: { syncRequest?: number; onSyncCount: (account: string, count: number) => void; profileSyncState?: ProfileSyncState; onRetryAccountSync?: () => void; queuedMerges?: Awaited<ReturnType<Storage['readQueuedListMerges']>>; localCompletions?: Awaited<ReturnType<Storage['readLocalCompletionView']>>['operations']; storage: Storage; accountId: string | null; cloudStatus?: CloudStatus; guestProfileId: string | null; onQueued?: () => void; refreshRevision: number; headerActions?: ReactNode; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[]) => void; cloudBoundLists: Record<string, string>; listOperations: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; onOpenProfileMenu: () => void; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; cloudMerge?: ListMergeActions; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists: { id: string; name: string; kind: 'permanent' | 'oneoff' }[] }) {
   const workspaceKey = 'shopping-workspace:' + (accountId ?? guestProfileId ?? 'guest')
   const cardSizeKey = workspaceKey + ':card-size'
   const [cardSize, setCardSize] = useState<'large' | 'standard'>(() => {
@@ -548,6 +559,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
 
   const [drafts, setDrafts] = useState<AccountDraftList[]>([])
+  const [draftsRead, setDraftsRead] = useState<{revision:number; draft:number}>()
   const [draftRevision, setDraftRevision] = useState(0)
   const [draftRename, setDraftRename] = useState<AccountDraftList>()
   const [draftName, setDraftName] = useState('')
@@ -560,7 +572,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (!accountId) return
     let cancelled = false
     void storage.readAccountDraftLists(accountId).then(rows => {
-      if (!cancelled) setDrafts(rows)
+      if (!cancelled) { setDrafts(rows); setDraftsRead({revision:refreshRevision,draft:draftRevision}) }
     }).catch(() => { if (!cancelled) setListError('Не удалось прочитать локальные списки аккаунта.') })
     return () => { cancelled = true }
   }, [storage, accountId, localCopy, draftRevision, refreshRevision, onQueued])
@@ -807,13 +819,22 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const visibleItems = shopping.items.filter(item => !hiddenCompletionItems.has(item.id) && (!localCopy || !mergedLists.has(item.listId)))
   if (localCopy) for (const merge of queuedMerges) visibleItems.push(...merge.result)
   const [itemConflicts, setItemConflicts] = useState<ItemDeletionConflict[]>([])
+  const [conflictsRead, setConflictsRead] = useState<number>()
+  const [syncEntry, setSyncEntry] = useState<SyncEntry>()
+  const lastSyncRequest = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (syncRequest !== undefined && lastSyncRequest.current !== syncRequest) {
+      lastSyncRequest.current = syncRequest
+      setSyncEntry({})
+    }
+  },[syncRequest])
   const [conflictId, setConflictId] = useState<string>()
   const [resolvingConflict, setResolvingConflict] = useState(false)
   const [conflictError, setConflictError] = useState('')
   useEffect(() => {
     let active = true
     if (accountId !== null) void storage.readItemDeletionConflicts(accountId).then(rows => {
-      if (active) setItemConflicts(rows)
+      if (active) { setItemConflicts(rows); setConflictsRead(refreshRevision) }
     }).catch(() => {})
     return () => { active = false }
   }, [storage, accountId, refreshRevision])
@@ -840,7 +861,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     return (state !== undefined && state !== 'success' && !editable) ||
       (accountId !== null && !!cloudBoundLists[item.listId] && !syncView.ready)
   }
-  function openItemSync(itemId: string) { setItemCancellationError(''); setSyncItemId(itemId) }
+  function openItemSync(itemId: string) { setSyncEntry({listId:active,itemId}) }
   async function cancelItemChange() {
     if (!accountId || !syncItemId || !itemChange || !itemChange.canCancel || itemChange.cancelling || itemCancellationBusy || activeListLocked) return
     const id = syncItemId
@@ -887,8 +908,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const nameConflicts = duplicatedItems(visibleItems.filter(item =>
     !itemConflicts.some(conflict => conflict.item.id === item.id)))
   const activeNameConflicts = nameConflicts.filter(group => group[0].listId === active)
-  const selectedNameConflict = nameConflict?.listId === active
-    ? activeNameConflicts.find(group => itemNameKey(group[0].name) === nameConflict.key)
+  const selectedNameConflict = nameConflict
+    ? nameConflicts.find(group => group[0].listId === nameConflict.listId && itemNameKey(group[0].name) === nameConflict.key)
     : undefined
   const hiddenIds = new Set([...listConflicts.map(conflict => conflict.item.id),
     ...activeNameConflicts.flatMap(group => group.map(item => item.id))])
@@ -912,10 +933,93 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const listActionsBusy = changingList || cloudListBusy
   const listMutationBusy = shopping.loading || shopping.busy || listActionsBusy || creatingList
   function listLocked(id: ListId) {
-    return mergedLists.has(id) || pendingCompletions.has(id) || operations.some(operation => operation.localListId === id && (operation.phase !== 'error' || !!operation.retry))
+    return mergedLists.has(id) || pendingCompletions.has(id) || operations.some(operation => operation.localListId === id && (operation.phase !== 'error' || !!operation.retry)) ||
+      syncView.inventory.some(row => row.listIds.includes(id) && (row.listAction === 'delete' || row.listAction === 'complete' || row.listAction === 'archive_purchased' || row.listAction === 'merge'))
   }
   const displayedOperations = operations.filter(operation => !operation.fromLocalCopy || operation.phase === 'error')
   const activeListLocked = listLocked(active)
+  const workspaceRows = new Map<string,SyncRow>(projectSyncWork(syncView.inventory,
+    id=>accountCloudLists.find(row=>row.id===id)?.name ?? drafts.find(row=>row.id===id)?.name,
+    id=>shopping.items.find(item=>item.id===id)?.name,formatSyncItem,
+    itemSyncOnline && cloudStatus==='connected',!!onRetryListSync,listLocked).map(row=>[row.id,row]))
+  for (const conflict of itemConflicts) {
+    const id = conflict.operationId
+    workspaceRows.set(id,{id,listIds:[conflict.localListId],itemIds:[conflict.item.id],state:'conflict',counted:true,title:conflict.item.name,
+      context:accountCloudLists.find(row=>row.id===conflict.localListId)?.name,
+      description:conflict.deleted==='cloud'?'Товар удалён в облаке и изменён здесь.':'Товар удалён здесь и изменён в облаке.',
+      details:[{label:'Товар',value:formatSyncItem(conflict.item)}],actions:[{id:'keep-item',label:'Сохранить товар с правкой',disabled:!onResolveItemDeletion || !itemSyncOnline || cloudStatus!=='connected'},
+        {id:'delete-item',label:'Подтвердить удаление',disabled:!onResolveItemDeletion || !itemSyncOnline || cloudStatus!=='connected'}]})
+  }
+  for (const group of nameConflicts) {
+    const first = group[0], ids = group.map(item=>item.id)
+    const id = 'name:'+first.listId+':'+itemNameKey(first.name)
+    workspaceRows.set(id,{id,listIds:[first.listId],itemIds:ids,state:'conflict',counted:!syncView.inventory.some(row=>row.itemIds?.some(item=>ids.includes(item))),
+      title:first.name,context:accountCloudLists.find(row=>row.id===first.listId)?.name,description:'Совпадение названий товаров',
+      children:group.map(item=>({id:item.id,title:formatSyncItem(item),status:'Требуется решение'})),
+      actions:[{id:'review-name',label:'Разрешить совпадение',disabled:!onResolveItemName || !itemSyncOnline || cloudStatus!=='connected'}]})
+  }
+  for (const draft of drafts.filter(row=>row.nameConflict)) {
+    const id=draft.operationId
+    workspaceRows.set(id,{id,listIds:[draft.id],state:'conflict',counted:true,title:draft.name,description:'В облаке уже есть список с таким названием.',actions:[{id:'rename-draft',label:'Переименовать локальный список'}]})
+  }
+  for (const operation of displayedOperations) {
+    const id=operation.operationId ?? [...workspaceRows.values()].find(row=>row.listIds.includes(operation.localListId) && syncView.inventory.some(work=>work.id===row.id && (work.listAction==='delete'||work.listAction==='complete'||work.listAction==='archive_purchased')))?.id ?? 'list-status:'+operation.localListId
+    const previous=workspaceRows.get(id)
+    if (previous?.state==='conflict') continue
+    workspaceRows.set(id,{id,listIds:[operation.localListId],state:operation.phase==='queued'?'waiting':operation.phase,counted:previous?.counted ?? !!operation.operationId,
+      title:previous?.title ?? (operation.mode==='delete_list'?'Удаление списка':operation.mode==='archive_purchased'?'Завершение покупок':'Завершение списка'),context:operation.name,
+      description:operation.message ?? previous?.description ?? 'Ожидает подтверждения.',actions:[...(operation.retry?[{id:'retry-list',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]),
+      ...(operation.dismiss?[{id:'dismiss-list',label:operation.retry||operation.phase==='queued'?'Отменить операцию':'Закрыть'}]:[])]})
+  }
+  if (completionError||cloudListError||(profileSyncState==='error' && ![...workspaceRows.values()].some(row=>row.state==='error')))
+    workspaceRows.set('account-error',{id:'account-error',listIds:[],state:'error',counted:false,title:'Ошибка обмена',description:completionError||cloudListError||'Не удалось подтвердить синхронизацию профиля.',actions:onRetryAccountSync?[{id:'retry-account',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]})
+  const syncRows=[...workspaceRows.values()]
+  const syncCountValue=syncOperationCount(syncRows)
+  useEffect(()=>{ if(accountId) onSyncCount(accountId,syncCountValue) },[accountId,syncCountValue,onSyncCount])
+  const syncReadiness: SyncReadiness = !itemSyncOnline || cloudStatus!=='connected'?'offline':!syncView.inventoryReady || shopping.loading || conflictsRead!==refreshRevision || draftsRead?.revision!==refreshRevision || draftsRead?.draft!==draftRevision?'loading':profileSyncState==='synced' && semanticLoaded && !semanticPending && !semanticPresented && !semanticError && !completionError && !cloudListError?'confirmed':'unconfirmed'
+  async function workspaceAction(rowId:string, actionId:string) {
+    const row=workspaceRows.get(rowId)
+    if(!row||!row.actions?.some(action=>action.id===actionId&&!action.disabled)) throw new Error('Action unavailable')
+    const work=syncView.inventory.find(value=>value.id===rowId)
+    if(actionId==='retry-account') { onRetryAccountSync?.(); return }
+    if(actionId==='retry' && work && onRetryListSync && work.listIds[0]) { onRetryListSync(work.listIds[0],[work.kind],work.itemIds?.length===1?work.itemIds[0]:undefined); return }
+    if(actionId==='keep-item'||actionId==='delete-item') {
+      if(!accountId||!onResolveItemDeletion||!itemSyncOnline||cloudStatus!=='connected') throw new Error('Cloud unavailable')
+      const shown=itemConflicts.find(value=>value.operationId===rowId)
+      const latest=await storage.readItemDeletionConflicts(accountId)
+      const current=latest.find(value=>value.operationId===rowId)
+      if(!shown||!current||shown.remoteVersion!==current.remoteVersion||shown.deleted!==current.deleted||JSON.stringify(shown.item)!==JSON.stringify(current.item)) {
+        setItemConflicts(latest); throw new Error('Conflict changed')
+      }
+      await onResolveItemDeletion(current,actionId==='keep-item'); return
+    }
+    if(actionId==='cancel-item' && work?.itemChange && accountId) {
+      const change=work.itemChange, id=change.after.id
+      if(!change.canCancel||change.cancelling||listLocked(change.after.listId)) throw new Error('Item locked')
+      const result=await storage.cancelUnsentAccountItemEdit(accountId,change.operationId,id)
+      if(result==='requires-reconciliation') {
+        if(await storage.requestAccountItemCancellation(accountId,change.operationId,id)!=='queued') throw new Error('Item changed')
+        if(itemSyncOnline&&cloudStatus==='connected'&&onRetryListSync) onRetryListSync(change.after.listId,['items'],id)
+        else onQueued?.()
+      } else if(result==='cancelled') { await shopping.refresh(); onQueued?.() }
+      else throw new Error('Item changed')
+      return
+    }
+    if(actionId==='review-name') {
+      const group=nameConflicts.find(values=>'name:'+values[0].listId+':'+itemNameKey(values[0].name)===rowId)
+      if(!group) throw new Error('Conflict changed')
+      setNameConflict({listId:group[0].listId,key:itemNameKey(group[0].name)}); return
+    }
+    if(actionId==='rename-draft') {
+      const draft=drafts.find(value=>value.operationId===rowId&&value.nameConflict)
+      if(!draft) throw new Error('Draft changed')
+      setDraftRename(draft);setDraftName(draft.name);setListError(null);return
+    }
+    const operation=displayedOperations.find(value=>value.operationId===rowId||(!value.operationId&&row.listIds.includes(value.localListId)))
+    if(actionId==='retry-list'&&operation?.retry) { operation.retry();return }
+    if(actionId==='dismiss-list'&&operation?.dismiss) { await operation.dismiss();return }
+    throw new Error('Action unavailable')
+  }
   function canMarkAll(id: ListId, purchased: boolean) {
     const changing = itemsForList(visibleItems, id).filter(item => item.purchased !== purchased)
     return !listMutationBusy && canWriteItems(id) && !listLocked(id) &&
@@ -1190,30 +1294,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   </button>
   function listIndicator(row: (typeof visibleLists)[number]) {
     const indicator = cardSync.get(row.id)
-    const draftConflict = drafts.find(value => value.id === row.id && value.nameConflict)
     const listOperation = operations.find(value => value.localListId === row.id)
-    const state: SyncIndicatorState | undefined = listOperation?.phase === 'error' || indicator?.state === 'error' ? 'error'
+    const conflict = accountId !== null && syncRows.some(value=>value.state==='conflict' && value.listIds.includes(row.id))
+    const state: DisplaySyncIndicatorState | undefined = conflict ? 'conflict' : listOperation?.phase === 'error' || indicator?.state === 'error' ? 'error'
       : listOperation?.phase === 'running' || indicator?.state === 'running' ? 'running'
       : listOperation?.phase === 'queued' || indicator?.state === 'waiting' ? 'waiting' : indicator?.state
-    const action = state === 'error' && accountId ? () => {
-      // Recheck durable conflicts at the moment of the tap; a new conflict
-      // may have arrived before the visible workspace's next read.
-      void storage.readItemDeletionConflicts(accountId).then(latest => {
-        const current = latest.find(value => value.localListId === row.id)
-        if (current) {
-          setItemConflicts(latest); setShowArchive(false); setActive(row.id); setMenuTarget(null); setEditingId(null)
-          setConflictError(''); setConflictId(current.operationId)
-        } else if (draftConflict) {
-          setDraftRename(draftConflict); setDraftName(draftConflict.name); setListError(null)
-        } else if (onRetryListSync && !localCopy && (indicator?.errors.length || listOperation?.retry)) {
-          onRetryListSync(row.id, [...new Set([...(indicator?.errors ?? []), ...(listOperation?.retry ? ['lists' as const] : [])])])
-        } else {
-          // An explicitly rejected or offline operation has no safe
-          // automatic resend. Keep its existing explanation available.
-          setShowArchive(false); setActive(row.id)
-        }
-      }).catch(() => setListError('Не удалось прочитать состояние синхронизации.'))
-    } : undefined
+    const action = accountId && (state==='conflict'||state==='error'||state==='waiting') ? () => setSyncEntry({listId:row.id}) : undefined
     return { indicator, state, action }
   }
   const openIndicator = list ? listIndicator(list) : undefined
@@ -1247,7 +1333,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   return <WorkspaceViewport scope={JSON.stringify([workspaceKey, active, showArchive, sort, cardSize, contentSize])}
     overlay={JSON.stringify([editingId, renaming, newListDialog, settingsOpen, mergeSourceId, deleteListId,
-      completionListId, !!purchaseArchive, conflictId, nameConflict, syncItemId])}
+      completionListId, !!purchaseArchive, conflictId, nameConflict, syncItemId, !!syncEntry])}
     layoutKey={JSON.stringify([refreshRevision, draftRevision, cloudStatus, visibleLists.map(row => [row.id, row.name, row.kind, row.symbol]),
       rows.map(row => [row.id, row.name, row.quantity, row.unit, row.purchased]), listConflicts.map(row => [row.operationId, row.item.name]),
       activeNameConflicts.map(group => group.map(row => [row.id, row.name])), notice?.at, completionError, cloudListError,
@@ -1265,6 +1351,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       </div>
       <div className="header-copy"><h1>Надо купить</h1><p>Версия {version}</p></div>
     </header>
+    {accountId && syncEntry && <SyncWorkspace rows={syncRows} readiness={syncReadiness} entry={syncEntry} onClose={()=>setSyncEntry(undefined)} onAction={workspaceAction}/>}
     {settingsOpen && <WorkspaceDialog
       className={settingsKeyboardFocus ? 'settings-panel keyboard-focus' : 'settings-panel'}
       label="Настройки приложения" onDismiss={() => setSettingsOpen(false)}
@@ -1302,7 +1389,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         return <div className="list-tile" data-list-id={row.id} key={row.id}>
         <button className="list-select" title={row.name} aria-pressed={active===row.id} onClick={() => { setActive(row.id);setName('');setItemNotice('');setMenuTarget(null) }}><span className="list-symbol" aria-hidden="true">{row.symbol}</span><span className="list-name-wrap"><span className="list-name">{row.name}</span></span></button>
         {state && <SyncIndicator key={state + ':' + (state === 'success' ? indicator?.since : '')}
-          state={state} since={indicator?.since} name={row.name} onError={action}/>}
+          state={state} since={indicator?.since} name={row.name} onError={action} onWaiting={action} onConflict={action}/>}
         <div className="menu-anchor">{menuTrigger(row, 'card')}</div>
         {active === row.id && canEditList && <div className="list-rail-controls" role="group" aria-label="Порядок выбранного списка">
           {([-1, 1] as const).map(direction => {
@@ -1319,7 +1406,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           })}
         </div>}
         {conflict && !state && <span className="list-conflict-marker" role="img" title="Конфликт удаления товара" aria-label="Конфликт удаления товара">!</span>}
-        {nameConflicts.some(group => group[0].listId === row.id) && <span className="list-conflict-marker" role="img"
+        {accountId === null && nameConflicts.some(group => group[0].listId === row.id) && <span className="list-conflict-marker" role="img"
           title="Совпадение названий товаров" aria-label="Совпадение названий товаров">!</span>}
       </div>})}
       <div className="list-create-control rail-create">{createListTile}</div>
@@ -1473,7 +1560,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         rename={list ? { disabled: !canEditList || isDraft(list.id) || !!listActionsBusy || activeListLocked, open: () => openRename(list) } : undefined}
         actions={list && <div className="list-toolbar" aria-label="Управление текущим списком">
           <span className="open-list-sync-slot">{openIndicator?.state && <SyncIndicator openList state={openIndicator.state}
-            since={openIndicator.indicator?.since} name={list.name} onError={openIndicator.action}/>}</span>
+            since={openIndicator.indicator?.since} name={list.name} onError={openIndicator.action} onWaiting={openIndicator.action} onConflict={openIndicator.action}/>}</span>
           <button type="button" aria-label="Завершить список" title="Завершить список"
             aria-haspopup="menu" aria-expanded={menuTarget?.source === 'completion' && menuTarget.id === list.id}
             disabled={completionDisabled} onClick={event => toggleListMenu(list.id, 'completion', event.currentTarget)}>✓</button>
@@ -1538,17 +1625,16 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       {writeNotice && !editingItem && <div role="alert" className="item-write-notice">{writeNotice}</div>}
       {listConflicts.length > 0 && <ul className="item-conflicts" aria-label="Конфликты удаления">
         {listConflicts.map(conflict => <li key={conflict.operationId}><button type="button" onClick={() => {
-          setConflictError('')
-          setConflictId(conflict.operationId)
-        }}><span className="item-conflict-sync"><SyncIndicatorIcon state="error"/></span><strong>{conflict.item.name}</strong><span>{conflict.deleted === 'cloud'
+          setSyncEntry({listId:conflict.localListId,itemId:conflict.item.id})
+        }}><span className="item-conflict-sync"><SyncIndicatorIcon state="conflict"/></span><strong>{conflict.item.name}</strong><span>{conflict.deleted === 'cloud'
           ? 'Удалён в облаке, изменён здесь' : 'Удалён здесь, изменён в облаке'}</span></button></li>)}
       </ul>}
       {activeNameConflicts.length > 0 && <ul className="item-conflicts" aria-label="Совпадения названий">
         {activeNameConflicts.map(group => {
           const key = itemNameKey(group[0].name)
           return <li key={key}><button type="button" disabled={listMutationBusy || activeListLocked}
-            onClick={() => setNameConflict({ listId: active, key })}>
-            <span className="item-conflict-sync"><SyncIndicatorIcon state="error"/></span><strong>{group[0].name}</strong><span>Совпадение названий · {group.length} позиции</span>
+            onClick={() => accountId ? setSyncEntry({listId:active,itemId:group[0].id}) : setNameConflict({ listId: active, key })}>
+            <span className="item-conflict-sync"><SyncIndicatorIcon state={accountId?'conflict':'error'}/></span><strong>{group[0].name}</strong><span>Совпадение названий · {group.length} позиции</span>
           </button></li>
         })}
       </ul>}
@@ -1596,13 +1682,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       {itemCancellationError && <p role="alert">{itemCancellationError}</p>}
       <button type="button" disabled={itemCancellationBusy} onClick={() => setSyncItemId(undefined)}>Закрыть</button>
     </WorkspaceDialog>}
-    {!showArchive && selectedNameConflict && <ItemNameConflictDialog
+    {(!showArchive || !!syncEntry) && selectedNameConflict && <ItemNameConflictDialog
       key={JSON.stringify(selectedNameConflict.map(item => item.id))}
       group={selectedNameConflict} items={visibleItems}
       available={accountId === null || !!onResolveItemName}
       onDismiss={() => { setNameConflict(undefined); shopping.clearError() }}
       onResolve={async decision => {
-        if (activeListLocked || shopping.loading || shopping.busy) throw new Error('List is busy')
+        if (listLocked(decision.change.listId) || shopping.loading || shopping.busy) throw new Error('List is busy')
         if (accountId !== null) {
           if (!onResolveItemName) throw new Error('Cloud is unavailable')
           await onResolveItemName(decision)
