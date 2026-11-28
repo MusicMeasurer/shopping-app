@@ -4,6 +4,7 @@ import { SyncIndicatorIcon } from './SyncIndicator'
 const states = [
   ['waiting', 'Ожидание синхронизации'],
   ['running', 'Выполняется синхронизация'],
+  ['conflict', 'Конфликт синхронизации'],
   ['error', 'Ошибка синхронизации'],
   ['success', 'Успешная синхронизация'],
 ] as const

@@ -56,3 +56,7 @@
 .item-sync-dialog dl { margin: 12px 0; }
 .item-sync-dialog dt { color: #64766d; font-size: 13px; }
 .item-sync-dialog dd { margin: 4px 0 14px; overflow-wrap: anywhere; }
+
+/* Conflict uses the same accepted red artwork, with three pulses per 3 s. */
+.sync-preview-icon[data-state="conflict"],.sync-indicator-icon[data-state="conflict"] { color:#D64545; animation:sync-live-conflict 3s ease-in-out infinite; }
+@keyframes sync-live-conflict { 0%,20%,40%,60%,100% { transform:scale(1); opacity:1; } 10%,30%,50% { transform:scale(.9); opacity:.3; } }

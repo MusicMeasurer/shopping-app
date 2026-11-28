@@ -1,0 +1,14 @@
+/* Reuse native WorkspaceDialog focus trap and visual viewport handling. */
+.shopping-e4 .workspace-dialog.sync-workspace { inset:var(--visible-top,0px) 0 auto; top:var(--visible-top,0px); width:100%; max-width:none; height:var(--visible-height,100dvh); max-height:var(--visible-height,100dvh); margin:0; border:0; border-radius:0; padding:calc(12px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left)); background:#f5f6f2; }
+.sync-workspace-heading { display:grid; grid-template-columns:44px minmax(0,1fr) auto; align-items:center; gap:8px; position:sticky; top:0; z-index:2; background:#f5f6f2; padding-bottom:12px; }
+.sync-workspace-heading button,.sync-workspace-details button { min-height:44px; border:1px solid #d8dfd6; border-radius:12px; background:white; color:inherit; }
+.sync-workspace-group h3 { margin:20px 0 8px; font-size:1em; }
+.sync-workspace-row { border:1px solid #d8dfd6; border-radius:14px; background:#fff; margin:8px 0; overflow-wrap:anywhere; scroll-margin-top:68px; }
+.sync-workspace-row > button { display:grid; grid-template-columns:30px minmax(0,1fr) auto; align-items:center; gap:12px; text-align:left; background:transparent; color:inherit; border:0; padding:12px; width:100%; min-height:44px; }
+.sync-workspace-row strong,.sync-workspace-row small { display:block; }
+.sync-workspace-row small { color:#64766d; margin-top:4px; }
+.sync-workspace-icon { display:block; width:26px; height:26px; }
+.sync-workspace-details { border-top:1px solid #e1e6dd; padding:12px; display:grid; gap:10px; }
+.sync-workspace-child { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; }
+.sync-workspace-empty { display:grid; justify-items:center; gap:16px; text-align:center; padding:60px 0; }
+.sync-workspace-empty svg { width:48px; height:48px; }
