@@ -927,7 +927,7 @@ returns jsonb language plpgsql set search_path='' as $$
 declare
  prepared jsonb;
  expected jsonb;
- plan jsonb;
+ planned_result jsonb;
 begin
  if jsonb_typeof(p_payload->'expected') is distinct from 'object'
  or (p_payload->>'mode'='merge' and jsonb_typeof(p_payload->'merge_choices') is distinct from 'object')
@@ -942,17 +942,17 @@ begin
  if p_payload->'expected' is distinct from expected then
    raise exception 'Expected snapshot not proven; reconciliation required' using errcode='55000'; end if;
  if p_payload->>'mode'='merge' then
-   plan := shoppingapp_sync.plan_merge(prepared->'source',prepared->'target',p_payload->'merge_choices');
+   planned_result := shoppingapp_sync.plan_merge(prepared->'source',prepared->'target',p_payload->'merge_choices');
  else
-   plan := shoppingapp_sync.plan_completion(p_payload->>'mode',prepared->'source');
+   planned_result := shoppingapp_sync.plan_completion(p_payload->>'mode',prepared->'source');
  end if;
  insert into shoppingapp_sync.intent_plan(owner_id,operation_id,plan)
- values(auth.uid(),p_operation,plan) on conflict do nothing;
- if not exists(select from shoppingapp_sync.intent_plan ip where ip.owner_id=auth.uid() and ip.operation_id=p_operation and ip.plan=plan)
+ values(auth.uid(),p_operation,planned_result) on conflict do nothing;
+ if not exists(select from shoppingapp_sync.intent_plan ip where ip.owner_id=auth.uid() and ip.operation_id=p_operation and ip.plan=planned_result)
  then raise exception 'Immutable execution plan mismatch' using errcode='55000'; end if;
  perform shoppingapp_sync.capture_execution(
    shoppingapp_sync.lock_existing_intent(p_marker,p_operation,(p_payload->>'nonce')::uuid),null);
- return prepared||jsonb_build_object('plan',plan);
+ return prepared||jsonb_build_object('plan',planned_result);
 end;
 $$;
 
@@ -1866,7 +1866,9 @@ begin
  select ip.plan into strict plan from shoppingapp_sync.intent_plan ip where ip.owner_id=prior.owner_id and ip.operation_id=prior.operation_id;
  if exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='item') then return; end if;
  if exists(select from shoppingapp_sync.list_result where owner_id=prior.owner_id and operation_id=prior.operation_id and list_id=l) then
-   perform shoppingapp_sync.finish_list_intent(prior.marker,prior.operation_id,nonce_now); return;
+   if not exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id)
+   then perform shoppingapp_sync.finish_list_intent(prior.marker,prior.operation_id,nonce_now); end if;
+   return;
  end if;
  actual:=shoppingapp_sync.observe_scope(prior)->(l::text);
  if actual->>'deleted'='true' then
@@ -1892,6 +1894,7 @@ begin
  -- the original expectation. Only explicit item choices may affect them.
  for item in select key,value from jsonb_each(actual->'items') where value->>'deleted'='false' order by key loop
    if not exists(select from shoppingapp_sync.object_result where owner_id=prior.owner_id and operation_id=prior.operation_id and item_id=item.key::uuid)
+   and not exists(select from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=prior.operation_id and new_item_id=item.key::uuid and result is not null)
    then perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,nonce_now,l,'item',item.key::uuid,'["preserve","delete","archive"]'); end if;
  end loop;
  if exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='item') then return; end if;
