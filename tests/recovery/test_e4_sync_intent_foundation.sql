@@ -6,6 +6,8 @@ do $$
 declare
  actor uuid := auth.uid();
  origin_id uuid;
+ list_id uuid := gen_random_uuid();
+ snap shoppingapp_sync.origin;
  nonce uuid := gen_random_uuid();
  op uuid;
  body jsonb := jsonb_build_object('nonce',nonce);
@@ -14,13 +16,24 @@ begin
  if has_schema_privilege('authenticated','shoppingapp_sync','usage') then
    raise exception 'Private schema exposed';
  end if;
- insert into shoppingapp_sync.origin(owner_id,list_id,snapshot)
- values(actor,gen_random_uuid(),'{}') returning marker into origin_id;
+ insert into public.shopping_lists(id,owner_id,name) values(list_id,actor,'048 snapshot fixture');
+ snap := shoppingapp_sync.capture_list(list_id);
+ origin_id := snap.marker;
+ if snap.snapshot->'items' is distinct from '[]'::jsonb
+    or (shoppingapp_sync.capture_list(list_id)).marker is distinct from origin_id then
+   raise exception 'Stable origin capture failed';
+ end if;
  op := shoppingapp_sync.operation_key(actor,origin_id,nonce);
  state_row := shoppingapp_sync.cancel_zero_effect(origin_id,op,body);
  if state_row.state is distinct from 'cancelled' then raise exception 'Cancellation missing'; end if;
  state_row := shoppingapp_sync.lock_intent(origin_id,op,body);
  if state_row.state is distinct from 'cancelled' then raise exception 'Late apply escaped cancellation'; end if;
+ begin
+   perform shoppingapp_sync.lock_intent(origin_id,op,body || '{"changed":true}'::jsonb);
+   raise exception 'Changed immutable payload accepted' using errcode='XX000';
+ exception when raise_exception then
+   if sqlerrm <> 'Immutable operation mismatch' then raise; end if;
+ end;
  update shoppingapp_sync.origin set issued_at=now()-interval '91 days' where marker=origin_id;
  update shoppingapp_sync.intent set terminal_at=now()-interval '91 days' where operation_id=op;
  perform shoppingapp_sync.collect();

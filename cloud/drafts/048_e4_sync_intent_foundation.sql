@@ -76,6 +76,43 @@ alter table shoppingapp_sync.conflict enable row level security;
 alter table shoppingapp_sync.evidence_dependency enable row level security;
 revoke all on all tables in schema shoppingapp_sync from public,anon,authenticated;
 
+-- Internal entry point for the v2 read/queue path. An existing pending
+-- operation always retains its first marker. Only fresh intentions can use
+-- the result of a later read.
+create index origin_list_read on shoppingapp_sync.origin(owner_id,list_id,issued_at desc);
+create function shoppingapp_sync.capture_list(p_list uuid)
+returns shoppingapp_sync.origin language plpgsql set search_path='' as $$
+declare
+ actor uuid := auth.uid();
+ locked_list public.shopping_lists;
+ result shoppingapp_sync.origin;
+ policy shoppingapp_sync.retention;
+ body jsonb;
+begin
+ if actor is null then raise exception 'Account unavailable' using errcode='42501'; end if;
+ perform pg_advisory_xact_lock_shared(shoppingapp_deletion.lock_key(actor));
+ if not shoppingapp_deletion.account_is_active() or not exists(select from auth.users where id=actor) then
+   raise exception 'Account unavailable' using errcode='42501';
+ end if;
+ select * into strict policy from shoppingapp_sync.retention where singleton for share;
+ select * into locked_list from public.shopping_lists
+ where owner_id=actor and id=p_list and deleted_at is null for update;
+ if not found then raise exception 'List unavailable' using errcode='42501'; end if;
+ select jsonb_build_object('kind',locked_list.kind,'name',locked_list.name,'revision',locked_list.revision,
+  'items',coalesce(jsonb_agg(jsonb_build_object('id',i.id,'version',i.version,'name',i.name,
+     'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit) order by i.id),'[]'::jsonb))
+ into body from public.shopping_items i where i.list_id=p_list and i.deleted_at is null;
+ select * into result from shoppingapp_sync.origin where owner_id=actor and list_id=p_list
+ and issued_at >= greatest(policy.complete_since,clock_timestamp()-make_interval(days=>policy.days))
+ and snapshot=body order by issued_at desc limit 1;
+ if not found then
+   insert into shoppingapp_sync.origin(owner_id,list_id,snapshot,issued_at)
+   values(actor,p_list,body,clock_timestamp()) returning * into result;
+ end if;
+ return result;
+end;
+$$;
+
 -- Domain-separated 128-bit key. The 32 raw hexadecimal digits are cast to uuid.
 -- A fresh snapshot therefore cannot renew the same operation after receipt GC.
 create function shoppingapp_sync.operation_key(p_owner uuid,p_marker uuid,p_nonce uuid)
