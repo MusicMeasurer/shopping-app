@@ -2032,7 +2032,7 @@ $$;
 -- 4.3: closed cancellation RPC; same immutable payload and parent lock as
 -- apply. A partial or terminal effect is never rolled back by cancellation.
 create function public.cancel_e4_list_intent_v2(p_marker uuid,p_operation uuid,p_payload jsonb)
-returns jsonb language plpgsql security definer set search_path='' as $
+returns jsonb language plpgsql security definer set search_path='' as $$
 begin
  perform shoppingapp_sync.require_protocol('v2');
  if jsonb_typeof(p_payload->'expected') is distinct from 'object'
@@ -2042,7 +2042,7 @@ begin
  perform shoppingapp_sync.cancel_scoped_intent(p_marker,p_operation,p_payload);
  return public.inspect_e4_list_receipt_v2(p_marker,p_operation,(p_payload->>'nonce')::uuid);
 end;
-$;
+$$;
 revoke all on function public.cancel_e4_list_intent_v2(uuid,uuid,jsonb) from public,anon,authenticated,service_role;
 
 create function public.resolve_e4_list_conflict_v2(p_marker uuid,p_operation uuid,p_nonce uuid,
