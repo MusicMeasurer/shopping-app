@@ -3,6 +3,50 @@ begin;
 create schema shoppingapp_sync;
 revoke all on schema shoppingapp_sync from public, anon, authenticated;
 
+-- A transactional, irreversible gate for legacy destructive list writers.
+-- Preparation leaves legacy available. Only the future reviewed cutover may
+-- grant new mutation RPCs and move the singleton to v2 in the same transaction.
+create table shoppingapp_sync.protocol (
+ singleton boolean primary key default true check(singleton),
+ phase text not null default 'legacy' check(phase in ('legacy','v2'))
+);
+insert into shoppingapp_sync.protocol default values;
+alter table shoppingapp_sync.protocol enable row level security;
+revoke all on shoppingapp_sync.protocol from public,anon,authenticated,service_role;
+
+create function shoppingapp_sync.prevent_protocol_downgrade() returns trigger
+language plpgsql set search_path='' as $$
+begin
+ if old.phase='v2' and new.phase is distinct from 'v2' then
+   raise exception 'Legacy protocol cannot be re-enabled' using errcode='55000';
+ end if;
+ return new;
+end;
+$$;
+create trigger sync_protocol_monotonic before update on shoppingapp_sync.protocol
+for each row execute function shoppingapp_sync.prevent_protocol_downgrade();
+
+-- Order: account deletion fence, protocol share, retention share (v2),
+-- operation lock, sorted domain locks. Switching the singleton takes an
+-- exclusive row lock and drains any transaction already holding a share.
+create function shoppingapp_sync.require_protocol(p_expected text) returns void
+language plpgsql set search_path='' as $$
+declare
+ actor uuid := auth.uid();
+ actual text;
+begin
+ if actor is null then raise exception 'Account unavailable' using errcode='42501'; end if;
+ perform pg_advisory_xact_lock_shared(shoppingapp_deletion.lock_key(actor));
+ if not shoppingapp_deletion.account_is_active() or not exists(select from auth.users where id=actor) then
+   raise exception 'Account unavailable' using errcode='42501';
+ end if;
+ select phase into strict actual from shoppingapp_sync.protocol where singleton for share;
+ if actual is distinct from p_expected then
+   raise exception 'Incompatible synchronization protocol' using errcode='55000';
+ end if;
+end;
+$$;
+
 create table shoppingapp_sync.retention (
  singleton boolean primary key default true check (singleton),
  days integer not null default 90 check (days between 1 and 3650),
@@ -249,15 +293,247 @@ create function public.capture_e4_list_origin_v2(p_list uuid)
 returns jsonb language plpgsql security definer set search_path='' as $$
 declare source shoppingapp_sync.origin;
 begin
+ perform shoppingapp_sync.require_protocol('v2');
  source := shoppingapp_sync.capture_list(p_list);
  return jsonb_build_object('marker',source.marker,'owner_id',source.owner_id,
    'list_id',source.list_id,'issued_at',source.issued_at,'snapshot',source.snapshot);
 end;
 $$;
 create function public.inspect_e4_list_intent_v2(p_marker uuid,p_operation uuid,p_nonce uuid)
-returns jsonb language sql security definer set search_path='' as $$
- select shoppingapp_sync.inspect_intent(p_marker,p_operation,p_nonce)
+returns jsonb language plpgsql security definer set search_path='' as $$
+begin
+ perform shoppingapp_sync.require_protocol('v2');
+ return shoppingapp_sync.inspect_intent(p_marker,p_operation,p_nonce);
+end;
 $$;
+-- The two old public entrypoints are replaced in place, not renamed. The
+-- legacy merge calls legacy completion as SECURITY DEFINER: both must check
+-- the gate before any effect. Refuse to overwrite a different function body.
+-- Digests match the reviewed 041 source and the actual lab catalog at 047.
+do $$
+declare
+ f record;
+begin
+ for f in select p.oid,p.proname,p.prosrc,p.prosecdef,p.proconfig from pg_proc p
+ where p.oid in ('public.complete_e4_list(uuid,uuid,bigint,text)'::regprocedure,
+                 'public.merge_e4_personal_lists(uuid,uuid,uuid,bigint,bigint,jsonb)'::regprocedure)
+ loop
+   if not f.prosecdef or f.proconfig is distinct from array['search_path=""']::text[]
+   or md5(f.prosrc) is distinct from case f.proname
+     when 'complete_e4_list' then '16df26a186af531c003398fc378c5ba7'
+     when 'merge_e4_personal_lists' then '985e18544dace6f4946c2c3f2558f632' end
+   or not has_function_privilege('authenticated',f.oid,'execute')
+   or has_function_privilege('anon',f.oid,'execute')
+   or has_function_privilege('service_role',f.oid,'execute') then
+     raise exception 'Legacy RPC drift: %',f.proname;
+   end if;
+ end loop;
+end;
+$$;
+
+create or replace function public.complete_e4_list(
+ p_operation uuid, p_list uuid, p_expected_revision bigint, p_mode text
+) returns jsonb language plpgsql security definer set search_path = ''
+as $$
+declare
+ v_actor uuid := auth.uid();
+ v_list public.shopping_lists%rowtype;
+ v_receipt public.e4_completion_receipts%rowtype;
+ v_hash text;
+ v_result jsonb;
+ v_archive uuid;
+ v_count integer;
+ v_item record;
+ v_rev bigint;
+ v_kind text;
+ v_feed_after bigint;
+begin
+ if v_actor is null or p_operation is null or p_list is null or p_expected_revision is null
+    or p_expected_revision < 0 or p_mode not in ('marked_only','all_purchased','none_purchased','archive_purchased','delete_list')
+    or p_mode is null then
+   raise exception 'Invalid completion arguments';
+ end if;
+ perform shoppingapp_sync.require_protocol('legacy');
+ v_hash := md5(pg_catalog.jsonb_build_array(p_list,p_expected_revision,p_mode)::text);
+ -- Serialized by actor+operation: replay remains safe even after a oneoff list disappears.
+ perform pg_advisory_xact_lock(hashtextextended(v_actor::text || ':' || p_operation::text,0));
+ select * into v_receipt from public.e4_completion_receipts
+   where owner_id=v_actor and operation_id=p_operation;
+ if found then
+   if v_receipt.payload_hash <> v_hash or v_receipt.list_id <> p_list then
+     raise exception 'Operation ID payload mismatch';
+   end if;
+   return v_receipt.result;
+ end if;
+ select * into v_list from public.shopping_lists
+   where id=p_list and owner_id=v_actor and deleted_at is null for update;
+ if not found then raise exception 'List unavailable'; end if;
+ if v_list.revision <> p_expected_revision then
+   raise exception 'List revision conflict';
+ end if;
+ select count(*) into v_count from public.shopping_items
+   where list_id=p_list and deleted_at is null and (p_mode <> 'archive_purchased' or purchased);
+ if p_mode = 'archive_purchased' and v_count = 0 then raise exception 'No marked purchases'; end if;
+ if v_count = 0 and p_mode <> 'delete_list' then raise exception 'Cannot complete an empty list'; end if;
+ -- E4 metadata 022 must be installed before this RPC.
+ v_kind := v_list.kind;
+ if p_mode in ('marked_only','all_purchased','archive_purchased') then
+   v_archive := gen_random_uuid();
+   insert into public.e4_archive_completions
+     (id,owner_id,source_list_id,source_list_name,operation_id)
+     values(v_archive,v_actor,p_list,v_list.name,p_operation);
+   insert into public.e4_archive_items
+     (completion_id,ordinal,source_item_id,name,quantity,unit)
+   select v_archive,row_number() over(order by i.created_at,i.id)-1,
+          i.id,i.name,i.quantity,i.unit
+   from public.shopping_items i
+   where i.list_id=p_list and i.deleted_at is null
+     and (p_mode='all_purchased' or i.purchased);
+   -- 'marked_only' with zero marks creates no archive.
+   if not exists (select 1 from public.e4_archive_items where completion_id=v_archive) then
+     delete from public.e4_archive_completions where id=v_archive;
+     v_archive := null;
+   end if;
+ end if;
+ select coalesce((select event_position from shoppingapp_internal.account_feed_positions where account_id=v_actor),0) into v_feed_after;
+ -- Preserve sync continuity: one tombstone per active item and a monotonic revision.
+ v_rev := v_list.revision;
+ for v_item in
+   select id,name,version from public.shopping_items
+   where list_id=p_list and deleted_at is null and (p_mode <> 'archive_purchased' or purchased)
+   order by created_at,id for update
+ loop
+   update public.shopping_items
+      set deleted_at=now(),version=version+1
+      where id=v_item.id;
+   v_rev := v_rev+1;
+   insert into public.list_changes(list_id,revision,item_id,kind,snapshot)
+     values(p_list,v_rev,v_item.id,'delete',
+            pg_catalog.jsonb_build_object('id',v_item.id,'name',v_item.name,
+              'deleted_at',now(),'version',v_item.version+1));
+ end loop;
+ if p_mode = 'delete_list' and v_count = 0 then
+   v_rev := v_rev + 1;
+ end if;
+ update public.shopping_lists
+   set revision=v_rev,
+       deleted_at=case when (v_kind='oneoff' and p_mode <> 'archive_purchased') or p_mode='delete_list' then now() else deleted_at end
+   where id=p_list;
+ v_result := pg_catalog.jsonb_build_object(
+   'operation_id',p_operation,'list_id',p_list,'archive_id',v_archive,
+   'mode',p_mode,'revision',v_rev,'item_count',v_count,'kind',v_kind);
+ insert into public.e4_completion_receipts(owner_id,operation_id,list_id,payload_hash,result)
+ values(v_actor,p_operation,p_list,v_hash,v_result);
+ perform shoppingapp_internal.annotate_e4_removals(v_actor,v_feed_after,p_list,p_operation,
+   case when p_mode='delete_list' then 'deleted' else 'completed' end,v_archive,null,null,null);
+ return v_result;
+end;
+$$;
+
+create or replace function public.merge_e4_personal_lists(
+  p_operation uuid, p_source uuid, p_target uuid,
+  p_source_revision bigint, p_target_revision bigint, p_items jsonb
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor uuid := auth.uid();
+  source_list public.shopping_lists%rowtype;
+  target_list public.shopping_lists%rowtype;
+  prior public.e4_list_operations%rowtype;
+  fingerprint text;
+  receipt jsonb;
+  entry record;
+  feed_after bigint;
+begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'Operation requires READ COMMITTED isolation' using errcode = '0A000';
+  end if;
+  if actor is null or p_operation is null or p_source is null or p_target is null or p_source = p_target
+      or p_source_revision is null or p_target_revision is null
+      or jsonb_typeof(p_items) is distinct from 'array' then
+    raise exception 'Invalid merge arguments' using errcode = '22023';
+  end if;
+  perform shoppingapp_sync.require_protocol('legacy');
+  fingerprint := md5(jsonb_build_array('personal-list-merge', p_source, p_target, p_source_revision, p_target_revision, p_items)::text);
+  perform pg_advisory_xact_lock(hashtextextended(actor::text || ':' || p_operation::text, 0));
+  select * into prior from public.e4_list_operations where actor_id = actor and operation_id = p_operation;
+  if found then
+    if prior.payload_hash <> fingerprint then raise exception 'Operation ID payload mismatch'; end if;
+    return prior.result;
+  end if;
+
+  perform l.id from public.shopping_lists l
+    where l.id in (p_source, p_target) and l.owner_id = actor order by l.id for update;
+  select * into source_list from public.shopping_lists where id = p_source and owner_id = actor and deleted_at is null;
+  select * into target_list from public.shopping_lists where id = p_target and owner_id = actor and deleted_at is null;
+  if source_list.id is null or target_list.id is null
+      or exists (select 1 from public.list_members where list_id in (p_source, p_target) and user_id <> actor) then
+    raise exception 'Personal list unavailable' using errcode = '42501';
+  end if;
+  if source_list.revision <> p_source_revision or target_list.revision <> p_target_revision then
+    raise exception 'List merge revision conflict' using errcode = '40001';
+  end if;
+
+  if exists (
+    select 1 from jsonb_to_recordset(p_items) as x(id uuid, name text, purchased boolean, quantity numeric, unit text)
+    left join public.shopping_items i on i.id = x.id and i.list_id in (p_source, p_target) and i.deleted_at is null
+    where i.id is null or x.purchased is null or x.name is null or length(btrim(x.name)) not between 1 and 120
+      or public.e4_item_name_key(x.name) = ''
+      or (i.list_id = p_target and x.name <> i.name)
+      or (x.quantity is not null and (not (x.quantity > 0 and x.quantity < 1000000000) or x.quantity <> round(x.quantity, 3)))
+      or (x.unit is not null and length(btrim(x.unit)) not between 1 and 30)
+  ) or exists (
+    select 1 from jsonb_to_recordset(p_items) as x(id uuid, name text)
+    group by public.e4_item_name_key(x.name) having count(*) > 1
+  ) or exists (
+    select 1 from jsonb_to_recordset(p_items) as x(id uuid)
+    group by x.id having count(*) > 1
+  ) or exists (
+    select 1 from public.shopping_items i
+    where i.list_id in (p_source, p_target) and i.deleted_at is null
+      and not exists (
+        select 1 from jsonb_to_recordset(p_items) as x(name text)
+        where public.e4_item_name_key(x.name) = public.e4_item_name_key(i.name)
+      )
+  ) then
+    raise exception 'Invalid list merge result' using errcode = '22023';
+  end if;
+
+  select coalesce((select event_position from shoppingapp_internal.account_feed_positions where account_id=actor),0) into feed_after;
+  for entry in
+    select i.id, i.version from public.shopping_items i
+    where i.list_id = p_target and i.deleted_at is null
+      and not exists (select 1 from jsonb_to_recordset(p_items) as x(id uuid) where x.id = i.id)
+  loop
+    perform public.apply_item_change(gen_random_uuid(), p_target, 'delete', entry.id, null, null, entry.version);
+  end loop;
+  for entry in
+    select i.list_id, i.created_at, i.version, x.* from jsonb_to_recordset(p_items)
+      as x(id uuid, name text, purchased boolean, quantity numeric, unit text)
+    join public.shopping_items i on i.id = x.id
+    where i.list_id = p_source or (i.purchased, i.quantity, i.unit) is distinct from (x.purchased, x.quantity, x.unit)
+    order by i.created_at, i.id
+  loop
+    if entry.list_id = p_source then
+      -- A moved item gets a new destination ID. The old ID remains a source tombstone for offline devices.
+      perform public.add_e4_ordered_item(gen_random_uuid(), p_target, gen_random_uuid(), entry.name,
+        entry.purchased, entry.quantity, entry.unit, entry.created_at);
+    else
+      perform public.apply_e4_item_change(gen_random_uuid(), p_target, 'update', entry.id, entry.name,
+        entry.purchased, entry.version, entry.quantity, entry.unit);
+    end if;
+  end loop;
+  perform public.complete_e4_list(gen_random_uuid(), p_source, p_source_revision, 'delete_list');
+  receipt := jsonb_build_object('operation_id', p_operation, 'source_id', p_source, 'target_id', p_target);
+  insert into public.e4_list_operations(actor_id, operation_id, list_id, payload_hash, result)
+    values(actor, p_operation, p_target, fingerprint, receipt);
+  perform shoppingapp_internal.annotate_e4_removals(actor,feed_after,p_source,p_operation,'merged',null,p_target,target_list.name,null);
+  perform shoppingapp_internal.annotate_e4_removals(actor,feed_after,p_target,p_operation,'merged',null,p_target,target_list.name,null);
+  return receipt;
+end;
+$$;
+
 revoke all on function public.capture_e4_list_origin_v2(uuid),
  public.inspect_e4_list_intent_v2(uuid,uuid,uuid) from public,anon,authenticated,service_role;
 revoke all on schema shoppingapp_sync from service_role;

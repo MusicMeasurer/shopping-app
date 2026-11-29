@@ -118,6 +118,18 @@ grant execute on function public.capture_e4_list_origin_v2(uuid),
  public.inspect_e4_list_intent_v2(uuid,uuid,uuid) to authenticated;
 set local role authenticated;
 do $$
+begin
+ begin
+   perform public.capture_e4_list_origin_v2('48000000-0000-4000-8000-000000000021');
+   raise exception 'New read RPC allowed before cutover' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+end;
+$$;
+reset role;
+update shoppingapp_sync.protocol set phase='v2' where singleton;
+set local role authenticated;
+do $$
 declare
  own_list uuid := '48000000-0000-4000-8000-000000000021';
  foreign_list uuid := '48000000-0000-4000-8000-000000000022';
@@ -192,4 +204,55 @@ begin
 end;
 $$;
 reset role;
+rollback;
+
+-- Rehearse the switch without changing production or persisting activation.
+-- Keep the old EXECUTE grants in this fixture to prove the body guard itself.
+begin;
+insert into auth.users(id) values ('48000000-0000-4000-8000-000000000041');
+insert into public.shopping_lists(id,owner_id,name) values
+ ('48000000-0000-4000-8000-000000000042','48000000-0000-4000-8000-000000000041','Old source'),
+ ('48000000-0000-4000-8000-000000000043','48000000-0000-4000-8000-000000000041','Old target');
+insert into public.shopping_items(id,list_id,name,purchased) values
+ ('48000000-0000-4000-8000-000000000044','48000000-0000-4000-8000-000000000042','Purchase',true);
+update shoppingapp_sync.protocol set phase='v2' where singleton;
+do $$
+begin
+ begin
+   update shoppingapp_sync.protocol set phase='legacy' where singleton;
+   raise exception 'Cutover downgrade accepted' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+end;
+$$;
+set local role authenticated;
+select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000041',true);
+do $$
+begin
+ begin
+   perform public.complete_e4_list(gen_random_uuid(),'48000000-0000-4000-8000-000000000042',0,'all_purchased');
+   raise exception 'Legacy completion passed cutover' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+ begin
+   perform public.merge_e4_personal_lists(gen_random_uuid(),'48000000-0000-4000-8000-000000000042',
+     '48000000-0000-4000-8000-000000000043',0,0,
+     '[{"id":"48000000-0000-4000-8000-000000000044","name":"Purchase","purchased":true}]');
+   raise exception 'Legacy merge passed cutover' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+end;
+$$;
+reset role;
+do $$
+begin
+ if (select count(*) from public.shopping_lists where owner_id='48000000-0000-4000-8000-000000000041' and deleted_at is null)<>2
+ or not exists(select from public.shopping_items where id='48000000-0000-4000-8000-000000000044' and deleted_at is null)
+ or exists(select from public.e4_archive_completions where owner_id='48000000-0000-4000-8000-000000000041')
+ or exists(select from public.e4_completion_receipts where owner_id='48000000-0000-4000-8000-000000000041')
+ or exists(select from public.e4_list_operations where actor_id='48000000-0000-4000-8000-000000000041') then
+   raise exception 'Rejected legacy RPC left domain effects';
+ end if;
+end;
+$$;
 rollback;
