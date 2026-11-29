@@ -410,3 +410,59 @@ export function recordListIntentReceipt(queue:ListIntentQueueState,incoming:List
       !receipt.conflicts.some(c=>c.conflict_id===pendingDecision.conflictId&&Number(c.revision)<=pendingDecision.revision)
   return {...queue,generation:queue.generation+1,receipt,unknown:false,...(settled?{command:undefined}:{})}
 }
+
+/** Read-only, scope-bound evidence from 048. Unknown is never a tombstone
+ * proof, even if a stale archive entry or a missing active item exists. */
+export type RemovalEvidence =
+  | {status:'unknown';listId:string;itemId:string|null;expired:boolean|null}
+  | {status:'active';listId:string;itemId:string|null;expired:boolean;version:number;kind?:'permanent'|'oneoff'}
+  | {status:'archived';listId:string;itemId:string;expired:boolean;version:number;evidenceOperationId:string;archiveId:string;archiveOrdinal:number}
+  | {status:'deleted';listId:string;itemId:string|null;expired:boolean;version:number;evidenceOperationId:string}
+  | {status:'moved';listId:string;itemId:string;expired:boolean;version:number;evidenceOperationId:string;destinationListId:string;destinationItemId:string}
+  | {status:'merged';listId:string;itemId:null;expired:boolean;version:number;evidenceOperationId:string;targetListId:string}
+export function parseRemovalEvidence(raw:unknown,listId:string,itemId:string|null):RemovalEvidence{
+  entityId(listId);if(itemId!==null)entityId(itemId)
+  const row=obj(raw)
+  if(row.status==='unknown'&&Object.keys(row).length===1)return {status:'unknown',listId,itemId,expired:null}
+  if(row.list_id!==listId||row.item_id!==itemId||typeof row.expired!=='boolean')throw error()
+  const common={listId,itemId,expired:row.expired}
+  if(row.status==='unknown'){
+    if(Object.keys(row).some(k=>!['status','list_id','item_id','expired'].includes(k)))throw error()
+    return {...common,status:'unknown'}
+  }
+  const version=integer(itemId===null?row.revision:row.version)
+  if(row.status==='active'){
+    if(itemId===null&&row.kind!=='permanent'&&row.kind!=='oneoff')throw error()
+    return {...common,status:'active',version,...(itemId===null?{kind:row.kind as 'permanent'|'oneoff'}:{})}
+  }
+  const evidenceOperationId=row.evidence_operation_id
+  if(typeof evidenceOperationId!=='string'||!hashUuid.test(evidenceOperationId))throw error()
+  const proof={...common,version,evidenceOperationId}
+  if(row.status==='deleted'){
+    if(row.destination_list_id!=null||row.destination_item_id!=null||row.target_list_id!=null)throw error()
+    return {...proof,status:'deleted'}
+  }
+  if(row.status==='archived'&&itemId!==null)return {...proof,itemId,status:'archived',
+    archiveId:entityId(row.archive_id),archiveOrdinal:integer(row.archive_ordinal)}
+  if(row.status==='moved'&&itemId!==null){
+    const destinationListId=entityId(row.destination_list_id),destinationItemId=entityId(row.destination_item_id)
+    if(destinationListId===listId||destinationItemId===itemId)throw error()
+    return {...proof,itemId,status:'moved',destinationListId,destinationItemId}
+  }
+  if(row.status==='merged'&&itemId===null){
+    const targetListId=entityId(row.target_list_id)
+    if(targetListId===listId)throw error()
+    return {...proof,itemId:null,status:'merged',targetListId}
+  }
+  throw error()
+}
+export async function inspectRemovalEvidence(client:Pick<SupabaseClient,'rpc'>,ownerId:string,origin:ListOrigin,
+  itemId:string|null,isActive:()=>boolean):Promise<RemovalEvidence>{
+  if(!isActive()||origin.ownerId!==ownerId)throw error()
+  entityId(ownerId);entityId(origin.marker);entityId(origin.listId)
+  if(itemId!==null)entityId(itemId)
+  const {data,error:rpcError}=await client.rpc('inspect_e4_removal_v2',{p_marker:origin.marker,p_list:origin.listId,p_item:itemId})
+  if(!isActive())throw error()
+  if(rpcError)throw rpcError
+  return parseRemovalEvidence(data,origin.listId,itemId)
+}

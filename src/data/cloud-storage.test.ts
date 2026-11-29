@@ -141,3 +141,33 @@ it('upgrades v20 additively and rejects a pre-successor v20 client', async () =>
   await storage.close()
   await expect(openDB(name,20)).rejects.toMatchObject({name:'VersionError'})
 })
+
+it('keeps proven archived edit as an explicit conflict and creates only an independent queued purchase on confirmation',async()=>{
+  const accountId=crypto.randomUUID(),storage=createStorage('late-archive-'+crypto.randomUUID())
+  const localListId='groceries',item=createItem(localListId,'Milk')
+  await storage.bindAccountList(accountId,localListId,remoteListId)
+  await storage.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:1}])
+  await storage.saveAccountItem(accountId,item);await storage.recordAccountItemVersion(accountId,remoteListId,item.id,1)
+  const edited={...item,name:'Milk edited',quantity:2,unit:'l'}
+  const op={kind:'cloud-update' as const,operationId:crypto.randomUUID(),localListId,remoteListId,itemId:item.id,
+    expectedVersion:1,item:edited}
+  await storage.saveAccountEdit(accountId,op)
+  const claimed=await storage.claimAccountPending(accountId,op.operationId)
+  if(claimed.kind!=='cloud-update')throw new Error('fixture')
+  const proof={status:'archived' as const,listId:remoteListId,itemId:item.id,version:2,expired:false,
+    evidenceOperationId:crypto.randomUUID(),archiveId:crypto.randomUUID(),archiveOrdinal:0}
+  await storage.reconcileRejectedEdit(accountId,claimed,{conflict:{operationId:op.operationId,localListId,remoteListId,
+    item:edited,remoteVersion:2,deleted:'cloud',lateRemoval:proof}})
+  expect(await storage.readSyncableAccountPending(accountId)).toEqual([])
+  await expect(storage.reconcileRejectedEdit(accountId,claimed,{serverVersion:2})).rejects.toThrow('подтверждение')
+  const newItem={...edited,id:crypto.randomUUID(),createdAt:Date.now()}
+  const replacement={kind:'cloud-add' as const,operationId:crypto.randomUUID(),localListId,remoteListId,itemId:newItem.id,item:newItem,
+    preserveCreatedAt:true as const}
+  await expect(storage.reconcileRejectedEdit(accountId,claimed,{serverVersion:2,lateResolution:{...proof,archiveOrdinal:1},replacement})).rejects.toThrow()
+  await storage.reconcileRejectedEdit(accountId,claimed,{serverVersion:2,lateResolution:proof,replacement})
+  expect(await storage.readAccountItems(accountId)).toEqual([newItem])
+  expect(await storage.readAccountPending(accountId)).toEqual([replacement])
+  expect((await storage.readAccountItemVersions(accountId)).find(v=>v.itemId===item.id)?.version).toBe(2)
+  expect(await storage.readAccountArchive(accountId)).toBeNull()
+  await storage.close()
+})

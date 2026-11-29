@@ -1,4 +1,5 @@
 import type { Item } from '../domain/shopping'
+import type { RemovalEvidence } from './list-intent-origin'
 
 type Field = 'name' | 'purchased' | 'amount'
 export type EditTimes = Partial<Record<Field, number>>
@@ -32,4 +33,5 @@ export interface ItemDeletionConflict {
   item: Item
   remoteVersion: number
   deleted: 'local' | 'cloud'
+  lateRemoval?: Extract<RemovalEvidence,{status:'archived'|'deleted'}>
 }

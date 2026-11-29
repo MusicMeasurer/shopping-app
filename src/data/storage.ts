@@ -13,7 +13,7 @@ import { verifyReceiptArchives,mergeVerifiedArchive,type CloudArchiveCompletion,
 import type { CloudListChange } from './e4-cloud-list-operations'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { CompletionMode } from './cloud-completion-rpc'
-import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListOrigin, type OriginItemStep, projectOriginItems, makeSavedListIntent, type ListIntentMode } from './list-intent-origin'
+import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListOrigin, type RemovalEvidence, type OriginItemStep, projectOriginItems, makeSavedListIntent, type ListIntentMode } from './list-intent-origin'
 import { PendingOperationMissingError, type PendingItemOperation, type CloudPendingOperation } from './pending-operations'
 import type { ItemCancellation, ItemCancellationReceipt } from './item-cancellation'
 
@@ -280,6 +280,7 @@ interface ScopedOperation {
   syncError?: boolean
   conflict?: ItemDeletionConflict
   deferred?: boolean
+  lateReview?: RemovalEvidence
 }
 /** The claimed payload is immutable; further edits live in a durable successor.
  * Cancellation, conflict, failed delivery and new-item semantics stay distinct. */
@@ -2804,14 +2805,21 @@ export function createStorage(name = 'shopping-app') {
       const rows = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
       return rows.filter(row => !row.conflict && !row.deferred && !row.cancellationId).map(row => row.operation)
     },
+    async readLateItemReviews(accountId:string){
+      const db=await database
+      if(await db.get('accountDeletions',accountId))return []
+      return (await db.getAllFromIndex('accountOperations','byAccount',accountId)).flatMap(row=>
+        row.lateReview?[{operation:row.operation,evidence:row.lateReview}]:[])
+    },
     async readItemDeletionConflicts(accountId: string): Promise<ItemDeletionConflict[]> {
       const rows = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
       return rows.flatMap(row => row.conflict ? [row.conflict] : [])
     },
     async reconcileRejectedEdit(
       accountId: string, operation: CloudPendingOperation,
-      decision: { conflict: ItemDeletionConflict } | { defer: true } | {
-        serverVersion: number; serverItem?: Item; replacement?: CloudPendingOperation; fieldChangedAt?: EditTimes
+      decision: { conflict: ItemDeletionConflict } | { defer: true; lateReview?:RemovalEvidence } | {
+        serverVersion: number; serverItem?: Item; replacement?: CloudPendingOperation; fieldChangedAt?: EditTimes;
+        lateResolution?:Extract<RemovalEvidence,{status:'archived'|'deleted'}>
       },
     ): Promise<void> {
       const tx = (await database).transaction(['accountDeletions', 'accountOperations', 'accountItems', 'accountItemVersions', 'accountListMappings'], 'readwrite')
@@ -2830,11 +2838,38 @@ export function createStorage(name = 'shopping-app') {
           listSyncLedger.queued(accountId, operation.operationId, [operation.localListId], 'items', [operation.itemId])
           return
         }
+        // A proven removal conflict cannot be dismissed by the legacy
+        // tombstone-only resolver. Compare the exact evidence and keep the
+        // original intent if the proposed replacement collides.
+        if(current.conflict?.lateRemoval&&(!('serverVersion' in decision)||
+          stableIntentJson(current.conflict.lateRemoval)!==stableIntentJson(decision.lateResolution)))
+          throw new Error('Требуется подтверждение судьбы товара.')
+        if('serverVersion' in decision&&decision.lateResolution){
+          const proof=decision.lateResolution
+          if(proof.listId!==operation.remoteListId||proof.itemId!==operation.itemId||proof.version!==decision.serverVersion||
+            proof.version<= (operation.kind==='cloud-add'?0:operation.expectedVersion)||decision.serverItem||
+            (proof.status!=='archived'&&proof.status!=='deleted')||
+            (!current.conflict&&operation.kind!=='cloud-delete')||
+            (decision.replacement&&(decision.replacement.kind!=='cloud-add'||!current.conflict||
+              decision.replacement.itemId===operation.itemId||decision.replacement.operationId===operation.operationId||
+              decision.replacement.remoteListId!==operation.remoteListId||decision.replacement.localListId!==operation.localListId||
+              decision.replacement.item.id!==decision.replacement.itemId||
+              !sameItemSnapshot({...current.conflict.item,id:decision.replacement.itemId,name:decision.replacement.item.name,
+                createdAt:decision.replacement.item.createdAt},decision.replacement.item))))
+            throw new Error('Invalid late removal resolution')
+          if(decision.replacement?.kind==='cloud-add'){
+            const replacement=decision.replacement,rows=await tx.objectStore('accountItems').index('byAccount').getAll(accountId)
+            if(!mapping?.metadata||await queue.get(accountKey(accountId,replacement.operationId))||
+              await tx.objectStore('accountItemVersions').get(accountKey(accountId,replacement.itemId))||
+              rows.some(r=>r.item.id===replacement.itemId))throw new Error('Invalid independent purchase')
+            checkItemNames(rows.filter(r=>r.item.id!==operation.itemId).map(r=>r.item),[replacement.item])
+          }
+        }
         if ('conflict' in decision) {
           await queue.put({ ...current, conflict: current.following && !current.conflict && decision.conflict.deleted === 'cloud'
             ? { ...decision.conflict, item: current.following.item } : decision.conflict })
         } else if ('defer' in decision) {
-          await queue.put({ ...current, deferred: true })
+          await queue.put({ ...current, deferred: true,...(decision.lateReview?{lateReview:decision.lateReview}:{}) })
         } else {
           const { serverVersion, serverItem } = decision
           let replacement = decision.replacement

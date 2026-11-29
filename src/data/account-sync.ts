@@ -13,6 +13,7 @@ import { planReconciliation } from './reconciliation-plan'
 import { applyRemoteMutation, type RemoteMutation } from './remote-mutation'
 import { resolveVersionedMutation } from './versioned-mutation'
 import { flushItemCancellations, type CancellationStorage } from './item-cancellation'
+import { inspectRemovalEvidence,type RemovalEvidence } from './list-intent-origin'
 
 const itemFlushes = new WeakMap<object, Map<string, Promise<unknown>>>()
 
@@ -42,7 +43,7 @@ export async function serializeAccountItemFlush<T>(storage: object, accountId: s
  * versions, and account-list bindings must be explicitly verified.
  */
 export function createAccountSync(
-  storage: Pick<Storage, 'readAccountItems' | 'readAccountPending' | 'claimAccountPending' | 'acknowledgeAccountPending' | 'readAccountListMappings' | 'commitAccountReceipt' | 'importRemoteOnlyBatch' | 'readAccountItemVersions' | 'applyReviewedRemoteDeletions' | 'reconcileRejectedEdit' | 'readSyncableAccountPending' | 'applyVersionedItemChanges'> & Partial<CancellationStorage>,
+  storage: Pick<Storage, 'readAccountItems' | 'readAccountPending' | 'claimAccountPending' | 'acknowledgeAccountPending' | 'readAccountListMappings' | 'commitAccountReceipt' | 'importRemoteOnlyBatch' | 'readAccountItemVersions' | 'applyReviewedRemoteDeletions' | 'reconcileRejectedEdit' | 'readSyncableAccountPending' | 'applyVersionedItemChanges'> & Partial<CancellationStorage & Pick<Storage,'readAccountListOrigin'>>,
   client: Pick<SupabaseClient, 'from' | 'rpc'>,
   options: {
     accountId: string
@@ -52,6 +53,8 @@ export function createAccountSync(
     onReconciled?: () => void
     resolveMutation?: (operation: PendingItemOperation) => RemoteMutation
     onlyItemId?: string
+    /** Candidate 048 only; callers must negotiate the protocol first. */
+    v2Removal?: boolean
   },
 ) {
   const { accountId, remoteListId, localListId, isActive, resolveMutation = resolveVersionedMutation } = options
@@ -269,11 +272,32 @@ export function createAccountSync(
     return { item, version: row?.version ?? tombstone?.version, fieldChangedAt: row?.fieldChangedAt ?? {} }
   }
 
+  async function removalEvidence(itemId:string|null):Promise<RemovalEvidence>{
+    const origin=await storage.readAccountListOrigin?.(accountId,localListId)
+    assertActive()
+    if(!origin||origin.listId!==remoteListId)return {status:'unknown',listId:remoteListId,itemId,expired:null}
+    return inspectRemovalEvidence(client,accountId,origin,itemId,isActive)
+  }
   async function handleRejected(operation: PendingItemOperation, error: unknown): Promise<boolean> {
     if (operation.kind !== 'cloud-update' && operation.kind !== 'cloud-delete') return false
     const message = (error as { message?: string } | null)?.message
-    if (message !== 'Version conflict' && message !== 'Item unavailable') return false
+    if (message !== 'Version conflict' && message !== 'Item unavailable' &&
+      !(options.v2Removal&&message==='List unavailable')) return false
     const state = await fetchItemState(operation.itemId)
+    if(options.v2Removal&&!state.item){
+      const proof=await removalEvidence(operation.itemId)
+      assertActive()
+      if((proof.status==='archived'||proof.status==='deleted')&&!proof.expired&&proof.version>operation.expectedVersion&&
+        (state.version===undefined||state.version===proof.version)){
+        if(operation.kind==='cloud-delete'){
+          await storage.reconcileRejectedEdit(accountId,operation,{serverVersion:proof.version,lateResolution:proof})
+          if(proof.status==='archived')ledger?.notifyCancellation(accountId,'Удаление не выполнено: покупка уже сохранена в архиве.')
+        }else await storage.reconcileRejectedEdit(accountId,operation,{conflict:{operationId:operation.operationId,
+          localListId,remoteListId,item:operation.item,remoteVersion:proof.version,deleted:'cloud',lateRemoval:proof}})
+      }else await storage.reconcileRejectedEdit(accountId,operation,{defer:true,lateReview:proof})
+      options.onReconciled?.()
+      return true
+    }
     if (state.version === undefined || state.version <= operation.expectedVersion) return false
     const serverVersion = state.version
     const serverItem = state.item
@@ -309,13 +333,33 @@ export function createAccountSync(
     return true
   }
 
-  async function resolveItemDeletion(conflict: ItemDeletionConflict, keepItem: boolean) {
+  async function resolveItemDeletion(conflict: ItemDeletionConflict, keepItem: boolean, replacementName?:string) {
     await verifyMapping()
     const operation = (await storage.readAccountPending(accountId))
       .find(row => row.operationId === conflict.operationId)
     if (!operation || (operation.kind !== 'cloud-delete' && operation.kind !== 'cloud-update') ||
         operation.remoteListId !== remoteListId || operation.localListId !== localListId)
       throw new Error('Conflict is no longer available')
+    if(conflict.lateRemoval){
+      if(!options.v2Removal||operation.kind!=='cloud-update')throw new Error('Требуется сверка судьбы товара.')
+      const proof=await removalEvidence(operation.itemId)
+      if((proof.status!=='archived'&&proof.status!=='deleted')||JSON.stringify(proof)!==JSON.stringify(conflict.lateRemoval))
+        throw new Error('Состояние товара изменилось. Повторите сверку.')
+      let replacement
+      if(keepItem){
+        const list=await removalEvidence(null)
+        if(list.status!=='active')throw new Error('Исходный список недоступен. Требуется отдельное восстановление.')
+        const name=replacementName===undefined?conflict.item.name:replacementName.trim()
+        if(!name||name.length>120)throw new Error('Введите название товара.')
+        const item={...conflict.item,name,id:crypto.randomUUID(),createdAt:Date.now()}
+        replacement={kind:'cloud-add' as const,operationId:crypto.randomUUID(),localListId,remoteListId,itemId:item.id,item,
+          preserveCreatedAt:true as const}
+      }
+      assertActive()
+      await storage.reconcileRejectedEdit(accountId,operation,{serverVersion:proof.version,lateResolution:proof,replacement})
+      options.onReconciled?.()
+      return
+    }
     const state = await fetchItemState(operation.itemId)
     if (state.version === undefined || Boolean(state.item) !== (conflict.deleted === 'local'))
       throw new Error('Cloud item changed; synchronize again')

@@ -12,7 +12,7 @@ import { flushItemCancellations } from './item-cancellation'
 /** Keep dependent edits to one item in separate waves. Independent items get individual receipts. */
 export function flushAccountBatch(
   storage: Storage, client: SupabaseClient, accountId: string, isActive: () => boolean, onReconciled: () => void,
-  onlyListId?: string, onlyItemId?: string,
+  onlyListId?: string, onlyItemId?: string,v2Removal=false,
 ) {
   return serializeAccountItemFlush(storage, accountId, async () => {
     const ledger = syncLedger(storage)
@@ -71,7 +71,7 @@ export function flushAccountBatch(
         markSync('batch-rejected', 'rejected')
         const operation = claimed[index]
         const sync = createAccountSync(storage, client, {
-          accountId, isActive, localListId: operation.localListId, remoteListId: operation.remoteListId, onReconciled,
+          accountId, isActive, localListId: operation.localListId, remoteListId: operation.remoteListId, onReconciled,v2Removal,
         })
         if (!reconciled.has(mutation.itemId) && await sync.handleRejected(claimed[index], outcome)) {
           reconciled.add(mutation.itemId)

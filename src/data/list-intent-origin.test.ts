@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { parseRemovalEvidence,inspectRemovalEvidence } from './list-intent-origin'
 import { makeSavedListIntent, initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, createListIntentTransport, parseListIntentReceipt, captureListOrigin, captureMergeOrigins, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -205,4 +206,21 @@ describe('048 durable command transitions',()=>{
     expect(()=>recordListIntentReceipt(done,{operationId,state:'unknown'},'inspect')).toThrow()
     expect(()=>stageListIntentCommand(done,'cancel')).toThrow()
   })
+})
+
+it('validates removal proof scope, exact archive position and account switch',async()=>{
+  const base={list_id:listId,item_id:itemId,expired:false,version:4,evidence_operation_id:operationId}
+  const archived={...base,status:'archived',archive_id:crypto.randomUUID(),archive_ordinal:0}
+  expect(parseRemovalEvidence(archived,listId,itemId)).toMatchObject({status:'archived',version:4,archiveOrdinal:0})
+  expect(parseRemovalEvidence({status:'unknown'},listId,itemId)).toEqual({status:'unknown',listId,itemId,expired:null})
+  for(const invalid of [{...archived,item_id:nonce},{...archived,archive_ordinal:-1},{...archived,archive_id:'bad'},
+    {...base,status:'moved',destination_list_id:listId,destination_item_id:itemId},
+    {...base,status:'unknown'}])expect(()=>parseRemovalEvidence(invalid,listId,itemId)).toThrow()
+  const origin=parseListOrigin(envelope,ownerId,listId)
+  const rpc=vi.fn().mockResolvedValue({data:archived,error:null})
+  expect(await inspectRemovalEvidence({rpc} as never,ownerId,origin,itemId,()=>true)).toMatchObject({status:'archived'})
+  expect(rpc).toHaveBeenCalledWith('inspect_e4_removal_v2',{p_marker:marker,p_list:listId,p_item:itemId})
+  let active=true
+  rpc.mockImplementationOnce(async()=>{active=false;return {data:archived,error:null}})
+  await expect(inspectRemovalEvidence({rpc} as never,ownerId,origin,itemId,()=>active)).rejects.toThrow()
 })
