@@ -169,3 +169,20 @@ it('waits for pending dependencies in both merge scopes before the original inte
   expect(await db.transitionListIntent(key,0,{kind:'stage',action:'apply'})).toMatchObject({kind:'saved',state:{delivery:'claimed',saved}})
   await db.close()
 })
+
+it('preserves both offline merge snapshots without an origin and cannot send a legacy merge',async()=>{
+  const {db,source,target,expected,operationId,sourceItem,targetItem}=await fixture()
+  await db.queueLocalListMerge(accountId,expected,new Map(),operationId,'review')
+  const [merge]=await db.readQueuedListMerges(accountId)
+  const key={accountId,operationId,localListId:source.id,remoteListId:source.id,kind:'merge' as const}
+  expect(merge.reviewOnly).toBe(true)
+  await expect(db.prepareQueuedListMerge(accountId,merge,{sourceRevision:1,targetRevision:1})).rejects.toThrow('legacy merge')
+  await expect(db.finishQueuedListMerge(accountId,merge)).rejects.toThrow('legacy merge')
+  expect(await db.readUnsentListIntentReview(key)).toMatchObject({reason:'missing-origin',mode:'merge',
+    source:{listId:source.id,items:[[sourceItem.id,sourceItem.name,false,null,null]]},
+    target:{listId:target.id,items:[[targetItem.id,targetItem.name,false,null,null]]}})
+  expect(await db.discardUnsentListIntentReview(key,0)).toBe(true)
+  expect(await db.readQueuedListMerges(accountId)).toEqual([])
+  expect(await db.readAccountItems(accountId)).toEqual(expect.arrayContaining([sourceItem,targetItem]))
+  await db.close()
+})

@@ -2,6 +2,8 @@ import 'fake-indexeddb/auto'
 import { describe, expect, it } from 'vitest'
 import { createStorage, type CloudCompletionIntent } from './storage'
 import { createItem } from '../domain/shopping'
+import { createListIntentWorker } from './list-intent-worker'
+import { vi } from 'vitest'
 import { makeSavedListIntent, type ListOrigin } from './list-intent-origin'
 
 const accountId = 'account-a'
@@ -407,4 +409,40 @@ it('keeps the original intention unsent when a dependency is rejected and reconc
   expect(await db.transitionListIntent(key,0,{kind:'cancel-unsent'})).toEqual({kind:'cancelled'})
   expect(await db.readAccountItems(accountId)).toMatchObject([{name:'Remote',purchased:false}])
   await db.close()
+})
+
+it('persists an offline intention without a marker, compares read-only and discards only on explicit action',async()=>{
+  const name='no-origin-'+crypto.randomUUID(),accountId=crypto.randomUUID(),db=createStorage(name)
+  const localListId='groceries',remoteListId=crypto.randomUUID(),operationId=crypto.randomUUID()
+  const item=createItem(localListId,'Milk')
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:1}])
+  await db.saveAccountItem(accountId,item)
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'none_purchased' as const,createdAt:100}
+  const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
+  await db.queueAccountCompletion(request,true,'review')
+  await db.close()
+  const again=createStorage(name)
+  expect((await again.readAccountCompletionRequests(accountId))[0]).toMatchObject({reviewOnly:true,operationId})
+  expect((await again.readAccountCompletionRequests(accountId))[0].v2).toBeUndefined()
+  await expect(again.beginAccountCompletion({...request,expectedRevision:1,itemIds:[item.id]},true)).rejects.toThrow('legacy completion')
+  await expect(again.saveAccountItem(accountId,{...item,name:'Changed'})).rejects.toThrow('Completion pending')
+  const rpc=vi.fn().mockResolvedValue({data:{position:'5',lists:[{id:remoteListId,owner_id:accountId,name:'Changed remotely',
+    kind:'oneoff',position:0,revision:2}],items:[]},error:null})
+  const worker=createListIntentWorker(again,{rpc} as never,accountId,()=>true)
+  expect(await worker.advance(key)).toEqual({kind:'stale'})
+  expect(rpc).not.toHaveBeenCalled()
+  const review=await worker.reviewUnsent(key)
+  expect(review).toMatchObject({local:{reason:'missing-origin',mode:'none_purchased',source:{name:'Groceries',kind:'permanent',
+    items:[[item.id,'Milk',false,null,null]]}},serverPosition:'5',
+    server:[{entity:'list',metadata:{name:'Changed remotely',kind:'oneoff'}}]})
+  expect(await again.readAccountItems(accountId)).toEqual([item])
+  expect(await again.readAccountFeedPosition(accountId)).toBeUndefined()
+  expect(await again.readAccountListOrigin(accountId,localListId)).toBeUndefined()
+  expect(await worker.discardReviewedUnsent(key,1)).toBe(false)
+  expect(await worker.discardReviewedUnsent(key,0)).toBe(true)
+  expect(await again.readAccountCompletionRequests(accountId)).toEqual([])
+  expect(await again.readAccountItems(accountId)).toEqual([item])
+  expect(rpc.mock.calls.map(([method])=>method)).toEqual(['snapshot_e4_account_changes'])
+  await again.close()
 })

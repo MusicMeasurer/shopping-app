@@ -68,6 +68,7 @@ export interface CloudCompletionRequest {
   confirmedItemIds?: readonly string[]
   createdAt: number
   v2?: ListIntentQueueState
+  reviewOnly?: true
 }
 interface ScopedCompletionRequest extends CloudCompletionRequest { key: string; items: string }
 
@@ -119,9 +120,16 @@ export interface QueuedListMerge {
   target: { localListId: string; remoteListId: string }
   revisions?: { sourceRevision: number; targetRevision: number }
   v2?: ListIntentQueueState
+  reviewOnly?: true
 }
 export type ListIntentQueueKey = Readonly<{
   accountId:string; operationId:string; localListId:string; remoteListId:string; kind:'completion'|'merge'
+}>
+export type ListIntentReview = Readonly<{
+  key:ListIntentQueueKey;generation:number;reason:'missing-origin'|'unsent-reconciliation';
+  mode:ListIntentMode;source:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
+  target?:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
+  mergeChoices?:readonly [string,MergeChoice][]
 }>
 export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string}>
 export class TerminalFeedEvidenceMissing extends Error {
@@ -222,6 +230,9 @@ interface ScopedListMapping {
   symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin; originSteps?: OriginItemStep[]
 }
 
+function isCandidateListIntent(row:{v2?:ListIntentQueueState;reviewOnly?:true}|undefined):boolean{
+  return !!(row?.v2||row?.reviewOnly)
+}
 function mergeTouches(merge: QueuedListMerge | undefined, id: string) {
   return merge?.source.localListId === id || merge?.target.localListId === id
 }
@@ -646,11 +657,14 @@ export function createStorage(name = 'shopping-app') {
         for (const change of row.pendingMetadata ?? []) add(change.operationId,
           [change.localListId, change.targetId ? local.get(change.targetId) : undefined], 'lists', false, undefined, undefined, change.change.action)
         const merge = row.pendingMerge
-        if (merge) add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', false, undefined, undefined, 'merge')
+        if (merge) {
+          add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', !!merge.reviewOnly, undefined, undefined, 'merge')
+          if(merge.reviewOnly||merge.v2?.delivery==='unsent')rows.get(merge.operationId)!.canCancelList=true
+        }
       }
       const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
       for (const row of requests) {
-        add(row.operationId, [row.localListId], 'lists', false, undefined, undefined, completionAction(row.mode))
+        add(row.operationId, [row.localListId], 'lists', !!row.reviewOnly, undefined, undefined, completionAction(row.mode))
         const work = rows.get(row.operationId)
         if (work) {
           work.completionItems = (JSON.parse(row.items) as CompletionItems)
@@ -1755,9 +1769,9 @@ export function createStorage(name = 'shopping-app') {
         const old=await store.get(accountKey(accountId,item.id))
         const scopes=new Set([item.listId,old?.item.listId])
         if((await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId))
-          .some(row=>row.v2&&scopes.has(row.localListId)))throw new Error('Completion pending; list edits are temporarily locked')
+          .some(row=>(row.v2||row.reviewOnly)&&scopes.has(row.localListId)))throw new Error('Completion pending; list edits are temporarily locked')
         if((await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
-          .some(row=>row.pendingMerge?.v2&&[...scopes].some(id=>id&&mergeTouches(row.pendingMerge,id))))
+          .some(row=>(row.pendingMerge?.v2||row.pendingMerge?.reviewOnly)&&[...scopes].some(id=>id&&mergeTouches(row.pendingMerge,id))))
           throw new Error('Объединение этих списков ожидает синхронизации.')
         checkItemNames((await store.index('byAccount').getAll(accountId)).map(row => row.item), [item])
         await store.put({ key: accountKey(accountId, item.id), accountId, item })
@@ -1779,8 +1793,8 @@ export function createStorage(name = 'shopping-app') {
         const mappings=await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)
         const affected=existing?.item.listId??mappings.find(row=>row.remoteListId===known?.remoteListId)?.localListId
         if((await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId))
-          .some(row=>row.v2&&(!affected||row.localListId===affected)))throw new Error('Completion pending; list edits are temporarily locked')
-        if(mappings.some(row=>row.pendingMerge?.v2&&(!affected||mergeTouches(row.pendingMerge,affected))))
+          .some(row=>(row.v2||row.reviewOnly)&&(!affected||row.localListId===affected)))throw new Error('Completion pending; list edits are temporarily locked')
+        if(mappings.some(row=>(row.pendingMerge?.v2||row.pendingMerge?.reviewOnly)&&(!affected||mergeTouches(row.pendingMerge,affected))))
           throw new Error('Объединение этих списков ожидает синхронизации.')
         await tx.objectStore('accountItems').delete(key)
         await tx.done
@@ -1961,10 +1975,11 @@ export function createStorage(name = 'shopping-app') {
         !intents.some(row => row.intent.operationId === request.operationId))
       return { operations, unsent, snapshots: archive || pending.length || transfers.length ? snapshots : null }
     },
-    async queueAccountCompletion(request: CloudCompletionRequest, local = false, saved?:SavedListIntent): Promise<void> {
+    async queueAccountCompletion(request: CloudCompletionRequest, local = false, saved?:SavedListIntent|'review'): Promise<void> {
       const { accountId, localListId, remoteListId } = request
-      if(request.v2)throw new Error('Already prepared list intent')
-      const v2=saved?await initialListIntentQueue(saved,accountId,request.operationId,remoteListId,request.mode):undefined
+      if(request.v2||request.reviewOnly)throw new Error('Already prepared list intent')
+      const reviewOnly=saved==='review'
+      const v2=saved&&saved!=='review'?await initialListIntentQueue(saved,accountId,request.operationId,remoteListId,request.mode):undefined
       const tx = (await database).transaction(['accountDeletions', 'accountCompletionRequests', 'accountCompletions', 'accountListMappings', 'accountItems', 'accountDraftLists','accountItemVersions','accountOperations'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
@@ -1986,6 +2001,13 @@ export function createStorage(name = 'shopping-app') {
         if (request.mode === 'archive_purchased') checkConfirmedPurchases(items, request.confirmedItemIds)
         const projected = local && mapping ? projectListMetadata(
           await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId) : undefined
+        if(reviewOnly){
+          // This is a local intention only. Never assign a marker to it
+          // when connectivity returns. A fresh confirmation is required.
+          if(!mapping?.metadata||!projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).has(localListId))
+            throw new Error('Требуется доступная локальная копия списка.')
+          if(request.mode!=='delete_list'&&!items.length)throw new Error('Список недоступен для завершения.')
+        }
         if(v2){
         const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
         const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
@@ -1996,7 +2018,10 @@ export function createStorage(name = 'shopping-app') {
             !intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,projection.versions,remoteListId))
             throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
         }
-        await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}), key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
+        const reviewMeta=reviewOnly?projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId):undefined
+        if(reviewOnly&&reviewMeta?.name!==request.name)throw new Error('Список изменился. Подтвердите действие заново.')
+        await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}),
+          ...(reviewOnly?{reviewOnly:true as const,localKind:reviewMeta!.kind}:{}),key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
     },
@@ -2041,7 +2066,7 @@ export function createStorage(name = 'shopping-app') {
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, localListId))
         if (!mapping || mapping.remoteListId !== remoteListId) throw new Error('Unverified list mapping')
         const queuedListRequest = await tx.objectStore('accountCompletionRequests').get(accountKey(accountId, remoteListId))
-        if(queuedListRequest?.v2)throw new Error('V2 list intent cannot use legacy completion')
+        if(queuedListRequest?.v2||queuedListRequest?.reviewOnly)throw new Error('V2 list intent cannot use legacy completion')
         const request = queuedRequest ? queuedListRequest : undefined
         if (queuedRequest && request?.operationId !== operationId) throw new Error('Completion request changed')
         const existing = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
@@ -2170,6 +2195,53 @@ export function createStorage(name = 'shopping-app') {
         if(request)await requests.put({...request,v2:next})
         else if(mapping&&merge)await mappings.put({...mapping,pendingMerge:{...merge,v2:next}})
         await tx.done;return {kind:'saved',state:next}
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
+    },
+    /** Read the original local choice, never attach fresh server evidence
+     * to this identifier. Claimed/unknown operations are NOT releasable here. */
+    async readUnsentListIntentReview(key:ListIntentQueueKey):Promise<ListIntentReview|undefined>{
+      const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountListMappings'])
+      if(await tx.objectStore('accountDeletions').get(key.accountId)){await tx.done;return undefined}
+      const request=key.kind==='completion'?await tx.objectStore('accountCompletionRequests').get(accountKey(key.accountId,key.remoteListId)):undefined
+      const mapping=key.kind==='merge'?await tx.objectStore('accountListMappings').get(accountKey(key.accountId,key.localListId)):undefined
+      await tx.done
+      const merge=mapping?.pendingMerge,row=request??merge
+      if(!row||row.operationId!==key.operationId||(!row.reviewOnly&&row.v2?.delivery!=='unsent')||
+        (request&&(request.accountId!==key.accountId||request.localListId!==key.localListId))||
+        (merge&&(merge.source.localListId!==key.localListId||merge.source.remoteListId!==key.remoteListId)))return undefined
+      const common={key,generation:row.v2?.generation??0,reason:row.reviewOnly?'missing-origin' as const:'unsent-reconciliation' as const}
+      if(request){
+        const expected=request.v2?.saved.payload.expected as {source?:{kind:ShoppingListRecord['kind'];name:string}}|undefined
+        const kind=request.localKind??expected?.source?.kind
+        if(!kind)throw new Error('Missing local list kind')
+        return {...common,mode:request.mode,source:{listId:key.remoteListId,name:expected?.source?.name??request.name,
+          kind,items:JSON.parse(request.items) as CompletionItems}}
+      }
+      if(!merge)return undefined
+      const scope=(metadata:ListMergeSnapshot['source'],remote:string)=>({listId:remote,name:metadata.name,kind:metadata.kind,
+        items:JSON.parse(completionItemSnapshot(merge.expected.items.filter(i=>i.listId===metadata.id))) as CompletionItems})
+      return {...common,mode:'merge',source:scope(merge.expected.source,merge.source.remoteListId),
+        target:scope(merge.expected.target,merge.target.remoteListId),mergeChoices:merge.choices}
+    },
+    /** Explicit discard of a review-only local request. No server command
+     * has ever been issued. A new user choice needs a NEW operation ID. */
+    async discardUnsentListIntentReview(key:ListIntentQueueKey,generation:number):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountListMappings','accountCompletions'],'readwrite')
+      try{
+        if(await tx.objectStore('accountDeletions').get(key.accountId)){await tx.done;return false}
+        const requests=tx.objectStore('accountCompletionRequests'),mappings=tx.objectStore('accountListMappings')
+        const request=key.kind==='completion'?await requests.get(accountKey(key.accountId,key.remoteListId)):undefined
+        const mapping=key.kind==='merge'?await mappings.get(accountKey(key.accountId,key.localListId)):undefined
+        const merge=mapping?.pendingMerge,row=request??merge
+        if(!row||row.operationId!==key.operationId||(!row.reviewOnly&&row.v2?.delivery!=='unsent')||
+          (row.v2?.generation??0)!==generation||(request&&(request.localListId!==key.localListId||
+          await tx.objectStore('accountCompletions').get(accountKey(key.accountId,key.operationId))))||
+          (merge&&(merge.source.remoteListId!==key.remoteListId||merge.source.localListId!==key.localListId))){
+          await tx.done;return false
+        }
+        if(request)await requests.delete(request.key)
+        else if(mapping){const {pendingMerge:_pending,...rest}=mapping;await mappings.put(rest)}
+        await tx.done;listSyncLedger.changed();return true
       }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     async readAccountCompletions(accountId: string): Promise<CloudCompletionIntent[]> {
@@ -2714,7 +2786,7 @@ export function createStorage(name = 'shopping-app') {
       }
       const requests=await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)
       if (inFlight.some(row => !affected || row.intent.localListId === affected)||
-          requests.some(row=>row.v2&&(!affected||row.localListId===affected))) {
+          requests.some(row=>(row.v2||row.reviewOnly)&&(!affected||row.localListId===affected))) {
         tx.abort()
         await tx.done.catch(() => {})
         throw new Error('Completion pending; cannot queue list edits')
@@ -3095,11 +3167,12 @@ export function createStorage(name = 'shopping-app') {
       const mappings = await (await database).getAllFromIndex('accountListMappings', 'byAccount', accountId)
       return mappings.flatMap(row => row.pendingMerge ? [row.pendingMerge] : [])
     },
-    async queueLocalListMerge(accountId: string, expected: ListMergeSnapshot, choices: ReadonlyMap<string, MergeChoice>, operationId: string, saved?:SavedListIntent) {
+    async queueLocalListMerge(accountId: string, expected: ListMergeSnapshot, choices: ReadonlyMap<string, MergeChoice>, operationId: string, saved?:SavedListIntent|'review') {
       // Crypto verification must finish before opening an IndexedDB transaction.
-      const sourceScope=saved?.payload.source as {list_id?:string}|undefined
-      const targetScope=saved?.payload.target as {list_id?:string}|undefined
-      const v2=saved?await initialListIntentQueue(saved,accountId,operationId,sourceScope?.list_id??'','merge',targetScope?.list_id):undefined
+      const reviewOnly=saved==='review',prepared=saved&&saved!=='review'?saved:undefined
+      const sourceScope=prepared?.payload.source as {list_id?:string}|undefined
+      const targetScope=prepared?.payload.target as {list_id?:string}|undefined
+      const v2=prepared?await initialListIntentQueue(prepared,accountId,operationId,sourceScope?.list_id??'','merge',targetScope?.list_id):undefined
       const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountItems', 'accountCompletions', 'accountCompletionRequests','accountItemVersions','accountOperations'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
@@ -3136,7 +3209,7 @@ export function createStorage(name = 'shopping-app') {
         }
         const bind = ({ localListId, remoteListId }: ScopedListMapping) => ({ localListId, remoteListId })
         await store.put({ ...source, pendingMerge: {
-          operationId, expected: current, result: planListMerge(current, choices),...(v2?{v2}:{}),
+          operationId, expected: current, result: planListMerge(current, choices),...(v2?{v2}:{}),...(reviewOnly?{reviewOnly:true as const}:{}),
           source: bind(source), target: bind(target), choices: [...choices],
         } })
         await tx.done
@@ -3151,7 +3224,7 @@ export function createStorage(name = 'shopping-app') {
       const source = await tx.store.get(accountKey(accountId, merge.source.localListId))
       const pending = source?.pendingMerge
       if (!source || pending?.operationId !== merge.operationId) { await tx.done; return undefined }
-      if(pending.v2){await tx.done;throw new Error('V2 list intent cannot use legacy merge')}
+      if(pending.v2||pending.reviewOnly){await tx.done;throw new Error('V2 list intent cannot use legacy merge')}
       const prepared = pending.revisions ? pending : { ...pending, revisions }
       if (!pending.revisions) await tx.store.put({ ...source, pendingMerge: prepared })
       await tx.done
@@ -3164,7 +3237,7 @@ export function createStorage(name = 'shopping-app') {
         const mappings = tx.objectStore('accountListMappings')
         const source = await mappings.get(accountKey(accountId, merge.source.localListId))
         if (source?.pendingMerge?.operationId !== merge.operationId) { await tx.done; return }
-        if(source.pendingMerge.v2)throw new Error('V2 list intent cannot use legacy merge')
+        if(source.pendingMerge.v2||source.pendingMerge.reviewOnly)throw new Error('V2 list intent cannot use legacy merge')
         if (!confirmed) {
           const { pendingMerge: _pending, ...rest } = source
           await mappings.put(rest)
@@ -3278,8 +3351,8 @@ export function createStorage(name = 'shopping-app') {
       const store=tx.objectStore('accountListMappings')
       const mappings=await store.index('byAccount').getAll(accountId)
       const blocked=new Set((await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId))
-        .filter(row=>row.v2).map(row=>row.remoteListId))
-      for(const row of mappings)if(row.pendingMerge?.v2){blocked.add(row.pendingMerge.source.remoteListId);blocked.add(row.pendingMerge.target.remoteListId)}
+        .filter(row=>row.v2||row.reviewOnly).map(row=>row.remoteListId))
+      for(const row of mappings)if(row.pendingMerge?.v2||row.pendingMerge?.reviewOnly){blocked.add(row.pendingMerge.source.remoteListId);blocked.add(row.pendingMerge.target.remoteListId)}
       for (const mapping of mappings) {
         if(blocked.has(mapping.remoteListId))continue
         const row = byId.get(mapping.remoteListId)
@@ -3498,9 +3571,14 @@ export function createStorage(name = 'shopping-app') {
         throw new Error('Invalid remote item version or list')
       }
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountItemVersions', 'accountOperations', 'accountListMappings'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountItemVersions', 'accountOperations', 'accountListMappings','accountCompletionRequests'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, item.listId))
+      const request=await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId))
+      if(request?.v2||request?.reviewOnly||(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
+        .some(row=>(row.pendingMerge?.v2||row.pendingMerge?.reviewOnly)&&mergeTouches(row.pendingMerge,item.listId))){
+        await tx.done;throw new Error('V2 list intent pending; import blocked')
+      }
       const key = accountKey(accountId, item.id)
       const existing = await tx.objectStore('accountItems').get(key)
       const knownVersion = await tx.objectStore('accountItemVersions').get(key)
@@ -3532,7 +3610,7 @@ export function createStorage(name = 'shopping-app') {
       try {
         const inFlight = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
         if (inFlight.some(row => row.intent.remoteListId === remoteListId)||
-          (await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))?.v2)
+          isCandidateListIntent(await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId))))
           throw new Error('Completion pending; import/review blocked')
         if ((await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
           .some(row => mergeTouches(row.pendingMerge, entries[0].item.listId)))
@@ -3627,10 +3705,10 @@ export function createStorage(name = 'shopping-app') {
       try {
         const inFlight = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
         if (inFlight.some(row => row.intent.remoteListId === remoteListId)||
-          (await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))?.v2)
+          isCandidateListIntent(await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId))))
           throw new Error('Completion pending; import/review blocked')
         if((await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
-          .some(row=>row.pendingMerge?.v2&&(row.pendingMerge.source.remoteListId===remoteListId||
+          .some(row=>(row.pendingMerge?.v2||row.pendingMerge?.reviewOnly)&&(row.pendingMerge.source.remoteListId===remoteListId||
             row.pendingMerge.target.remoteListId===remoteListId)))throw new Error('Объединение этих списков ожидает синхронизации.')
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, entries[0].item.listId))
         const queued = await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
@@ -3674,9 +3752,9 @@ export function createStorage(name = 'shopping-app') {
       const tx = db.transaction(['accountDeletions','accountItemVersions','accountCompletionRequests','accountListMappings'], 'readwrite')
       const store=tx.objectStore('accountItemVersions')
       if(await tx.objectStore('accountDeletions').get(accountId)){await tx.done;throw new Error('Account data was deleted')}
-      if((await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))?.v2||
+      if(isCandidateListIntent(await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))||
         (await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).some(row=>
-          row.pendingMerge?.v2&&(row.pendingMerge.source.remoteListId===remoteListId||row.pendingMerge.target.remoteListId===remoteListId))){
+          (row.pendingMerge?.v2||row.pendingMerge?.reviewOnly)&&(row.pendingMerge.source.remoteListId===remoteListId||row.pendingMerge.target.remoteListId===remoteListId))){
         await tx.done;throw new Error('V2 list intent pending; version write blocked')
       }
       const existing = await store.get(key)
