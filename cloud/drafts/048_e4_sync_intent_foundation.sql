@@ -632,6 +632,74 @@ begin
 end;
 $$;
 
+-- Reconstruct only proven local history, not the current cloud state.
+-- Preserve the base list metadata/revision and distinguish dependent
+-- tombstones from active items. A later domain writer must compare this
+-- projection with the immutable requested outcome and the live rows.
+create function shoppingapp_sync.project_proven_scope(prior shoppingapp_sync.intent,
+ source shoppingapp_sync.origin)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ by_id jsonb;
+ dep record;
+ proof jsonb;
+ active_items jsonb;
+ removed_items jsonb;
+begin
+ if prior.owner_id is distinct from source.owner_id or prior.terminal_at is not null then
+   raise exception 'Dependency intent unavailable' using errcode='55000'; end if;
+ select coalesce(jsonb_object_agg(value->>'id',value||jsonb_build_object('deleted',false)),'{}'::jsonb)
+ into by_id from jsonb_array_elements(source.snapshot->'items');
+ for dep in select key,value from jsonb_each(coalesce(
+    prior.payload->'item_dependencies'->(source.list_id::text),'{}'::jsonb)) order by key loop
+   proof := shoppingapp_sync.prove_item_chain(prior,source,dep.key::uuid,dep.value);
+   by_id := jsonb_set(by_id,array[dep.key],proof,true);
+ end loop;
+ select coalesce(jsonb_agg(value order by key) filter(where value->>'deleted'='false'),'[]'::jsonb),
+        coalesce(jsonb_agg(value order by key) filter(where value->>'deleted'='true'),'[]'::jsonb)
+ into active_items,removed_items from jsonb_each(by_id);
+ return jsonb_build_object('list_id',source.list_id,'marker',source.marker,
+  'issued_at',source.issued_at,'base_revision',(source.snapshot->>'revision')::bigint,
+  'kind',source.snapshot->'kind','name',source.snapshot->'name',
+  'items',active_items,'removed_items',removed_items);
+end;
+$$;
+
+-- All dependencies are validated and pinned in ONE transaction before any
+-- destructive writer is allowed to proceed. No per-item network calls.
+-- Failure rolls back the claim, target pin and any earlier successful proof
+-- in this invocation. Terminal replay returns status, not a new projection.
+create function shoppingapp_sync.prepare_scoped_intent(p_marker uuid,p_operation uuid,p_payload jsonb)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ prior shoppingapp_sync.intent;
+ source shoppingapp_sync.origin;
+ target shoppingapp_sync.origin;
+ result jsonb;
+ source_projection jsonb;
+ target_projection jsonb;
+begin
+ prior := shoppingapp_sync.lock_scoped_intent(p_marker,p_operation,p_payload);
+ result := jsonb_build_object('operation_id',prior.operation_id,'state',prior.state,
+   'effects',prior.effects,'terminal_at',prior.terminal_at);
+ if prior.terminal_at is not null then return result; end if;
+ select * into strict source from shoppingapp_sync.origin where owner_id=prior.owner_id and marker=prior.marker;
+ source_projection := shoppingapp_sync.project_proven_scope(prior,source);
+ result := result||jsonb_build_object('source',source_projection);
+ if prior.payload->>'mode'='merge' then
+   select o.* into strict target from shoppingapp_sync.intent_target t
+   join shoppingapp_sync.origin o on (o.owner_id,o.marker)=(t.owner_id,t.marker)
+   where t.owner_id=prior.owner_id and t.operation_id=prior.operation_id;
+   target_projection := shoppingapp_sync.project_proven_scope(prior,target);
+   if exists(select from jsonb_array_elements(source_projection->'items') a
+      join jsonb_array_elements(target_projection->'items') b on a.value->>'id'=b.value->>'id')
+   then raise exception 'Duplicate active identity across scopes; reconciliation required' using errcode='55000'; end if;
+   result := result||jsonb_build_object('target',target_projection);
+ end if;
+ return result;
+end;
+$$;
+
 -- Closed candidate cancellation path shares the scoped payload check. It
 -- retains target provenance until the terminal receipt itself is collected.
 create function shoppingapp_sync.cancel_scoped_intent(p_marker uuid,p_operation uuid,p_payload jsonb)

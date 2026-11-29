@@ -33,11 +33,20 @@ declare
  candidate_op uuid;
  r shoppingapp_sync.intent;
  proof jsonb;
+ prepared jsonb;
+ unchanged uuid := gen_random_uuid();
+ removed uuid := gen_random_uuid();
+ remove_op uuid := gen_random_uuid();
 begin
  if has_table_privilege('authenticated','shoppingapp_sync.intent_target','insert')
  or has_function_privilege('authenticated','shoppingapp_sync.lock_scoped_intent(uuid,uuid,jsonb)','execute')
  or has_function_privilege('service_role','shoppingapp_sync.pin_scoped_item_chain(uuid,uuid,jsonb,uuid,uuid)','execute')
+ or has_function_privilege('authenticated','shoppingapp_sync.prepare_scoped_intent(uuid,uuid,jsonb)','execute')
  then raise exception 'Scoped internal API exposed'; end if;
+ set local role authenticated;
+ perform public.apply_item_change(gen_random_uuid(),a,'add',unchanged,'Unchanged',false,null);
+ perform public.apply_item_change(gen_random_uuid(),b,'add',removed,'Remove later',false,null);
+ reset role;
  ma := (shoppingapp_sync.capture_list(a)).marker;
  mb := (shoppingapp_sync.capture_list(b)).marker;
  mc := (shoppingapp_sync.capture_list(c)).marker;
@@ -48,12 +57,13 @@ begin
  perform public.apply_item_change(ea,a,'add',ia,'A',false,null);
  perform public.apply_item_change(eb,b,'add',ib,'B',false,null);
  perform public.apply_e4_item_change(edit_b,b,'update',ib,'B edited',true,1,3,'l');
+ perform public.apply_item_change(remove_op,b,'delete',removed,null,null,1);
  reset role;
  payload := jsonb_build_object('nonce',nonce,'mode','merge',
    'source',jsonb_build_object('list_id',a,'marker',ma),
    'target',jsonb_build_object('list_id',b,'marker',mb),
    'item_dependencies',jsonb_build_object(a::text,jsonb_build_object(ia::text,jsonb_build_array(ea)),
-      b::text,jsonb_build_object(ib::text,jsonb_build_array(eb,edit_b))));
+      b::text,jsonb_build_object(ib::text,jsonb_build_array(eb,edit_b),removed::text,jsonb_build_array(remove_op))));
  op := shoppingapp_sync.operation_key(actor,ma,nonce);
  r := shoppingapp_sync.lock_scoped_intent(ma,op,payload);
  if r.state is distinct from 'pending' or not exists(select from shoppingapp_sync.intent_target
@@ -67,6 +77,34 @@ begin
  then raise exception 'Wrong target chain'; end if;
  if shoppingapp_sync.pin_scoped_item_chain(ma,op,payload,b,ib) is distinct from proof
  then raise exception 'Target replay changed proof'; end if;
+ prepared := shoppingapp_sync.prepare_scoped_intent(ma,op,payload);
+ if jsonb_array_length(prepared->'source'->'items')<>2
+ or not exists(select from jsonb_array_elements(prepared->'source'->'items') where value->>'id'=unchanged::text and value->>'deleted'='false')
+ or jsonb_array_length(prepared->'target'->'items')<>1
+ or prepared->'target'->'items'->0->>'id' is distinct from ib::text
+ or prepared->'target'->'removed_items'->0->>'id' is distinct from removed::text
+ or prepared->'target'->'removed_items'->0->>'deleted' is distinct from 'true'
+ or (prepared->'target'->>'base_revision')::bigint is distinct from 1::bigint
+ or (select count(*) from shoppingapp_sync.item_effect_dependency where owner_id=actor and operation_id=op)<>4
+ then raise exception 'Wrong full proven projection'; end if;
+ if shoppingapp_sync.prepare_scoped_intent(ma,op,payload) is distinct from prepared
+ then raise exception 'Full projection changed on replay'; end if;
+ -- A rejected target proof must roll back a new claim and all earlier
+ -- successful pins in the same prepare call.
+ candidate_nonce := gen_random_uuid();
+ candidate_op := shoppingapp_sync.operation_key(actor,ma,candidate_nonce);
+ bad := jsonb_set(payload,array['item_dependencies',b::text,ib::text],jsonb_build_array(eb,gen_random_uuid()))
+      ||jsonb_build_object('nonce',candidate_nonce);
+ begin
+   perform shoppingapp_sync.prepare_scoped_intent(ma,candidate_op,bad);
+   raise exception 'Invalid full preparation accepted' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then
+   if sqlerrm<>'Item dependency not proven; reconciliation required' then raise; end if;
+ end;
+ if exists(select from shoppingapp_sync.intent where owner_id=actor and operation_id=candidate_op)
+ or exists(select from shoppingapp_sync.intent_target where owner_id=actor and operation_id=candidate_op)
+ or exists(select from shoppingapp_sync.item_effect_dependency where owner_id=actor and operation_id=candidate_op)
+ then raise exception 'Failed preparation left partial evidence'; end if;
  -- A valid, differently scoped payload cannot reuse an existing operation.
  begin
    perform shoppingapp_sync.lock_scoped_intent(ma,op,
@@ -133,6 +171,9 @@ begin
  where owner_id=actor and operation_id=op;
  r := shoppingapp_sync.lock_scoped_intent(ma,op,payload);
  if r.state is distinct from 'done' then raise exception 'Terminal replay failed'; end if;
+ prepared := shoppingapp_sync.prepare_scoped_intent(ma,op,payload);
+ if prepared->>'state' is distinct from 'done' or prepared ? 'source' or prepared ? 'target'
+ then raise exception 'Terminal replay recalculated a proof'; end if;
  perform shoppingapp_sync.collect();
  if not exists(select from shoppingapp_sync.origin where owner_id=actor and marker=mb)
  then raise exception 'GC removed target of retained receipt'; end if;
