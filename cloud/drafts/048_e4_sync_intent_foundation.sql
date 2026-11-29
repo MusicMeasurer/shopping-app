@@ -1913,7 +1913,7 @@ begin
        perform shoppingapp_sync.finish_list_intent(prior.marker,prior.operation_id,nonce_now); return;
      end if;
    end if;
-   perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,nonce_now,l,'list',l,'["accept_current"]'); return;
+   perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,nonce_now,l,'list',l,'["accept_current","restore_list"]'); return;
  elsif actual->>'available' is distinct from 'true' then
    perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,nonce_now,l,'list',l,'["reconcile"]'); return;
  end if;
@@ -2054,6 +2054,8 @@ declare
  d shoppingapp_sync.decision;
  base jsonb;
  name_now text;
+ kind_now text;
+ position_now bigint;
  actual jsonb;
 begin
  perform shoppingapp_sync.require_protocol('v2');
@@ -2063,6 +2065,12 @@ begin
    if jsonb_typeof(p_details) is distinct from 'object' or p_details-array['name']<>'{}'::jsonb
       or (p_details ? 'name' and jsonb_typeof(p_details->'name') is distinct from 'string')
    then raise exception 'Invalid purchase recovery details' using errcode='22023'; end if;
+ elsif p_choice='restore_list' then
+   if jsonb_typeof(p_details) is distinct from 'object' or p_details-array['name','kind']<>'{}'::jsonb
+      or (p_details ? 'name' and jsonb_typeof(p_details->'name') is distinct from 'string')
+      or (p_details ? 'kind' and (jsonb_typeof(p_details->'kind') is distinct from 'string'
+          or p_details->>'kind' not in ('permanent','oneoff')))
+   then raise exception 'Invalid list recovery details' using errcode='22023'; end if;
  elsif p_details is distinct from '{}'::jsonb then raise exception 'Unexpected decision details' using errcode='22023'; end if;
  begin
    d:=shoppingapp_sync.begin_decision(p_marker,p_operation,p_nonce,p_conflict,p_revision,p_decision_nonce,p_choice,p_details);
@@ -2076,7 +2084,7 @@ begin
    else
      actual:=shoppingapp_sync.observe_scope(prior)->(c.list_id::text);
      perform shoppingapp_sync.publish_conflict(p_marker,p_operation,p_nonce,c.list_id,c.subject_kind,c.subject_id,
-       case when actual->>'deleted'='true' then '["accept_current"]'::jsonb
+       case when actual->>'deleted'='true' then '["accept_current","restore_list"]'::jsonb
             when actual->>'available' is distinct from 'true' then '["reconcile"]'::jsonb
             when exists(select from jsonb_each(actual->'items') where value->>'deleted'='false') then '["preserve"]'::jsonb
             else '["preserve","delete"]'::jsonb end);
@@ -2118,8 +2126,23 @@ begin
      perform shoppingapp_sync.record_list_result(p_marker,p_operation,p_nonce,c.list_id,'preserved',null);
    elsif p_choice='delete' then
      perform shoppingapp_sync.remove_v2_list(prior,c.list_id);
-   elsif p_choice='accept_current' then
+   elsif p_choice in ('accept_current','restore_list') then
      perform shoppingapp_sync.acknowledge_v2_list(prior,c);
+     if p_choice='restore_list' then
+       -- The original list remains a tombstone. Only the explicitly
+       -- selected list metadata is restored, not archived/deleted items.
+       -- The existing active-name trigger serializes colliding names.
+       base:=prior.payload->'expected'->'source';
+       name_now:=coalesce(p_details->>'name',base->>'name');
+       kind_now:=coalesce(p_details->>'kind',base->>'kind');
+       if name_now is null or length(btrim(name_now)) not between 1 and 120
+          or name_now !~ '[^[:space:]]' or kind_now is null or kind_now not in ('permanent','oneoff')
+       then raise exception 'Invalid list recovery metadata' using errcode='22023'; end if;
+       select coalesce(max(position),-1)+1 into position_now
+       from public.shopping_lists where owner_id=prior.owner_id and deleted_at is null;
+       insert into public.shopping_lists(id,owner_id,name,kind,position)
+       values(d.new_list_id,prior.owner_id,btrim(name_now),kind_now,position_now);
+     end if;
    else raise exception 'Explicit reconciliation required' using errcode='55000'; end if;
  end if;
  perform shoppingapp_sync.finish_decision(p_marker,p_operation,p_nonce,d.decision_id);

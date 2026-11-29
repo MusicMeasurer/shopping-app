@@ -608,5 +608,64 @@ begin
 end;
 $$;
 
+
+-- 4.3 real recovery: a permanent completion loses its list to a separate
+-- explicit deletion. Resolve the item and then the distinct list conflict.
+do $$
+declare
+ actor uuid:=auth.uid();
+ l uuid:=gen_random_uuid(); i uuid:=gen_random_uuid(); collision uuid:=gen_random_uuid();
+ m uuid; n uuid:=gen_random_uuid(); nd uuid:=gen_random_uuid(); op uuid; delop uuid;
+ body jsonb; delbody jsonb; r jsonb; c jsonb; replay jsonb; old_row jsonb;
+ new_id uuid; dn uuid:=gen_random_uuid(); details jsonb;
+begin
+ insert into public.shopping_lists(id,owner_id,name,kind) values(l,actor,'Recovery original','permanent');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;
+ op:=shoppingapp_sync.operation_key(actor,m,n); delop:=shoppingapp_sync.operation_key(actor,m,nd);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ delbody:=shoppingapp_sync.test_payload(l,m,'delete_list',nd);
+ r:=public.apply_e4_list_intent_v2(m,delop,delbody);
+ if r->>'state'<>'done' then raise exception 'Recovery fixture delete failed'; end if;
+ select to_jsonb(x) into strict old_row from public.shopping_lists x where id=l;
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ c:=r->'conflicts'->0;
+ if c->>'subject_kind'<>'item' then raise exception 'Expected item conflict'; end if;
+ r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'accept_current','{}');
+ c:=r->'conflicts'->0;
+ if c->>'subject_kind'<>'list' or not (c->'choices' ? 'restore_list')
+ then raise exception 'Explicit list recovery not offered'; end if;
+ insert into public.shopping_lists(id,owner_id,name) values(collision,actor,'Recovery original');
+ set local role authenticated;
+ begin
+   perform public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,dn,'restore_list','{}');
+   raise exception 'Recovery merged a name collision' using errcode='XX000';
+ exception when unique_violation then null;
+ end;
+ reset role;
+ if exists(select from shoppingapp_sync.decision where owner_id=actor and operation_id=op and choice='restore_list')
+ or exists(select from shoppingapp_sync.list_result where owner_id=actor and operation_id=op)
+ then raise exception 'Failed recovery left a receipt'; end if;
+ details:='{"name":"Recovered independently","kind":"oneoff"}';
+ set local role authenticated;
+ r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,dn,'restore_list',details);
+ replay:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,dn,'restore_list',details);
+ begin
+   perform public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,dn,'restore_list','{"name":"Changed"}');
+   raise exception 'Changed recovery replay accepted' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+ reset role;
+ select (value->'result'->>'new_list_id')::uuid into new_id from jsonb_array_elements(r->'decisions') where value->>'choice'='restore_list';
+ if r->>'state'<>'done' or replay is distinct from r or new_id is null or new_id=l or new_id=collision
+ or not exists(select from public.shopping_lists where id=new_id and owner_id=actor and name='Recovered independently' and kind='oneoff' and deleted_at is null)
+ or (select count(*) from public.shopping_lists where owner_id=actor and name='Recovered independently')<>1
+ or (select to_jsonb(x) from public.shopping_lists x where id=l) is distinct from old_row
+ or exists(select from public.shopping_items where list_id=new_id)
+ or exists(select from public.e4_archive_items where source_item_id=i)
+ then raise exception 'Independent list recovery/replay failed'; end if;
+end;
+$$;
+
 set constraints all immediate;
 rollback;
