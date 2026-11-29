@@ -5,7 +5,7 @@ import { createItem } from '../domain/shopping'
 import { makeSavedListIntent,type ListOrigin } from './list-intent-origin'
 import { createListIntentWorker } from './list-intent-worker'
 
-async function fixture(){
+async function fixture(mode:'all_purchased'|'none_purchased'='all_purchased'){
   const name='v2-worker-'+crypto.randomUUID(),accountId=crypto.randomUUID(),localListId='groceries',
     remoteListId=crypto.randomUUID(),operationId=crypto.randomUUID()
   const db=createStorage(name),item={...createItem(localListId,'Milk'),purchased:true}
@@ -17,8 +17,8 @@ async function fixture(){
     snapshot:{kind:'permanent',name:'Groceries',revision:2,items:[{id:item.id,version:1,name:item.name,purchased:true,
       quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}]}}
   expect(await db.cacheAccountListOrigins(accountId,[origin])).toBe(true)
-  const saved=await makeSavedListIntent(origin,operationId,'all_purchased')
-  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
+  const saved=await makeSavedListIntent(origin,operationId,mode)
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode,createdAt:100}
   const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
   await db.queueAccountCompletion(request,false,saved)
   const envelope=(state:'cancelled'|'done'|'partial',effects:number)=>({operation_id:saved.identity.operationId,state,effects,
@@ -84,5 +84,51 @@ it('cancels unsent locally without any network request',async()=>{
   expect(await worker.advance(key)).toEqual({kind:'stale'})
   expect(rpc).not.toHaveBeenCalled()
   expect(await db.readAccountItems(key.accountId)).toEqual([item])
+  await db.close()
+})
+
+it('reconciles terminal completion through a fresh bounded feed, atomically releasing the original lock',async()=>{
+  const {db,name,key,saved,item,envelope}=await fixture('none_purchased')
+  const list=key.remoteListId,account=key.accountId
+  await db.applyAccountFeed(account,undefined,'10',[],false,()=>true)
+  const object={item_id:item.id,list_id:list,base_version:1,final_version:2,outcome:'deleted',provenance:'applied',
+    base_snapshot:{name:item.name,version:1,purchased:true,quantity:null,unit:null},
+    final_snapshot:{name:item.name,version:2,purchased:true,quantity:null,unit:null,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}
+  const final={...envelope('done',1),objects:[object],lists:[{list_id:list,base_revision:2,final_revision:3,
+    outcome:'preserved',provenance:'applied',target_list_id:null,final_snapshot:{available:true,deleted:false,revision:3,
+      name:'Groceries',kind:'permanent',items:{}}}]}
+  const rpc=vi.fn().mockResolvedValueOnce({data:final,error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  expect(await worker.advance(key)).toMatchObject({kind:'saved',state:{receipt:{state:'done'}}})
+  await db.close()
+  const reopened=createStorage(name)
+  const nextItem=crypto.randomUUID(),newName='Renamed later'
+  const metadata={id:list,owner_id:account,name:newName,kind:'oneoff',position:0,revision:5}
+  rpc.mockResolvedValueOnce({data:{head:'13',through:'13',events:[
+    {event_position:'11',entity:'item',list_id:list,entity_id:item.id,deleted:true,snapshot:null},
+    {event_position:'12',entity:'list',list_id:list,entity_id:list,deleted:false,snapshot:metadata},
+    {event_position:'13',entity:'item',list_id:list,entity_id:nextItem,deleted:false,
+      snapshot:{id:nextItem,list_id:list,name:'New purchase',purchased:false,quantity:null,unit:null,version:1,created_at:new Date().toISOString()}},
+  ]},error:null})
+  const next=createListIntentWorker(reopened,{rpc} as never,account,()=>true)
+  expect(await next.reconcile(key)).toBe(true)
+  expect(await reopened.readAccountCompletionRequests(account)).toEqual([])
+  expect(await reopened.readAccountFeedPosition(account)).toBe('13')
+  expect(await reopened.readAccountItems(account)).toMatchObject([{id:nextItem,name:'New purchase'}])
+  expect(await reopened.readAccountFeedLists(account)).toMatchObject([{id:list,name:newName,kind:'oneoff',revision:5}])
+  expect(await next.reconcile(key)).toBe(false)
+  expect(await reopened.readAccountListOrigin(account,key.localListId)).toBeUndefined()
+  await reopened.close()
+})
+it('refuses incomplete terminal evidence and leaves the durable parent locked on failure',async()=>{
+  const {db,key,envelope}=await fixture('none_purchased')
+  const rpc=vi.fn().mockResolvedValueOnce({data:envelope('done',1),error:null})
+    .mockResolvedValueOnce({data:{position:'10',lists:[],items:[]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,key.accountId,()=>true)
+  await worker.advance(key)
+  await expect(worker.reconcile(key)).rejects.toThrow('итоговая квитанция')
+  expect((await db.readAccountCompletionRequests(key.accountId))[0].v2?.receipt?.state).toBe('done')
+  expect(await db.readAccountFeedPosition(key.accountId)).toBeUndefined()
   await db.close()
 })

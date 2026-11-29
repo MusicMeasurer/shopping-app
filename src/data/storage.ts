@@ -123,6 +123,10 @@ export interface QueuedListMerge {
 export type ListIntentQueueKey = Readonly<{
   accountId:string; operationId:string; localListId:string; remoteListId:string; kind:'completion'|'merge'
 }>
+export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number}>
+export class TerminalFeedEvidenceMissing extends Error {
+  constructor(){super('Недостаточно подтверждённых данных для завершения синхронизации')}
+}
 export type ListIntentQueueTransition =
   | {kind:'stage';action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}
   | {kind:'record';receipt:ListIntentReceipt;source:'inspect'|'apply'|'cancel'|'resolve';archives?:readonly ReceiptArchiveProof[]}
@@ -2231,7 +2235,8 @@ export function createStorage(name = 'shopping-app') {
       return (await (await database).get('accountFeed', accountId))?.position
     },
     async applyAccountFeed(accountId: string, expected: string | undefined, position: string,
-      changes: readonly AccountFeedChange[], snapshot: boolean, isActive: () => boolean, semanticBatch?: SemanticBatch): Promise<boolean> {
+      changes: readonly AccountFeedChange[], snapshot: boolean, isActive: () => boolean, semanticBatch?: SemanticBatch,
+      terminal?:TerminalListIntent): Promise<boolean> {
       const observedWork = new Map<string, { listId: string; itemIds: string[] }>()
       const observe = (listId: string, scope: 'lists' | 'items', itemId?: string) => {
         const id = 'feed:' + scope + ':' + listId
@@ -2262,7 +2267,7 @@ export function createStorage(name = 'shopping-app') {
           throw new Error('Semantic batch does not match feed cursor')
         const states = tx.objectStore('accountSyncEvents')
         const semanticBefore = await states.get(accountId)
-        if (!snapshot && !changes.length && !previous?.deferred.length && (!semanticBatch ||
+        if (!terminal && !snapshot && !changes.length && !previous?.deferred.length && (!semanticBatch ||
             (semanticBefore?.evidence?.position === position && semanticBefore.evidence.caughtUp && semanticBefore.ready && (semanticBatch.kind === 'snapshot' || !semanticBatch.batchThrough)))) {
           await done
           return true
@@ -2277,10 +2282,33 @@ export function createStorage(name = 'shopping-app') {
           tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),
         ])
         const byRemote = new Map(accountMappings.map(mapping => [mapping.remoteListId, mapping]))
+        // The parent is removed only at the end of this very transaction.
+        // Exclude exactly the matched terminal row from the feed mask.
+        let terminalRequest:ScopedCompletionRequest|undefined
+        let terminalMapping:ScopedListMapping|undefined
+        let terminalState:ListIntentQueueState|undefined
+        const terminalScopes=new Set<string>()
+        if(terminal){
+          const {key,generation}=terminal
+          if(key.accountId!==accountId||!semanticBatch||semanticBatch.kind==='delta'&&semanticBatch.batchThrough!==undefined||
+            snapshot!==(semanticBatch.kind==='snapshot')||(expected!==undefined&&BigInt(position)<BigInt(expected)))
+            throw new Error('Invalid terminal feed boundary')
+          terminalRequest=key.kind==='completion'?requests.find(r=>r.operationId===key.operationId&&
+            r.localListId===key.localListId&&r.remoteListId===key.remoteListId):undefined
+          terminalMapping=key.kind==='merge'?accountMappings.find(r=>r.pendingMerge?.operationId===key.operationId&&
+            r.localListId===key.localListId&&r.remoteListId===key.remoteListId):undefined
+          terminalState=terminalRequest?.v2??terminalMapping?.pendingMerge?.v2
+          if(!terminalState||terminalState.generation!==generation||terminalState.receipt?.state!=='done'||
+            terminalState.saved.identity.ownerId!==accountId||terminalState.saved.identity.listId!==key.remoteListId){
+            await done;return false
+          }
+          terminalScopes.add(key.remoteListId)
+          if(terminalMapping?.pendingMerge)terminalScopes.add(terminalMapping.pendingMerge.target.remoteListId)
+        }
         const busyLists = new Set([
           ...completions.map(({ intent }) => intent.remoteListId),
-          ...requests.map(({ remoteListId }) => remoteListId),
-          ...accountMappings.flatMap(({ pendingMerge }) => pendingMerge
+          ...requests.filter(r=>r!==terminalRequest).map(({ remoteListId }) => remoteListId),
+          ...accountMappings.filter(r=>r!==terminalMapping).flatMap(({ pendingMerge }) => pendingMerge
             ? [pendingMerge.source.remoteListId, pendingMerge.target.remoteListId] : []),
         ])
         const pendingItems = new Set<string>()
@@ -2307,6 +2335,96 @@ export function createStorage(name = 'shopping-app') {
           for (const version of await versions.index('byAccount').getAll(accountId)) {
             if (!latest.has('item:' + version.itemId))
               add({ entity: 'item', listId: version.remoteListId, itemId: version.itemId, item: null })
+          }
+        }
+        // A terminal receipt is historical proof, not the current snapshot.
+        // Validate that the bounded feed (including previously deferred
+        // changes) establishes every result, or request a fresh snapshot.
+        const terminalVersions=new Map<string,{listId:string;version:number}>()
+        if(terminalState?.receipt?.state==='done'){
+          const receipt=terminalState.receipt
+          const saved=terminalState.saved
+          const missing=()=>{throw new TerminalFeedEvidenceMissing()}
+          const invalid=()=>{throw new Error('Неполная или противоречивая итоговая квитанция')}
+          if([...terminalScopes].some(id=>busyLists.has(id)||editedLists.has(id)))invalid()
+          // Unknown ordinary deletion ownership must not be crossed.
+          for(const {operation:op} of operations)if(op.kind==='delete'&&
+            !(await versions.get(accountKey(accountId,op.itemId))))invalid()
+          const envelope=saved.payload.expected as Record<string,{items:Record<string,{purchased:boolean}>}>
+          for(const scope of saved.payload.mode==='merge'?['source','target']:['source']){
+            const id=(saved.payload[scope] as {list_id:string}).list_id
+            if(!terminalScopes.has(id)||!receipt.lists.some(r=>r.list_id===id))invalid()
+            for(const [itemId,item] of Object.entries(envelope[scope].items)){
+              if(saved.payload.mode==='archive_purchased'&&!item.purchased)continue
+              if(!receipt.objects.some(r=>r.item_id===itemId&&r.list_id===id))invalid()
+            }
+          }
+          const listView=(id:string)=>{
+            const change=latest.get('list:'+id)
+            return change?.entity==='list'?change.metadata:snapshot?null:byRemote.get(id)?.metadata===undefined?
+              undefined:{...byRemote.get(id)!.metadata!,revision:byRemote.get(id)!.cloudRevision??0}
+          }
+          const itemView=async(id:string)=>{
+            const change=latest.get('item:'+id)
+            if(change?.entity==='item')return change.item
+            if(snapshot)return null
+            const row=await items.get(accountKey(accountId,id)),known=await versions.get(accountKey(accountId,id))
+            return row&&known?{...row.item,listId:known.remoteListId,version:known.version}:undefined
+          }
+          const assertLiveList=(id:string,min:number,deleted:boolean,final?:Record<string,unknown>)=>{
+            const value=listView(id),known=byRemote.get(id)
+            if(value===undefined){
+              if(!known?.metadata&&known?.cloudRevision!==undefined&&known.cloudRevision>=min)return
+              missing();return
+            }
+            if(value===null)return // a later deletion is authoritative too
+            if(deleted||value.revision<min){missing();return}
+            if(value.revision===min&&final&&(value.name!==final.name||value.kind!==final.kind))invalid()
+            if(known?.cloudRevision!==undefined&&value.revision<known.cloudRevision)invalid()
+          }
+          for(const result of receipt.lists){
+            const id=String(result.list_id),final=result.final_snapshot as Record<string,unknown>
+            if(!terminalScopes.has(id)||final.available!==true||final.revision!==result.final_revision||
+              typeof final.deleted!=='boolean'||(result.outcome==='preserved')===final.deleted)invalid()
+            assertLiveList(id,Number(result.final_revision),final.deleted===true,final)
+          }
+          const assertItem=async(id:string,listId:string,min:number,deleted:boolean,final?:Record<string,unknown>)=>{
+            const known=await versions.get(accountKey(accountId,id)),local=await items.get(accountKey(accountId,id))
+            const bound=byRemote.get(listId)
+            if((known&&known.remoteListId!==listId)||(local&&local.item.listId!==(bound?.localListId??listId))||
+                pendingItems.has(id))invalid()
+            const value=await itemView(id)
+            if(value===undefined){
+              if(deleted&&!local&&known&&known.version>=min)return
+              missing();return
+            }
+            if(value===null){
+              if(deleted)terminalVersions.set(id,{listId,version:Math.max(min,known?.version??0)})
+              return
+            }
+            if(value.listId!==listId)invalid()
+            if(deleted||value.version<min){missing();return}
+            if(known&&value.version<known.version)invalid()
+            if(value.version===min&&final&&(value.name!==final.name||value.purchased!==final.purchased||
+              (value.quantity??null)!==final.quantity||(value.unit??null)!==final.unit))invalid()
+          }
+          for(const result of receipt.objects){
+            const id=String(result.item_id),listId=String(result.list_id),final=result.final_snapshot as Record<string,unknown>
+            if(final.version!==result.final_version||typeof final.deleted!=='boolean'||
+              (result.outcome==='preserved')===final.deleted)invalid()
+            await assertItem(id,listId,Number(result.final_version),final.deleted===true,final)
+            if(result.outcome==='moved')await assertItem(String(result.destination_item_id),String(result.destination_list_id),0,false)
+          }
+          for(const decision of receipt.decisions){
+            if(decision.new_list_id!==null){
+              const id=String(decision.new_list_id)
+              if(busyLists.has(id)||editedLists.has(id))invalid()
+              assertLiveList(id,0,false)
+            }
+            if(decision.new_item_id!==null){
+              if(terminalScopes.size!==1)invalid()
+              await assertItem(String(decision.new_item_id),saved.identity.listId,0,false)
+            }
           }
         }
         const deferred: AccountFeedChange[] = []
@@ -2367,6 +2485,25 @@ export function createStorage(name = 'shopping-app') {
           await items.put({ key, accountId, item: { id, listId: mapping.localListId, name, purchased, quantity, unit,
             createdAt: Date.parse(createdAt) } })
           await versions.put({ key, accountId, itemId: id, remoteListId: change.listId, version })
+        }
+        if(terminalState?.receipt?.state==='done'){
+          // Retain tombstone versions from the receipt, even for an item
+          // not previously cached. A deferred older live row cannot revive it.
+          for(const [id,result] of terminalVersions){
+            const key=accountKey(accountId,id)
+            if(await items.get(key))throw new Error('Terminal item still active')
+            await versions.put({key,accountId,itemId:id,remoteListId:result.listId,version:result.version})
+          }
+          if(deferred.some(change=>terminalScopes.has(change.listId)))throw new TerminalFeedEvidenceMissing()
+          for(const id of terminalScopes){
+            const row=byRemote.get(id)
+            if(!row)throw new Error('Terminal list mapping missing')
+            const {origin:_origin,pendingMerge:_merge,...rest}=row
+            // Clear only the matched merge parent; other scopes were fenced.
+            await mappings.put(rest)
+            byRemote.set(id,rest)
+          }
+          if(terminalRequest)await tx.objectStore('accountCompletionRequests').delete(terminalRequest.key)
         }
         if (!isActive()) throw new Error('Account changed during feed synchronization')
         if (semanticBatch) {

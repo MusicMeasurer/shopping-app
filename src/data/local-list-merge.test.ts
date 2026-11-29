@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
+import { createListIntentWorker } from './list-intent-worker'
 import { createStorage } from './storage'
 import { createItem } from '../domain/shopping'
 import { makeSavedListIntent, type ListOrigin } from './list-intent-origin'
@@ -99,4 +100,46 @@ it('v2 merge reuses the pendingMerge row and its two-list lock; unsent cancel re
   expect(await reopened.readAccountItems(accountId)).toEqual([item])
   expect(await reopened.readAccountListMappings(accountId)).toHaveLength(2)
   await reopened.close()
+})
+
+it('commits both merge scopes and independent moved ID from the same authoritative snapshot',async()=>{
+  const accountId=crypto.randomUUID(),db=createStorage('terminal-merge-'+crypto.randomUUID())
+  const source={id:crypto.randomUUID(),ownerId:accountId,name:'Source',kind:'oneoff' as const,position:0,revision:1}
+  const target={...source,id:crypto.randomUUID(),name:'Target',kind:'permanent' as const,position:1}
+  for(const row of [source,target])await db.bindAccountList(accountId,row.id,row.id)
+  await db.cacheAccountListMetadata(accountId,[source,target])
+  const item=createItem(source.id,'Milk'),movedId=crypto.randomUUID()
+  await db.saveAccountItem(accountId,item)
+  await db.recordAccountItemVersion(accountId,source.id,item.id,1)
+  const origin=(row:typeof source|typeof target):ListOrigin=>({ownerId:accountId,listId:row.id,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:row.name,kind:row.kind,revision:row.revision,
+      items:row.id===source.id?[{id:item.id,version:1,name:item.name,purchased:item.purchased,quantity:null,unit:null,
+        createdAt:new Date(item.createdAt).toISOString()}]:[]}})
+  const so=origin(source),to=origin(target),operationId=crypto.randomUUID()
+  expect(await db.cacheAccountListOrigins(accountId,[so,to])).toBe(true)
+  const saved=await makeSavedListIntent(so,operationId,'merge',{target:to,choices:{}})
+  await db.queueLocalListMerge(accountId,await db.readLocalListMerge(accountId,source.id,target.id),new Map(),operationId,saved)
+  const key={accountId,operationId,localListId:source.id,remoteListId:source.id,kind:'merge' as const}
+  const base={name:item.name,purchased:item.purchased,quantity:null,unit:null,version:1}
+  const result={operation_id:saved.identity.operationId,state:'done',effects:2,terminal_at:new Date().toISOString(),
+    objects:[{item_id:item.id,list_id:source.id,base_version:1,final_version:2,outcome:'moved',provenance:'applied',
+      base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},archive_id:null,archive_ordinal:null,
+      destination_list_id:target.id,destination_item_id:movedId}],
+    lists:[source,target].map(row=>({list_id:row.id,base_revision:1,final_revision:2,
+      outcome:row.id===source.id?'merged':'preserved',provenance:'applied',target_list_id:row.id===source.id?target.id:null,
+      final_snapshot:{available:true,deleted:row.id===source.id,revision:2,name:row.name,kind:row.kind,items:{}}})),
+    conflicts:[],decisions:[]}
+  const rpc=vi.fn().mockResolvedValueOnce({data:result,error:null}).mockResolvedValueOnce({data:{position:'4',
+    lists:[{id:target.id,owner_id:accountId,name:target.name,kind:target.kind,position:1,revision:2}],
+    items:[{id:movedId,list_id:target.id,name:item.name,purchased:item.purchased,quantity:null,unit:null,
+      created_at:new Date(item.createdAt).toISOString(),version:1}]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,accountId,()=>true)
+  await worker.advance(key)
+  expect(await db.readAccountItems(accountId)).toEqual([item])
+  expect(await worker.reconcile(key)).toBe(true)
+  expect(await db.readQueuedListMerges(accountId)).toEqual([])
+  expect(await db.readAccountItems(accountId)).toMatchObject([{id:movedId,listId:target.id,name:item.name}])
+  expect(await db.readAccountFeedLists(accountId)).toMatchObject([{id:target.id}])
+  expect((await db.readAccountItemVersions(accountId)).find(v=>v.itemId===item.id)?.version).toBe(2)
+  await db.close()
 })

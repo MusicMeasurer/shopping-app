@@ -35,11 +35,15 @@ export function parseAccountFeedSnapshot(data: unknown, accountId: string): { ne
   const listIds = new Set(lists.map(list => list.id))
   if (!Array.isArray(row.items)) throw new Error('Missing account snapshot items')
   const changes: AccountFeedChange[] = lists.map(metadata => ({ entity: 'list', listId: metadata.id, metadata }))
+  const itemIds=new Set<string>()
   for (const raw of row.items) {
     const listId = id(record(raw).list_id)
     if (!listIds.has(listId)) throw new Error('Account snapshot item has no list')
     const item = parseRemoteItems([raw], listId)[0]
-    changes.push({ entity: 'item', listId, itemId: id(item.id), item })
+    const itemId=id(item.id)
+    if(itemIds.has(itemId))throw new Error('Duplicate account snapshot item')
+    itemIds.add(itemId)
+    changes.push({ entity: 'item', listId, itemId, item })
   }
   return { next, changes }
 }

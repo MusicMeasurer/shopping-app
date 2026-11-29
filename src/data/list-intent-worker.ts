@@ -1,9 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { Storage,ListIntentQueueKey } from './storage'
+import { TerminalFeedEvidenceMissing,type Storage,type ListIntentQueueKey } from './storage'
+import { readSyncEventBatch } from './sync-event-feed'
 import { fetchReceiptArchives } from './cloud-archive'
 import { createListIntentTransport,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
 
-type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'>
+type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readAccountFeedPosition'|'applyAccountFeed'>
 type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
 type Action='apply'|'cancel'|'resolve'
 
@@ -64,7 +65,34 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
     const state=await current(key)
     return state?fn(state):{kind:'stale'}
   }
+  async function reconcile(key:ListIntentQueueKey):Promise<boolean>{
+    const state=await current(key)
+    if(!state||state.receipt?.state!=='done')return false
+    const expected=await storage.readAccountFeedPosition(ownerId)
+    assertActive(key)
+    const apply=async(cursor:string|undefined)=>{
+      // Read after the durable terminal receipt. Both the cursor and the
+      // exact queue generation are compared in the commit transaction.
+      const batch=await readSyncEventBatch(client,ownerId,cursor,isActive)
+      assertActive(key)
+      if(batch.kind==='unsupported')throw new Error('Не удалось подтвердить актуальное состояние списков')
+      const next=batch.kind==='snapshot'?batch.position:batch.through
+      const changes=batch.kind==='snapshot'?batch.changes:batch.events.map(event=>event.change)
+      const committed=await storage.applyAccountFeed(ownerId,expected,next,changes,batch.kind==='snapshot',isActive,batch,
+        {key,generation:state.generation})
+      assertActive(key)
+      return committed
+    }
+    try{return await apply(expected)}
+    catch(error){
+      if(!(error instanceof TerminalFeedEvidenceMissing)||expected===undefined)throw error
+      // Only missing evidence justifies a full snapshot; network failures,
+      // account changes and contradictory data are not hidden by fallback.
+      return apply(undefined)
+    }
+  }
   return {
+    reconcile,
     /** First delivery is allowed only for a durable unsent intention.
      * Subsequent automatic processing inspects rather than replays. */
     advance:(key:ListIntentQueueKey)=>withCurrent(key,state=>state.delivery==='unsent'?
