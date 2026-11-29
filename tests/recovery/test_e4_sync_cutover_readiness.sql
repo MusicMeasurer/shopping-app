@@ -82,3 +82,38 @@ end;
 $$;
 set constraints all immediate;
 rollback;
+
+-- Expiry cannot renew a destructive intention; a known zero-effect
+-- operation can still be explicitly cancelled under its original lock.
+begin;
+insert into auth.users(id) values ('48000000-0000-4000-8000-000000000131');
+insert into public.shopping_lists(id,owner_id,name) values
+ ('48000000-0000-4000-8000-000000000132','48000000-0000-4000-8000-000000000131','Cancel expired');
+update shoppingapp_sync.protocol set phase='v2' where singleton;
+select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000131',true);
+do $$
+declare
+ actor uuid:=auth.uid();
+ l uuid:='48000000-0000-4000-8000-000000000132';
+ ma uuid;
+ n uuid:=gen_random_uuid();
+ op uuid;
+ body jsonb;
+begin
+ ma:=(shoppingapp_sync.capture_list(l)).marker;
+ op:=shoppingapp_sync.operation_key(actor,ma,n);
+ body:=jsonb_build_object('nonce',n,'mode','delete_list','source',jsonb_build_object('list_id',l,'marker',ma),'item_dependencies','{}'::jsonb,
+ 'expected',jsonb_build_object('source',jsonb_build_object('name','Cancel expired','kind','permanent','items','{}'::jsonb)));
+ perform shoppingapp_sync.prepare_list_intent(ma,op,body);
+ perform shoppingapp_sync.release_execution(shoppingapp_sync.lock_existing_intent(ma,op,n));
+ update shoppingapp_sync.origin set issued_at=now()-interval '100 days' where owner_id=actor and marker=ma;
+ if (shoppingapp_sync.cancel_scoped_intent(ma,op,body)).state is distinct from 'cancelled'
+ then raise exception 'Known expired cancellation failed'; end if;
+ if (shoppingapp_sync.prepare_list_intent(ma,op,body))->>'state' is distinct from 'cancelled'
+ then raise exception 'Late expired apply escaped cancellation'; end if;
+ if (select issued_at from shoppingapp_sync.origin where owner_id=actor and marker=ma)>now()-interval '99 days'
+ then raise exception 'Cancellation renewed origin'; end if;
+end;
+$$;
+set constraints all immediate;
+rollback;

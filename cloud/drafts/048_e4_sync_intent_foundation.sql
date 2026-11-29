@@ -371,11 +371,9 @@ begin
 end;
 $$;
 
-create function shoppingapp_sync.cancel_zero_effect(p_marker uuid,p_operation uuid,p_payload jsonb)
+create function shoppingapp_sync.cancel_locked(prior shoppingapp_sync.intent)
 returns shoppingapp_sync.intent language plpgsql set search_path='' as $$
-declare prior shoppingapp_sync.intent;
 begin
- prior := shoppingapp_sync.lock_intent(p_marker,p_operation,p_payload);
  if prior.terminal_at is null and prior.effects=0 then
    update shoppingapp_sync.intent set state='cancelled', terminal_at=clock_timestamp()
     where owner_id=prior.owner_id and operation_id=prior.operation_id returning * into prior;
@@ -387,6 +385,12 @@ begin
    delete from shoppingapp_sync.item_effect_dependency where owner_id=prior.owner_id and operation_id=prior.operation_id;
  end if;
  return prior;
+end;
+$$;
+create function shoppingapp_sync.cancel_zero_effect(p_marker uuid,p_operation uuid,p_payload jsonb)
+returns shoppingapp_sync.intent language plpgsql set search_path='' as $$
+begin
+ return shoppingapp_sync.cancel_locked(shoppingapp_sync.lock_intent(p_marker,p_operation,p_payload));
 end;
 $$;
 -- Read-only inspection is deliberately separate from claiming an operation.
@@ -942,11 +946,22 @@ $$;
 -- retains target provenance until the terminal receipt itself is collected.
 create function shoppingapp_sync.cancel_scoped_intent(p_marker uuid,p_operation uuid,p_payload jsonb)
 returns shoppingapp_sync.intent language plpgsql set search_path='' as $$
-declare prior shoppingapp_sync.intent;
+declare prior shoppingapp_sync.intent; status jsonb; nonce_now uuid;
 begin
- prior := shoppingapp_sync.lock_scoped_intent(p_marker,p_operation,p_payload);
- if prior.terminal_at is not null then return prior; end if;
- return shoppingapp_sync.cancel_zero_effect(p_marker,p_operation,p_payload);
+ perform shoppingapp_sync.require_protocol('v2');
+ nonce_now:=(p_payload->>'nonce')::uuid;
+ -- Inspect takes the same transaction lock before checking existence. For
+ -- an existing receipt the original payload cannot be changed and its age
+ -- is irrelevant to a zero-effect cancellation. An absent old request is
+ -- not evidence of no effects and must pass fresh-claim validation.
+ status:=shoppingapp_sync.inspect_intent(p_marker,p_operation,nonce_now);
+ if status->>'state'<>'unknown' then
+   prior:=shoppingapp_sync.lock_existing_intent(p_marker,p_operation,nonce_now);
+   if prior.payload is distinct from p_payload then raise exception 'Immutable operation mismatch'; end if;
+ else
+   prior:=shoppingapp_sync.lock_scoped_intent(p_marker,p_operation,p_payload);
+ end if;
+ return shoppingapp_sync.cancel_locked(prior);
 end;
 $$;
 
@@ -1064,12 +1079,12 @@ deferrable initially deferred for each row execute function shoppingapp_sync.ens
 -- The list locks acquired by capture_execution remain held. Reading one
 -- item does not reconstruct the entire scope again for every batch item.
 create function shoppingapp_sync.read_locked_item(prior shoppingapp_sync.intent,p_list uuid,p_item uuid)
-returns jsonb language sql stable set search_path='' as $
+returns jsonb language sql stable set search_path='' as $$
  select jsonb_build_object('version',i.version,'name',i.name,'purchased',i.purchased,
  'quantity',i.quantity,'unit',i.unit,'deleted',i.deleted_at is not null)
  from public.shopping_items i join public.shopping_lists l on l.id=i.list_id
  where i.id=p_item and i.list_id=p_list and l.owner_id=prior.owner_id
-$;
+$$;
 
 
 -- Internal result insertion: caller is the trusted domain writer in the
@@ -1103,9 +1118,20 @@ begin
  scope_key:=case when prior.payload->'source'->>'list_id'=p_list::text then 'source'
                  when prior.payload->'target'->>'list_id'=p_list::text then 'target' end;
  base:=prior.payload->'expected'->scope_key->'items'->(p_item::text);
- if base is null then raise exception 'Object outside expected scope' using errcode='42501'; end if;
  witness:=shoppingapp_sync.require_execution(prior);
  before_item:=witness.observed->(p_list::text)->'items'->(p_item::text);
+ -- A previously unaccounted-for purchase may enter the result only by
+ -- explicit resolution of its own versioned conflict, never by retry.
+ if base is null then
+   if scope_key is null or before_item->>'deleted' is distinct from 'false'
+   or not exists(select from shoppingapp_sync.decision d join shoppingapp_sync.conflict c
+       on (c.owner_id,c.operation_id,c.conflict_id)=(d.owner_id,d.operation_id,d.conflict_id)
+       where d.owner_id=prior.owner_id and d.operation_id=p_operation and d.decision_id=witness.decision_id
+       and d.result is null and c.revision=d.conflict_revision and c.list_id=p_list
+       and c.subject_kind='item' and c.subject_id=p_item)
+   then raise exception 'Object outside expected scope' using errcode='42501'; end if;
+   base:=before_item-'deleted';
+ end if;
  actual:=shoppingapp_sync.read_locked_item(prior,p_list,p_item);
  if actual is null or before_item is null or (actual->>'version')::bigint < (base->>'version')::bigint
  then raise exception 'Object result not confirmed' using errcode='55000'; end if;
@@ -1237,6 +1263,9 @@ begin
    or before_list->>'deleted' is distinct from 'false'
    or (actual->>'revision')::bigint <= (before_list->>'revision')::bigint
    or exists(select from jsonb_each(actual->'items') where value->>'deleted'='false')
+   or exists(select from jsonb_each(prior.payload->'expected'->(case when p_list::text=prior.payload->'source'->>'list_id' then 'source' else 'target' end)->'items') e
+      where not exists(select from shoppingapp_sync.object_result r where r.owner_id=prior.owner_id and r.operation_id=p_operation
+         and r.list_id=p_list and r.item_id=e.key::uuid))
    or exists(select from shoppingapp_sync.conflict c where c.owner_id=prior.owner_id and c.operation_id=p_operation
        and not exists(select from shoppingapp_sync.decision d where d.owner_id=c.owner_id and d.operation_id=c.operation_id
           and d.conflict_id=c.conflict_id and d.decision_id=witness.decision_id and d.result is null)))
