@@ -46,3 +46,34 @@
 На b3df7f3 изолированная сборка схемы и проверка 048 успешны. Целевыми сценариями подтверждены повторное получение неизменившегося снимка, отмена до первого эффекта, распознавание позднего запроса, отказ при изменении payload, сохранение требуемого старого доказательства, его удаление после освобождения зависимости и очистка служебного состояния при удалении пользователя.
 
 Открыто до контрольной точки 4.1: точные публичные контракты, передача клиенту серверного маркера вместе с исходным состоянием, доказательства зависимых локальных действий, сериализация нескольких писателей и проверенный атомарный переход со старого протокола. Прежний merge вызывает complete_e4_list внутри SECURITY DEFINER; при проверке перехода учитывать оба RPC. Для 4.2 открыты десять конфликтных сценариев, для 4.3 — фактическая интеграция с очередью, перезапуском и разрешением имён при блокировке. Итоговая автоматическая приёмка всего контура ещё открыта. Схему и расписание на полигоне не применяли.
+
+<a name="sync-ui-048-protocol-fence"></a>
+
+## 30.11 · SYNC-UI 4.1 — защищённые контракты и барьер переключения
+
+Вход: main bc2458a, рабочий b3df7f3, проект контракта и [подготовительная часть](#sync-ui-048-foundation).
+
+| SHA | Изменение / итог |
+|---|---|
+| c8858a9 | Capture/inspect, ACL, гонки. [Изолированный SQL](https://github.com/MusicMeasurer/shopping-app/actions/runs/46303373153) failure: подстановка JS исказила 6 разделителей dollar quoting. |
+| 6fd01c8 | Исправлены разделители, read-back точный. [Isolated PostgreSQL](https://github.com/MusicMeasurer/shopping-app/actions/runs/46303482299) success; все 5 workflows success. |
+| 9a10c92 | Gate legacy/v2, повтор прежних delete/merge и конкурентная активация. [Isolated PostgreSQL](https://github.com/MusicMeasurer/shopping-app/actions/runs/46303946193) failure: CASE без скобок в условии PL/pgSQL. |
+| [e8e857e](https://github.com/MusicMeasurer/shopping-app/commit/e8e857ed6235d6cb0c5a4d83278d65cece73e848) | CASE заключён в скобки, read-back подтверждён. Итоговый точный SHA ниже. |
+
+| Итоговый workflow e8e857e | Результат |
+|---|---|
+| [E4 isolated PostgreSQL recovery rehearsal](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304049924) | success, job 141475256421, шаг Verify private list intent foundation and retention after 047 success |
+| [SQL PostgreSQL disposable lab](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304049883) | success |
+| [SQL static guardrails](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304049847) | success |
+| [E4 recovery inventory](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304049845) | success |
+| [E3 E4 integration checks](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304049859) | success: exact SHA, 472 unit/4 skipped, build, 41 WebKit, 22 account-email; jobs 141475256512/141475256690/141475256758 |
+
+В isolated job exact checkout e8e857e, старые delete/merge повторно пройдены после 048, временная активация и grants откачены. Подтверждены закрытые RPC, отсутствие ложных нулевых эффектов при unknown, owner/marker и cross-account, legacy до переключения, отклонение обоих старых RPC после него даже с оставленным execute, отсутствие побочных эффектов в domain/receipt/archive, запрет downgrade. Логи конкурентных испытаний:
+
+- `cancel first: concurrent contender serialized; cancelled|0`.
+- `effect first: concurrent contender serialized; partial|1`.
+- `Activation drained a real legacy writer before acquiring exclusive protocol lock`.
+
+Первые две — модель эффекта в служебной таблице под lock, не новая реальная архивация. Последняя — реальный старый complete, переключение в тесте rollback. Подробный контракт и инвентаризация писателей: [SYNC_UI_4_CONTRACT](SYNC_UI_4_CONTRACT.md#sync-ui-048-guard-contract). Каталог полигона читался read-only; тела двух legacy RPC совпали с 041. Схема 048 и расписание не применялись. Локального прогона нет (DNS GitHub недоступен, psql отсутствует); Hosted новой схемы не запускался и не зачтён. На e8e857e только draft SQL, тесты и добавленные команды в isolated workflow; продуктовый TS, production, полигон и публикация не менялись.
+
+При фиксации ветка продвинулась до [3827322](https://github.com/MusicMeasurer/shopping-app/commit/3827322a2fc84a1d9d7e07d7e2a16a32d9c7233c) (adapter/test, [CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304379063) success; [Hosted 047](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304379062) на момент последней проверки выполнялся), затем [f8ed1b3](https://github.com/MusicMeasurer/shopping-app/commit/f8ed1b3edda36eefebfcf6da97cd1a30b81acd90) (scope пары списков, created_at, тесты; [CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304692666) и [isolated PG](https://github.com/MusicMeasurer/shopping-app/actions/runs/46304692658) ещё не приняты данной сверкой). Повторная правка этих коммитов не выполнялась. Последний наблюдавшийся HEAD при начале записи: f8ed1b3edda36eefebfcf6da97cd1a30b81acd90. Схема полигона 047, штатный Hosted не является испытанием 048. 4.1 открыта, 4.2–4.3 не начаты. При продолжении проверить HEAD, незавершённые jobs, затем остаток в контракте.

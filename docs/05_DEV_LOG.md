@@ -4,7 +4,7 @@
 
 ## 30.11 · Основа 4.1
 
-На b3df7f3 подготовлены закрытая схема 048, привязка ID к исходному серверному снимку, защита отмены до первого эффекта и GC с сохранением зависимостей. 4.1 открыта, 4.2–4.3 ожидают её контрольной точки. [Доказательства и остаток](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation).
+[e8e857e](https://github.com/MusicMeasurer/shopping-app/commit/e8e857ed6235d6cb0c5a4d83278d65cece73e848): снимок/статус, гонки и gate проверены. Далее f8ed1b3, приёмка открыта. Scope, зависимости, мутации — продолжить. [Начало](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation) · [Итог](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-protocol-fence).
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
