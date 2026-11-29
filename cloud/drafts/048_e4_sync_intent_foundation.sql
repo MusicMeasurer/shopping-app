@@ -1145,6 +1145,23 @@ begin
 end;
 $$;
 
+-- Item conflicts in ordinary completion depend on the exact item and
+-- existence of its list, not on independent edits to a different item.
+-- Merge and list-fate conflicts retain both complete scopes because
+-- name uniqueness and final deletion depend on the other positions.
+create function shoppingapp_sync.conflict_observation(prior shoppingapp_sync.intent,
+ p_list uuid,p_kind text,p_subject uuid)
+returns jsonb language plpgsql set search_path='' as $$
+declare live jsonb; current_list jsonb;
+begin
+ live:=shoppingapp_sync.observe_scope(prior);
+ if p_kind='list' or prior.payload->>'mode'='merge' then return live; end if;
+ current_list:=live->(p_list::text);
+ return jsonb_build_object('list_available',current_list->'available',
+    'list_deleted',current_list->'deleted','item',current_list->'items'->(p_subject::text));
+end;
+$$;
+
 -- Conflict publication is private; only the future domain classifier may
 -- propose choices. Observations come from locked live rows, not a client.
 create function shoppingapp_sync.publish_conflict(p_marker uuid,p_operation uuid,p_nonce uuid,
@@ -1167,7 +1184,8 @@ begin
     and not (coalesce(prior.payload->'expected'->(case when prior.payload->'source'->>'list_id'=p_list::text then 'source' else 'target' end)->'items','{}') ? p_subject::text))
  then raise exception 'Conflict subject outside scope' using errcode='42501'; end if;
  insert into shoppingapp_sync.conflict(owner_id,operation_id,list_id,subject_kind,subject_id,observed,choices)
- values(prior.owner_id,p_operation,p_list,p_kind,p_subject,live,p_choices)
+ values(prior.owner_id,p_operation,p_list,p_kind,p_subject,
+   shoppingapp_sync.conflict_observation(prior,p_list,p_kind,p_subject),p_choices)
  on conflict(owner_id,operation_id,list_id,subject_kind,subject_id) do update
  set revision=shoppingapp_sync.conflict.revision+
      case when (shoppingapp_sync.conflict.observed,shoppingapp_sync.conflict.choices) is distinct from (excluded.observed,excluded.choices) then 1 else 0 end,
@@ -1211,7 +1229,7 @@ begin
  and conflict_id=p_conflict for update;
  if not found or current_row.revision is distinct from p_revision or not current_row.choices ? p_choice
  then raise exception 'Conflict version or choice changed' using errcode='55000'; end if;
- live:=shoppingapp_sync.observe_scope(prior);
+ live:=shoppingapp_sync.conflict_observation(prior,current_row.list_id,current_row.subject_kind,current_row.subject_id);
  if live is distinct from current_row.observed then raise exception 'Conflict observation changed' using errcode='40001'; end if;
  if p_choice='restore_list' and (current_row.subject_kind<>'list'
  or live->(current_row.list_id::text)->>'available' is distinct from 'true'
@@ -1225,6 +1243,93 @@ begin
  return saved;
 end;
 $$;
+
+-- A terminal parent can be published only when all originally planned
+-- objects and both required list outcomes are accounted for. The domain
+-- writer determines semantic equivalence and validates actual choices.
+create function shoppingapp_sync.finish_list_intent(p_marker uuid,p_operation uuid,p_nonce uuid)
+returns shoppingapp_sync.intent language plpgsql set search_path='' as $$
+declare prior shoppingapp_sync.intent; scope_name text; list_id_now uuid; mode_now text;
+begin
+ prior:=shoppingapp_sync.lock_existing_intent(p_marker,p_operation,p_nonce);
+ if prior.terminal_at is not null then return prior; end if;
+ if exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation)
+ then raise exception 'Unresolved conflicts remain' using errcode='55000'; end if;
+ if exists(select from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=p_operation and result is null)
+ then raise exception 'Unconfirmed decision remains' using errcode='55000'; end if;
+ mode_now:=prior.payload->>'mode';
+ if mode_now is null or jsonb_typeof(prior.payload->'expected') is distinct from 'object'
+ then raise exception 'Prepared intent required' using errcode='55000'; end if;
+ foreach scope_name in array (case when mode_now='merge' then array['source','target'] else array['source'] end) loop
+   list_id_now:=(prior.payload->scope_name->>'list_id')::uuid;
+   if not exists(select from shoppingapp_sync.list_result r where r.owner_id=prior.owner_id and r.operation_id=p_operation and r.list_id=list_id_now)
+   or exists(select from jsonb_each(prior.payload->'expected'->scope_name->'items') x
+      where (mode_now<>'archive_purchased' or (x.value->>'purchased')::boolean)
+      and not exists(select from shoppingapp_sync.object_result r where r.owner_id=prior.owner_id
+        and r.operation_id=p_operation and r.list_id=list_id_now and r.item_id=x.key::uuid))
+   then raise exception 'Incomplete list receipt' using errcode='55000'; end if;
+ end loop;
+ update shoppingapp_sync.intent set state='done',terminal_at=clock_timestamp()
+ where owner_id=prior.owner_id and operation_id=p_operation returning * into prior;
+ return prior;
+end;
+$$;
+
+-- Confirm the exact reservation in the SAME transaction as the domain
+-- decision. A reserved ID alone is not a confirmed effect. A restoration
+-- must actually create the independently allocated list, owned by actor.
+-- The caller first calls begin_decision under the parent lock, then writes
+-- domain rows, then commits the receipt. No arbitrary client result JSON.
+create function shoppingapp_sync.finish_decision(p_marker uuid,p_operation uuid,p_nonce uuid,
+ p_decision uuid)
+returns shoppingapp_sync.decision language plpgsql set search_path='' as $$
+declare prior shoppingapp_sync.intent; saved shoppingapp_sync.decision; current_row shoppingapp_sync.conflict;
+ actual public.shopping_lists;
+begin
+ prior:=shoppingapp_sync.lock_existing_intent(p_marker,p_operation,p_nonce);
+ select * into saved from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=p_operation and decision_id=p_decision for update;
+ if not found then raise exception 'Decision reservation unavailable' using errcode='55000'; end if;
+ if saved.result is not null then return saved; end if;
+ if prior.terminal_at is not null then raise exception 'Terminal intent cannot be resolved' using errcode='55000'; end if;
+ select * into current_row from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation
+   and conflict_id=saved.conflict_id for update;
+ if not found or current_row.revision<>saved.conflict_revision then
+   raise exception 'Conflict version or choice changed' using errcode='55000'; end if;
+ if saved.choice='restore_list' then
+   select * into actual from public.shopping_lists where id=saved.new_list_id and owner_id=prior.owner_id and deleted_at is null for update;
+   if not found or actual.id=current_row.list_id or exists(select from public.list_members where list_id=actual.id and user_id<>prior.owner_id)
+   then raise exception 'Restoration not confirmed' using errcode='55000'; end if;
+   update shoppingapp_sync.decision set result=jsonb_build_object('choice',saved.choice,'new_list_id',actual.id)
+   where owner_id=prior.owner_id and operation_id=p_operation and decision_id=p_decision returning * into saved;
+   update shoppingapp_sync.intent set effects=effects+1,state='partial' where owner_id=prior.owner_id and operation_id=p_operation;
+ else
+   -- An ordinary decision must have a matching object/list receipt.
+   if current_row.subject_kind='item' and not exists(select from shoppingapp_sync.object_result
+     where owner_id=prior.owner_id and operation_id=p_operation and item_id=current_row.subject_id and list_id=current_row.list_id)
+   or current_row.subject_kind='list' and not exists(select from shoppingapp_sync.list_result
+     where owner_id=prior.owner_id and operation_id=p_operation and list_id=current_row.list_id)
+   then raise exception 'Decision outcome not confirmed' using errcode='55000'; end if;
+   update shoppingapp_sync.decision set result=jsonb_build_object('choice',saved.choice,'subject_id',current_row.subject_id)
+   where owner_id=prior.owner_id and operation_id=p_operation and decision_id=p_decision returning * into saved;
+ end if;
+ delete from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation and conflict_id=saved.conflict_id;
+ -- Obsolete unexecuted reservations cannot block terminal completion.
+ delete from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=p_operation
+  and conflict_id=saved.conflict_id and result is null;
+ return saved;
+end;
+$$;
+
+create function shoppingapp_sync.guard_decision_update() returns trigger
+language plpgsql set search_path='' as $$
+begin
+ if old.result is not null or (to_jsonb(old)-'result') is distinct from (to_jsonb(new)-'result') or new.result is null
+ then raise exception 'Confirmed decision is immutable' using errcode='55000'; end if;
+ return new;
+end;
+$$;
+create trigger sync_decision_immutable before update on shoppingapp_sync.decision
+for each row execute function shoppingapp_sync.guard_decision_update();
 
 -- Closed full-receipt read: unknown has no effects or child records.
 create function public.inspect_e4_list_receipt_v2(p_marker uuid,p_operation uuid,p_nonce uuid)

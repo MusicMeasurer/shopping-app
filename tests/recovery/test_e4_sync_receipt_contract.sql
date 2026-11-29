@@ -8,6 +8,7 @@ insert into public.shopping_lists(id,owner_id,name,kind) values
 update shoppingapp_sync.protocol set phase='v2' where singleton;
 select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000101',true);
 do $$
+<<fixture>>
 declare
  actor uuid:=auth.uid();
  l uuid:='48000000-0000-4000-8000-000000000103';
@@ -104,7 +105,7 @@ begin
  exception when object_not_in_prerequisite_state then null;
  end;
  -- Known old intent can be explicitly reconciled without a renewed origin.
- update shoppingapp_sync.origin set issued_at=now()-interval '100 days' where owner_id=actor and shoppingapp_sync.origin.marker=marker; 
+ update shoppingapp_sync.origin set issued_at=now()-interval '100 days' where owner_id=actor and shoppingapp_sync.origin.marker=fixture.marker; 
  d:=shoppingapp_sync.begin_decision(marker,op,n,newer.conflict_id,2,decision_nonce,'preserve');
  if d.result is not null or (shoppingapp_sync.begin_decision(marker,op,n,newer.conflict_id,2,decision_nonce,'preserve')).decision_id<>d.decision_id
  then raise exception 'Decision reservation reported false success'; end if;
@@ -113,6 +114,17 @@ begin
    raise exception 'Changed decision accepted' using errcode='XX000';
  exception when object_not_in_prerequisite_state then null;
  end;
+ begin
+   perform shoppingapp_sync.finish_list_intent(marker,op,n);
+   raise exception 'Unresolved parent finalized' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+ -- A new independent item must not invalidate the item decision.
+ set local role authenticated;
+ perform public.apply_item_change(gen_random_uuid(),l,'add',gen_random_uuid(),'Independent',false,null);
+ reset role;
+ if (shoppingapp_sync.begin_decision(marker,op,n,newer.conflict_id,2,decision_nonce,'preserve')).decision_id<>d.decision_id
+ then raise exception 'Independent item invalidated decision'; end if;
  receipt:=public.inspect_e4_list_receipt_v2(marker,op,n);
  if receipt->>'state' is distinct from 'partial' or jsonb_array_length(receipt->'objects')<>1
  or jsonb_array_length(receipt->'lists')<>1 or jsonb_array_length(receipt->'conflicts')<>1
@@ -121,6 +133,65 @@ begin
  receipt:=public.inspect_e4_list_receipt_v2(marker,shoppingapp_sync.operation_key(auth.uid(),marker,n),n);
  if receipt->>'state'<>'unknown' or receipt ? 'objects' then raise exception 'Foreign receipt disclosed'; end if;
  perform set_config('request.jwt.claim.sub',actor::text,true);
+ -- Explicit preserve is confirmed through a receipt before closing the
+ -- conflict; terminal parent replay cannot acquire additional effects.
+ perform shoppingapp_sync.record_object_result(marker,op,n,l,j,'preserved',null,null,null);
+ d:=shoppingapp_sync.finish_decision(marker,op,n,d.decision_id);
+ if d.result->>'choice' is distinct from 'preserve' then raise exception 'Decision receipt missing'; end if;
+ if (shoppingapp_sync.begin_decision(marker,op,n,newer.conflict_id,2,decision_nonce,'preserve')).result is distinct from d.result
+ then raise exception 'Decision receipt replay failed'; end if;
+ if (shoppingapp_sync.finish_list_intent(marker,op,n)).state is distinct from 'done'
+ then raise exception 'Complete parent not finalized'; end if;
+end;
+$$;
+rollback;
+
+-- Recovery reservation does not create a list. A successful decision
+-- returns the same newly allocated independent ID even after conflict removal.
+begin;
+insert into auth.users(id) values ('48000000-0000-4000-8000-000000000111');
+insert into public.shopping_lists(id,owner_id,name) values
+ ('48000000-0000-4000-8000-000000000112','48000000-0000-4000-8000-000000000111','Restore source');
+update shoppingapp_sync.protocol set phase='v2' where singleton;
+select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000111',true);
+do $$
+declare
+ actor uuid:=auth.uid();
+ old_list uuid:='48000000-0000-4000-8000-000000000112';
+ origin_id uuid;
+ n uuid:=gen_random_uuid();
+ op uuid;
+ decision_nonce uuid:=gen_random_uuid();
+ body jsonb;
+ c shoppingapp_sync.conflict;
+ d shoppingapp_sync.decision;
+ new_id uuid;
+begin
+ origin_id:=(shoppingapp_sync.capture_list(old_list)).marker;
+ op:=shoppingapp_sync.operation_key(actor,origin_id,n);
+ body:=jsonb_build_object('nonce',n,'mode','delete_list','source',jsonb_build_object('list_id',old_list,'marker',origin_id),
+   'expected',jsonb_build_object('source',jsonb_build_object('name','Restore source','kind','permanent','items','{}'::jsonb)),
+   'item_dependencies','{}'::jsonb);
+ perform shoppingapp_sync.prepare_list_intent(origin_id,op,body);
+ -- Fixture for a separately confirmed deletion. The recovery writer is
+ -- not implemented in 4.1.
+ update public.shopping_lists set deleted_at=now(),revision=revision+1 where id=old_list;
+ c:=shoppingapp_sync.publish_conflict(origin_id,op,n,old_list,'list',old_list,'["restore_list"]');
+ d:=shoppingapp_sync.begin_decision(origin_id,op,n,c.conflict_id,c.revision,decision_nonce,'restore_list');
+ new_id:=d.new_list_id;
+ if new_id is null or new_id=old_list or d.result is not null or exists(select from public.shopping_lists where id=new_id)
+ then raise exception 'Reservation treated as restore'; end if;
+ begin
+   perform shoppingapp_sync.finish_decision(origin_id,op,n,d.decision_id);
+   raise exception 'Nonexistent recovery confirmed' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+ insert into public.shopping_lists(id,owner_id,name) values(new_id,actor,'Independent restored');
+ d:=shoppingapp_sync.finish_decision(origin_id,op,n,d.decision_id);
+ if d.result->>'new_list_id' is distinct from new_id::text
+ or (shoppingapp_sync.begin_decision(origin_id,op,n,c.conflict_id,c.revision,decision_nonce,'restore_list')).new_list_id is distinct from new_id
+ or (select effects from shoppingapp_sync.intent where owner_id=actor and operation_id=op)<>1
+ then raise exception 'Recovery receipt replay failed'; end if;
 end;
 $$;
 rollback;
