@@ -319,9 +319,9 @@ begin
                  'public.merge_e4_personal_lists(uuid,uuid,uuid,bigint,bigint,jsonb)'::regprocedure)
  loop
    if not f.prosecdef or f.proconfig is distinct from array['search_path=""']::text[]
-   or md5(f.prosrc) is distinct from case f.proname
+   or md5(f.prosrc) is distinct from (case f.proname
      when 'complete_e4_list' then '16df26a186af531c003398fc378c5ba7'
-     when 'merge_e4_personal_lists' then '985e18544dace6f4946c2c3f2558f632' end
+     when 'merge_e4_personal_lists' then '985e18544dace6f4946c2c3f2558f632' end)
    or not has_function_privilege('authenticated',f.oid,'execute')
    or has_function_privilege('anon',f.oid,'execute')
    or has_function_privilege('service_role',f.oid,'execute') then
