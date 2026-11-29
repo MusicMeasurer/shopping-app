@@ -11,7 +11,103 @@ const password = process.env.E3E4_LAB_TEST_PASSWORD ?? ''
 
 test.use({ serviceWorkers: 'block' })
 
-async function openList(page: Page, listName: string) {
+
+// Browser-only diagnostics: no changes to application state, no extra clicks,
+// no network, no names/credentials/tokens in the trace. Keep the existing timeout.
+async function observeListSelection(page: Page, listName: string, remoteId: string, accountId: string, device: string) {
+  await page.evaluate(({name, remote, account}) => {
+    const trace: Record<string, unknown>[] = []
+    const aliases = new Map<string,string>()
+    const identify = (id: string | null | undefined) => {
+      if (!id) return null
+      if (id === remote) return 'expected-remote'
+      if (!aliases.has(id)) aliases.set(id, 'id-'+(aliases.size+1))
+      return aliases.get(id)
+    }
+    const card = () => [...document.querySelectorAll<HTMLButtonElement>('.list-select')]
+      .find(button => button.getAttribute('title')===name)
+    const snapshot = () => {
+      const expected = card()
+      const selected = document.querySelector('.list-select[aria-pressed="true"]')
+      const expectedId = expected?.closest<HTMLElement>('[data-list-id]')?.dataset.listId
+      const selectedId = selected?.closest<HTMLElement>('[data-list-id]')?.dataset.listId
+      const heading = document.querySelector('#list-title')
+      const rail = document.querySelector('.list-rail')
+      return {
+        expected: identify(expectedId), selected: identify(selectedId),
+        persisted: identify(localStorage.getItem('shopping-workspace:'+account+':list')),
+        expectedPressed: expected?.getAttribute('aria-pressed') ?? null,
+        heading: !heading?'absent':heading.textContent?.trim()===name?'expected':'other',
+        profile: document.querySelector('.profile-menu-trigger .profile-badge')?.getAttribute('data-mode') ?? null,
+        sync: document.querySelector('.profile-menu-trigger [data-sync]')?.getAttribute('data-sync') ?? null,
+        cards: document.querySelectorAll('.list-select').length,
+        modal: !!document.querySelector('dialog[open], [aria-modal="true"]'),
+        rail: Math.round(rail?.scrollLeft ?? 0)
+      }
+    }
+    function append(event: string, fields: Record<string, unknown> = {}) {
+      trace.push({t:Math.round(performance.now()),event,...fields,...snapshot()})
+      if(trace.length>120) trace.splice(0,trace.length-120)
+    }
+    let previous = ''
+    const changed = () => {
+      const state=JSON.stringify(snapshot())
+      if(state!==previous) {previous=state;append('render')}
+    }
+    const observer = new MutationObserver(changed)
+    observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-pressed','data-mode','data-sync','open','data-list-id'],characterData:true})
+    const capture = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null
+      const button = target?.closest('button')
+      const tile = target?.closest<HTMLElement>('[data-list-id]')
+      const expected = card()
+      append(event.type,{
+        zone:button?.matches('.list-select')?'card':button?.matches('.list-card-sync')?'sync-indicator':button?.matches('.menu-trigger')?'menu':'other',
+        targetCard:identify(tile?.dataset.listId),
+        expectedTarget:!!expected && button===expected,
+        targetTag:target?.tagName ?? null,
+        defaultPrevented:event.defaultPrevented
+      })
+      if(event.type==='click') queueMicrotask(()=>append('click-after-dispatch'))
+    }
+    for(const type of ['pointerdown','pointerup','click']) document.addEventListener(type,capture,true)
+    append('before-click')
+    const host=window as Window & {__selectionDiagnostic?: {finish:()=>unknown}}
+    host.__selectionDiagnostic={finish:()=>{
+      append('final')
+      observer.disconnect()
+      for(const type of ['pointerdown','pointerup','click']) document.removeEventListener(type,capture,true)
+      delete host.__selectionDiagnostic
+      return trace
+    }}
+  },{name:listName,remote:remoteId,account:accountId})
+  return async (result: string) => {
+    const timeline = await page.evaluate(() => (window as Window & {__selectionDiagnostic?: {finish:()=>unknown}}).__selectionDiagnostic?.finish())
+    const semantic = await page.evaluate(({account,remote}) => new Promise<unknown>(resolve => {
+      const open=indexedDB.open('shopping-app')
+      open.onerror=()=>resolve({available:false})
+      open.onsuccess=()=>{
+        const db=open.result
+        if(!db.objectStoreNames.contains('accountSyncEvents')) {db.close();resolve({available:false});return}
+        const tx=db.transaction('accountSyncEvents','readonly')
+        const get=tx.objectStore('accountSyncEvents').get(account)
+        tx.oncomplete=()=>{
+          const row=get.result
+          const match=(id:unknown)=>id==null?null:id===remote?'expected-remote':'other'
+          resolve(row?{available:true,ready:row.ready??null,caughtUp:row.evidence?.caughtUp??null,
+            context:match(row.context?.listId),pending:!!row.pending,presented:!!row.presented,
+            pendingOrigin:match(row.pending?.origin?.listId),next:match(row.pending?.fate?.nextListId),
+            presentedOrigin:match(row.presented?.origin?.listId)}:{available:false})
+          db.close()
+        }
+        tx.onabort=()=>{db.close();resolve({available:false})}
+      }
+    }),{account:accountId,remote:remoteId})
+    console.log('[INC-A1 selection]',JSON.stringify({device,result,timeline,semantic}))
+  }
+}
+
+async function openList(page: Page, listName: string, diagnostic?: {remoteId:string;accountId:string;device:string}) {
   await page.goto('/shopping-app/')
   await page.getByRole('button', { name: 'Войти в аккаунт' }).click()
   await page.getByLabel('Email').fill(email)
@@ -22,8 +118,15 @@ async function openList(page: Page, listName: string) {
   await waitForAuthChoice(page)
   await expect(refuse.or(account)).toBeVisible({ timeout: UI_TIMEOUT })
   if (await refuse.isVisible()) await refuse.click()
-  await selectListCard(page, listName)
-  await expect(page.getByRole('heading', { name: listName, exact: true })).toBeVisible()
+  const finish = diagnostic && await observeListSelection(page,listName,diagnostic.remoteId,diagnostic.accountId,diagnostic.device).catch(()=>undefined)
+  let result='failed'
+  try {
+    await selectListCard(page, listName)
+    await expect(page.getByRole('heading', { name: listName, exact: true })).toBeVisible()
+    result='passed'
+  } finally {
+    if(finish) try { await finish(result) } catch { console.log('[INC-A1 selection] trace unavailable',diagnostic?.device,result) }
+  }
 }
 
 async function editAmount(page: Page, item: string, amount: number) {
@@ -220,11 +323,11 @@ for (const showPending of [false,true]) test(`INC-A1: remote deletion against an
     const id = await lab.create(name)
     const itemId = await lab.seed(id, itemName)
     const keepId = await lab.seed(id, keepName)
-    await openList(page, name)
+    await openList(page, name,{remoteId:id,accountId:lab.accountId,device:'first;visibility='+showPending})
     other = await browser.newContext({ ...devices['iPhone 13'], baseURL: 'http://127.0.0.1:4173', serviceWorkers: 'block' })
     await pendingVisibility(other,showPending)
     const online = await other.newPage()
-    await openList(online, name)
+    await openList(online, name,{remoteId:id,accountId:lab.accountId,device:'second;visibility='+showPending})
     for (const p of [page, online]) {
       await expect(p.getByRole('checkbox', { name: itemName + ' · 1 л', exact: true })).toBeVisible()
       await expect(p.getByRole('checkbox', { name: keepName + ' · 1 л', exact: true })).toBeVisible()
