@@ -218,3 +218,6 @@ jobs:
         env:
           RECOVERY_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: bash tests/recovery/rehearse_account_security.sh
+
+      - name: Verify real v2 completion races and account cleanup
+        run: python tests/recovery/test_e4_sync_apply_concurrency.py

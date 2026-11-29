@@ -268,8 +268,8 @@ begin
    if not begin_cancel then perform shoppingapp_sync.cancel_scoped_intent(m,op,body); end if;
    replay:=public.inspect_e4_list_receipt_v2(m,op,n);
    if replay->>'state' is distinct from (case when begin_cancel then 'cancelled' else 'done' end)
-   or (select deleted_at is not null from public.shopping_items where id=i) is distinct from not begin_cancel
-   or (select count(*) from public.e4_archive_items where source_item_id=i)<>case when begin_cancel then 0 else 1 end
+   or (select deleted_at is not null from public.shopping_items where id=i) is distinct from (not begin_cancel)
+   or (select count(*) from public.e4_archive_items where source_item_id=i)<>(case when begin_cancel then 0 else 1 end)
    then raise exception 'Real cancellation fence failed'; end if;
  end loop;
  -- Empty explicit deletion and foreign-scope rejection.
