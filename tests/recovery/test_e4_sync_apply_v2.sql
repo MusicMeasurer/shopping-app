@@ -1,4 +1,4 @@
--- 4.2 real writer acceptance on disposable PostgreSQL; no persistent lab.
+-- Real writer and cancellation acceptance on disposable PostgreSQL; no persistent lab.
 begin;
 insert into auth.users(id) values ('49000000-0000-4000-8000-000000000001'),('49000000-0000-4000-8000-000000000002');
 select set_config('request.jwt.claim.sub','49000000-0000-4000-8000-000000000001',true);
@@ -8,10 +8,14 @@ do $$
 begin
  if has_function_privilege('authenticated','public.apply_e4_list_intent_v2(uuid,uuid,jsonb)','execute')
  or has_function_privilege('anon','public.resolve_e4_list_conflict_v2(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb)','execute')
- or has_function_privilege('service_role','public.apply_e4_list_intent_v2(uuid,uuid,jsonb)','execute') then raise exception 'Writer exposed before cutover'; end if;
+ or has_function_privilege('service_role','public.apply_e4_list_intent_v2(uuid,uuid,jsonb)','execute')
+ or has_function_privilege('anon','public.cancel_e4_list_intent_v2(uuid,uuid,jsonb)','execute')
+ or has_function_privilege('authenticated','public.cancel_e4_list_intent_v2(uuid,uuid,jsonb)','execute')
+ or has_function_privilege('service_role','public.cancel_e4_list_intent_v2(uuid,uuid,jsonb)','execute') then raise exception 'Writer exposed before cutover'; end if;
 end;
 $$;
 grant execute on function public.apply_e4_list_intent_v2(uuid,uuid,jsonb),
+ public.cancel_e4_list_intent_v2(uuid,uuid,jsonb),
  public.resolve_e4_list_conflict_v2(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb) to authenticated;
 -- A test helper only, never installed outside the rolled back transaction.
 create function shoppingapp_sync.test_payload(p_source uuid,p_marker uuid,p_mode text,p_nonce uuid)
@@ -86,6 +90,10 @@ begin
  r:=public.apply_e4_list_intent_v2(marker,op,body);
  if r->>'state'<>'partial' or jsonb_array_length(r->'objects')<>1 or jsonb_array_length(r->'conflicts')<>2 or not exists(select from public.shopping_items where id=i and deleted_at is null)
  or not exists(select from public.shopping_items where id=fresh and deleted_at is null) then raise exception 'Partial independent result failed'; end if;
+ set local role authenticated;
+ replay:=public.cancel_e4_list_intent_v2(marker,op,body);
+ reset role;
+ if replay is distinct from r then raise exception 'Cancel rewrote partial receipt'; end if;
  select value into c from jsonb_array_elements(r->'conflicts') where value->>'subject_id'=i::text;
  perform public.apply_e4_item_change(gen_random_uuid(),l,'update',i,'Changed',true,2,4,'l');
  r:=public.resolve_e4_list_conflict_v2(marker,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'archive','{}');
@@ -256,16 +264,29 @@ begin
  replay:=public.apply_e4_list_intent_v2(m,op,body);
  if r->>'state'<>'cancelled' or replay is distinct from r then raise exception 'Old merge revived after replan'; end if;
  -- Scenario 6: actual cancel-first and effect-first, using the same parent
- -- and full immutable payload, without exposing a public cancel before 4.3.
+ -- and full immutable payload, via the closed 4.3 cancellation RPC.
  foreach begin_cancel in array array[true,false] loop
    l:=gen_random_uuid();i:=gen_random_uuid();
    insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Fence '||l::text);
    perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null);
    m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
    body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
-   if begin_cancel then perform shoppingapp_sync.cancel_scoped_intent(m,op,body); end if;
+   set local role authenticated;
+   if begin_cancel then
+     replay:=public.cancel_e4_list_intent_v2(m,op,body);
+     if replay->>'effects'<>'0' or jsonb_array_length(replay->'objects')<>0
+     or jsonb_array_length(replay->'lists')<>0 then raise exception 'Cancelled receipt contains effects'; end if;
+   end if;
    r:=public.apply_e4_list_intent_v2(m,op,body);
-   if not begin_cancel then perform shoppingapp_sync.cancel_scoped_intent(m,op,body); end if;
+   replay:=public.cancel_e4_list_intent_v2(m,op,body);
+   if replay is distinct from r then raise exception 'Cancel/replay receipt mismatch'; end if;
+   begin
+     perform public.cancel_e4_list_intent_v2(m,op,jsonb_set(body,'{mode}','"none_purchased"'));
+     raise exception 'Changed cancellation payload accepted' using errcode='XX000';
+   exception when raise_exception then
+     if sqlerrm<>'Immutable operation mismatch' then raise; end if;
+   end;
+   reset role;
    replay:=public.inspect_e4_list_receipt_v2(m,op,n);
    if replay->>'state' is distinct from (case when begin_cancel then 'cancelled' else 'done' end)
    or (select deleted_at is not null from public.shopping_items where id=i) is distinct from (not begin_cancel)
@@ -286,9 +307,16 @@ begin
  exception when raise_exception then
    if sqlerrm<>'Invalid origin binding' then raise; end if;
  end;
+ set local role authenticated;
+ begin
+   perform public.cancel_e4_list_intent_v2(m,op,body);
+   raise exception 'Foreign cancellation accepted' using errcode='XX000';
+ exception when invalid_parameter_value then null;
+ end;
+ reset role;
  perform set_config('request.jwt.claim.sub',actor::text,true);
 end;
-$$;
+$;
 
 
 -- Late ordinary writers must not modify confirmed archive or resurrect a

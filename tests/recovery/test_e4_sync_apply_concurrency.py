@@ -37,7 +37,7 @@ def command(l, marker, expected, mode, action="apply", nonce=None):
     payload = json.dumps(body).replace("'", "''")
     args = f"'{marker}'::uuid,'{op}'::uuid,'{payload}'::jsonb"
     rpc = (f"SELECT public.apply_e4_list_intent_v2({args})->>'state';" if action == "apply"
-           else f"SELECT (shoppingapp_sync.cancel_scoped_intent({args})).state;")
+           else f"SELECT public.cancel_e4_list_intent_v2({args})->>'state';")
     return op, rpc, nonce
 
 
@@ -95,8 +95,7 @@ def main():
             assert sql(f"SELECT count(*) FROM shoppingapp_sync.conflict WHERE owner_id='{OWNER}' AND operation_id='{op2}';") == "1"
         print(f"real competing modes {first_mode} first: {actual}", flush=True)
 
-    # Real cancellation/apply race using the private cancellation contract.
-    # Public cancel and the client queue are still 4.3.
+    # Real cancellation/apply race using the closed public candidate RPC.
     for cancel_first in (True, False):
         l, item, marker, expected = fixture(f"cancel-{cancel_first}")
         op, apply, nonce = command(l, marker, expected, "all_purchased")

@@ -2,12 +2,26 @@
 begin;
 do $$
 begin
+ -- Catalog completeness is not release readiness. The real protocol
+ -- remains legacy and grants remain closed until the separately approved cutover.
+ perform shoppingapp_sync.assert_cutover_ready();
+ if (select phase from shoppingapp_sync.protocol where singleton)<>'legacy'
+ then raise exception 'Protocol activated before cutover'; end if;
  begin
+   drop function public.cancel_e4_list_intent_v2(uuid,uuid,jsonb);
    perform shoppingapp_sync.assert_cutover_ready();
-   raise exception 'Incomplete v2 could be activated' using errcode='XX000';
+   raise exception 'Incomplete v2 catalog accepted' using errcode='XX000';
  exception when object_not_in_prerequisite_state then
    if sqlerrm not like 'Required v2 endpoint missing:%' then raise; end if;
  end;
+ begin
+   grant execute on function public.cancel_e4_list_intent_v2(uuid,uuid,jsonb) to authenticated;
+   perform shoppingapp_sync.assert_cutover_ready();
+   raise exception 'Exposed v2 catalog accepted' using errcode='XX000';
+ exception when insufficient_privilege then
+   if sqlerrm not like 'Unreviewed v2 endpoint:%' then raise; end if;
+ end;
+ perform shoppingapp_sync.assert_cutover_ready();
  if exists(select from pg_proc p join pg_namespace n on n.oid=p.pronamespace
    where n.nspname='public' and p.prokind='f'
    and (has_function_privilege('authenticated',p.oid,'execute') or has_function_privilege('service_role',p.oid,'execute'))
@@ -107,7 +121,7 @@ begin
  perform shoppingapp_sync.prepare_list_intent(ma,op,body);
  perform shoppingapp_sync.release_execution(shoppingapp_sync.lock_existing_intent(ma,op,n));
  update shoppingapp_sync.origin set issued_at=now()-interval '100 days' where owner_id=actor and marker=ma;
- if (shoppingapp_sync.cancel_scoped_intent(ma,op,body)).state is distinct from 'cancelled'
+ if public.cancel_e4_list_intent_v2(ma,op,body)->>'state' is distinct from 'cancelled'
  then raise exception 'Known expired cancellation failed'; end if;
  if (shoppingapp_sync.prepare_list_intent(ma,op,body))->>'state' is distinct from 'cancelled'
  then raise exception 'Late expired apply escaped cancellation'; end if;
