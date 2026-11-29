@@ -2,9 +2,9 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-## 30.11 · Основа 4.1
+## 30.11 · SYNC-UI 4.1–4.2
 
-4.1 принята как закрытая основа на [b521ba0](https://github.com/MusicMeasurer/shopping-app/commit/b521ba060932c68fe22302ffbcf5009171542c4f): квитанции, конфликты, witness, GC и preflight, SQL/CI success. Далее 4.2; 048 не применена. [Итог](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final).
+4.1 и серверная 4.2 приняты: [b38b8b4](https://github.com/MusicMeasurer/shopping-app/commit/b38b8b48e9e3faccb13e62f20dad7ad7684c659d), реальные apply/resolve, SQL/CI success. Далее 4.3; 048 не применена. [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-actual-apply).
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
