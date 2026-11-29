@@ -256,3 +256,93 @@ begin
 end;
 $$;
 rollback;
+
+-- Both origin scopes for merge must come from the same atomic capture and
+-- each remains bound to its own list. Reversing the arguments changes roles,
+-- not the acquisition order or the provenance.
+begin;
+insert into auth.users(id) values ('48000000-0000-4000-8000-000000000061'),
+ ('48000000-0000-4000-8000-000000000062');
+insert into public.shopping_lists(id,owner_id,name) values
+ ('48000000-0000-4000-8000-000000000063','48000000-0000-4000-8000-000000000061','Pair A'),
+ ('48000000-0000-4000-8000-000000000064','48000000-0000-4000-8000-000000000061','Pair B'),
+ ('48000000-0000-4000-8000-000000000065','48000000-0000-4000-8000-000000000062','Foreign');
+insert into public.shopping_items(id,list_id,name,created_at) values
+ ('48000000-0000-4000-8000-000000000066','48000000-0000-4000-8000-000000000063','Milk','2026-11-28T00:00:00Z');
+select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000061',true);
+do $$
+begin
+ if has_function_privilege('authenticated','public.capture_e4_merge_origins_v2(uuid,uuid)','execute')
+ or has_function_privilege('anon','public.capture_e4_merge_origins_v2(uuid,uuid)','execute')
+ or has_function_privilege('service_role','public.capture_e4_merge_origins_v2(uuid,uuid)','execute')
+ or has_function_privilege('authenticated','shoppingapp_sync.require_fresh_origin(uuid,uuid)','execute')
+ then raise exception 'Pair API exposed before cutover'; end if;
+end;
+$$;
+update shoppingapp_sync.protocol set phase='v2' where singleton;
+grant execute on function public.capture_e4_merge_origins_v2(uuid,uuid) to authenticated;
+set local role authenticated;
+do $$
+declare
+ a uuid := '48000000-0000-4000-8000-000000000063';
+ b uuid := '48000000-0000-4000-8000-000000000064';
+ foreign_list uuid := '48000000-0000-4000-8000-000000000065';
+ pair jsonb;
+ reversed jsonb;
+begin
+ pair := public.capture_e4_merge_origins_v2(a,b);
+ reversed := public.capture_e4_merge_origins_v2(b,a);
+ if pair->'source'->>'list_id' is distinct from a::text
+ or pair->'target'->>'list_id' is distinct from b::text
+ or pair->'source'->>'owner_id' is distinct from auth.uid()::text
+ or pair->'target'->>'owner_id' is distinct from auth.uid()::text
+ or pair->'source' is distinct from reversed->'target'
+ or pair->'target' is distinct from reversed->'source'
+ or (pair->'source'->'snapshot'->'items'->0->>'created_at')::timestamptz is distinct from '2026-11-28T00:00:00Z'::timestamptz
+ or pair->'source'->>'marker' is not distinct from pair->'target'->>'marker'
+ then raise exception 'Incorrect pair provenance'; end if;
+ perform set_config('test.pair_source',pair->'source'->>'marker',true);
+ perform set_config('test.pair_target',pair->'target'->>'marker',true);
+ begin
+   perform public.capture_e4_merge_origins_v2(a,foreign_list);
+   raise exception 'Foreign merge origin accepted' using errcode='XX000';
+ exception when insufficient_privilege then null;
+ end;
+ begin
+   perform public.capture_e4_merge_origins_v2(a,a);
+   raise exception 'Identical merge scope accepted' using errcode='XX000';
+ exception when invalid_parameter_value then null;
+ end;
+end;
+$$;
+reset role;
+do $$
+declare
+ a uuid := '48000000-0000-4000-8000-000000000063';
+ b uuid := '48000000-0000-4000-8000-000000000064';
+ ma uuid := current_setting('test.pair_source')::uuid;
+ mb uuid := current_setting('test.pair_target')::uuid;
+begin
+ if (shoppingapp_sync.require_fresh_origin(ma,a)).list_id is distinct from a
+ or (shoppingapp_sync.require_fresh_origin(mb,b)).list_id is distinct from b then
+   raise exception 'Valid origin scope rejected';
+ end if;
+ begin
+   perform shoppingapp_sync.require_fresh_origin(ma,b);
+   raise exception 'Origin accepted for different list' using errcode='XX000';
+ exception when insufficient_privilege then null;
+ end;
+ update shoppingapp_sync.origin set issued_at=now()-interval '100 days'
+ where owner_id=auth.uid() and marker=mb;
+ begin
+   perform shoppingapp_sync.require_fresh_origin(mb,b);
+   raise exception 'Expired target origin accepted' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then
+   if sqlerrm<>'Origin expired; reconciliation required' then raise; end if;
+ end;
+ if (shoppingapp_sync.require_fresh_origin(ma,a)).marker is distinct from ma then
+   raise exception 'Independent source origin changed';
+ end if;
+end;
+$$;
+rollback;

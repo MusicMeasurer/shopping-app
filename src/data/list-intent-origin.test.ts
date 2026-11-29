@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { captureListOrigin, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
+import { captureListOrigin, captureMergeOrigins, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const marker = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -10,7 +10,7 @@ const time = '2026-11-29T20:00:00+00:00'
 // PostgreSQL: left(encode(sha256(convert_to(domain_string,'UTF8')),'hex'),32)::uuid
 // The fixture is deliberately NOT a versioned RFC UUID.
 const operationId = '3082b2de-bc66-e161-e506-5b3f1658a783'
-const item = { id: itemId, version: 3, name: 'Молоко', purchased: true, quantity: 1.5, unit: 'л' }
+const item = { id: itemId, version: 3, name: 'Молоко', purchased: true, quantity: 1.5, unit: 'л', created_at: time }
 const envelope = { owner_id: ownerId, list_id: listId, marker, issued_at: time,
   snapshot: { kind: 'permanent', revision: 4, name: 'Покупки', items: [item] } }
 function mock(data: unknown, error: unknown = null) {
@@ -21,7 +21,8 @@ describe('048 list origin and operation identity', () => {
   it('validates owner, list and exact snapshot, without retaining mutable references', () => {
     const raw = structuredClone(envelope)
     const origin = parseListOrigin(raw, ownerId, listId)
-    expect(origin).toEqual({ ownerId, listId, marker, issuedAt: time, snapshot: envelope.snapshot })
+    const { created_at, ...fields } = item
+    expect(origin).toEqual({ ownerId, listId, marker, issuedAt: time, snapshot: { ...envelope.snapshot, items: [{ ...fields, createdAt: created_at }] } })
     raw.snapshot.items[0].name = 'changed'
     expect(origin.snapshot.items[0].name).toBe('Молоко')
     expect(Object.isFrozen(origin.snapshot.items[0])).toBe(true)
@@ -32,7 +33,7 @@ describe('048 list origin and operation identity', () => {
       { ...envelope, marker: 'invalid' }, { ...envelope, issued_at: 'invalid' },
       { ...envelope, snapshot: { ...envelope.snapshot, revision: -1 } },
       { ...envelope, snapshot: { ...envelope.snapshot, items: [item, item] } },
-      ...[{ version: -1 }, { purchased: 'true' }, { quantity: undefined }, { unit: undefined }].map(
+      ...[{ version: -1 }, { purchased: 'true' }, { quantity: undefined }, { unit: undefined }, { created_at: null }].map(
         changes => ({ ...envelope, snapshot: { ...envelope.snapshot, items: [{ ...item, ...changes }] } })),
     ]) expect(() => parseListOrigin(raw, ownerId, listId)).toThrow()
   })
@@ -85,5 +86,27 @@ describe('048 list origin and operation identity', () => {
     lateStatus.rpc.mockImplementation(async () => { active = false; return { data: { operation_id: operationId, state: 'unknown' }, error: null } })
     await expect(inspectListIntent(lateStatus as never, identity, () => active)).rejects.toThrow('Аккаунт изменился')
     await expect(inspectListIntent(mock(null, new Error('offline')) as never, identity, () => true)).rejects.toThrow('offline')
+  })
+})
+
+describe('048 atomic merge origin adapter', () => {
+  const targetId = itemId
+  const target = { ...envelope, list_id: targetId, marker: nonce, snapshot: { ...envelope.snapshot, items: [] } }
+  it('uses one RPC and verifies both distinct list and marker scopes', async () => {
+    const c = mock({ source: envelope, target })
+    const pair = await captureMergeOrigins(c as never, ownerId, listId, targetId, () => true)
+    expect(pair.source.marker).toBe(marker)
+    expect(pair.target.marker).toBe(nonce)
+    expect(c.rpc).toHaveBeenCalledExactlyOnceWith('capture_e4_merge_origins_v2', { p_source: listId, p_target: targetId })
+  })
+  it('rejects partial, swapped, foreign, or reused marker envelopes', async () => {
+    for (const data of [
+      { source: envelope }, { source: target, target: envelope },
+      { source: envelope, target: { ...target, owner_id: marker } },
+      { source: envelope, target: { ...target, marker } },
+    ]) await expect(captureMergeOrigins(mock(data) as never, ownerId, listId, targetId, () => true)).rejects.toThrow()
+    const c = mock({ source: envelope, target })
+    await expect(captureMergeOrigins(c as never, ownerId, listId, listId, () => true)).rejects.toThrow()
+    expect(c.rpc).not.toHaveBeenCalled()
   })
 })

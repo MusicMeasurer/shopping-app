@@ -29,7 +29,7 @@ const name = (raw: unknown): string => {
 
 export type ListOriginItem = Readonly<{
   id: string; version: number; name: string; purchased: boolean
-  quantity: number | null; unit: string | null
+  quantity: number | null; unit: string | null; createdAt: string
 }>
 export type ListOrigin = Readonly<{
   ownerId: string; listId: string; marker: string; issuedAt: string
@@ -61,7 +61,7 @@ export function parseListOrigin(raw: unknown, ownerId: string, listId: string): 
         (item.unit !== null && (typeof item.unit !== 'string' || !item.unit.trim()))) throw error()
     ids.add(id)
     return Object.freeze({ id, version: integer(item.version), name: name(item.name), purchased: item.purchased,
-      quantity: item.quantity as number | null, unit: item.unit as string | null })
+      quantity: item.quantity as number | null, unit: item.unit as string | null, createdAt: stamp(item.created_at) })
   })
   return Object.freeze({ ownerId, listId, marker: entityId(row.marker), issuedAt: stamp(row.issued_at),
     snapshot: Object.freeze({ kind: snapshot.kind, name: name(snapshot.name), revision: integer(snapshot.revision),
@@ -116,6 +116,26 @@ export async function captureListOrigin(client: Pick<SupabaseClient, 'rpc'>, own
   assertActive(isActive)
   if (serverError) throw serverError
   return parseListOrigin(data, ownerId, listId)
+}
+
+/** Preparatory atomic pair capture for the existing merge coordinator. */
+export async function captureMergeOrigins(client: Pick<SupabaseClient, 'rpc'>, ownerId: string,
+  sourceListId: string, targetListId: string, isActive: () => boolean): Promise<Readonly<{ source: ListOrigin; target: ListOrigin }>> {
+  assertActive(isActive)
+  entityId(ownerId)
+  entityId(sourceListId)
+  entityId(targetListId)
+  if (sourceListId === targetListId) throw error()
+  const { data, error: serverError } = await client.rpc('capture_e4_merge_origins_v2', {
+    p_source: sourceListId, p_target: targetListId,
+  })
+  assertActive(isActive)
+  if (serverError) throw serverError
+  const row = obj(data)
+  const source = parseListOrigin(row.source, ownerId, sourceListId)
+  const target = parseListOrigin(row.target, ownerId, targetListId)
+  if (source.marker === target.marker) throw error()
+  return Object.freeze({ source, target })
 }
 
 /** Status never claims an intention or refreshes its marker. */

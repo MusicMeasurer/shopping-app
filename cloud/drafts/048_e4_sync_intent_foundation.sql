@@ -147,7 +147,7 @@ begin
  if not found then raise exception 'List unavailable' using errcode='42501'; end if;
  select jsonb_build_object('kind',locked_list.kind,'name',locked_list.name,'revision',locked_list.revision,
   'items',coalesce(jsonb_agg(jsonb_build_object('id',i.id,'version',i.version,'name',i.name,
-     'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit) order by i.id),'[]'::jsonb))
+     'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit,'created_at',i.created_at) order by i.id),'[]'::jsonb))
  into body from public.shopping_items i where i.list_id=p_list and i.deleted_at is null;
  select * into result from shoppingapp_sync.origin where owner_id=actor and list_id=p_list
  and issued_at >= greatest(policy.complete_since,clock_timestamp()-make_interval(days=>policy.days))
@@ -286,6 +286,37 @@ begin
 end;
 $$;
 
+-- Exact scope and freshness proof for every origin referenced by a new
+-- mutation. Terminal receipts are read separately even when origin is old.
+-- Future writers must validate each source/target before domain effects.
+create function shoppingapp_sync.require_fresh_origin(p_marker uuid,p_list uuid)
+returns shoppingapp_sync.origin language plpgsql set search_path='' as $$
+declare
+ actor uuid := auth.uid();
+ policy shoppingapp_sync.retention;
+ source shoppingapp_sync.origin;
+begin
+ if current_setting('transaction_isolation') <> 'read committed' then
+   raise exception 'Operation requires READ COMMITTED' using errcode='0A000';
+ end if;
+ perform shoppingapp_sync.require_protocol('v2');
+ select * into strict policy from shoppingapp_sync.retention where singleton for share;
+ select * into source from shoppingapp_sync.origin
+  where owner_id=actor and marker=p_marker and list_id=p_list for share;
+ if not found then raise exception 'Origin scope unavailable' using errcode='42501'; end if;
+ if source.issued_at < greatest(policy.complete_since,clock_timestamp()-make_interval(days=>policy.days)) then
+   raise exception 'Origin expired; reconciliation required' using errcode='55000';
+ end if;
+ return source;
+end;
+$$;
+
+create function shoppingapp_sync.origin_envelope(source shoppingapp_sync.origin)
+returns jsonb language sql immutable strict set search_path='' as $$
+ select jsonb_build_object('marker',source.marker,'owner_id',source.owner_id,
+   'list_id',source.list_id,'issued_at',source.issued_at,'snapshot',source.snapshot)
+$$;
+
 -- Candidate API contracts; keep execute revoked until the atomic protocol
 -- cutover. No public claim/apply/cancel endpoint before payload validation and
 -- real effect writers are implemented. The private relation is not exposed.
@@ -295,8 +326,35 @@ declare source shoppingapp_sync.origin;
 begin
  perform shoppingapp_sync.require_protocol('v2');
  source := shoppingapp_sync.capture_list(p_list);
- return jsonb_build_object('marker',source.marker,'owner_id',source.owner_id,
-   'list_id',source.list_id,'issued_at',source.issued_at,'snapshot',source.snapshot);
+ return shoppingapp_sync.origin_envelope(source);
+end;
+$$;
+
+-- Capture both lists in a single transaction. The first list remains locked
+-- while the second is captured; sorted UUID order matches existing merge.
+-- No partial envelope can escape a failed capture of either list.
+create function public.capture_e4_merge_origins_v2(p_source uuid,p_target uuid)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+ source shoppingapp_sync.origin;
+ target shoppingapp_sync.origin;
+begin
+ if p_source is null or p_target is null or p_source=p_target then
+   raise exception 'Invalid merge scope' using errcode='22023';
+ end if;
+ perform shoppingapp_sync.require_protocol('v2');
+ if p_source<p_target then
+   source := shoppingapp_sync.capture_list(p_source);
+   target := shoppingapp_sync.capture_list(p_target);
+ else
+   target := shoppingapp_sync.capture_list(p_target);
+   source := shoppingapp_sync.capture_list(p_source);
+ end if;
+ if exists(select from public.list_members where list_id in (p_source,p_target) and user_id<>auth.uid()) then
+   raise exception 'Personal lists required' using errcode='42501';
+ end if;
+ return jsonb_build_object('source',shoppingapp_sync.origin_envelope(source),
+   'target',shoppingapp_sync.origin_envelope(target));
 end;
 $$;
 create function public.inspect_e4_list_intent_v2(p_marker uuid,p_operation uuid,p_nonce uuid)
@@ -535,6 +593,7 @@ end;
 $$;
 
 revoke all on function public.capture_e4_list_origin_v2(uuid),
+ public.capture_e4_merge_origins_v2(uuid,uuid),
  public.inspect_e4_list_intent_v2(uuid,uuid,uuid) from public,anon,authenticated,service_role;
 revoke all on schema shoppingapp_sync from service_role;
 revoke all on all tables in schema shoppingapp_sync from service_role;
