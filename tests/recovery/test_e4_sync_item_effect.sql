@@ -25,6 +25,10 @@ declare
  del uuid := gen_random_uuid();
  unrelated uuid := gen_random_uuid();
  foreign_op uuid := gen_random_uuid();
+ foreign_marker uuid;
+ foreign_nonce uuid := gen_random_uuid();
+ foreign_body jsonb;
+ foreign_intent uuid;
  cancelled uuid := gen_random_uuid();
  nonce uuid := gen_random_uuid();
  op uuid;
@@ -45,6 +49,9 @@ begin
  or has_function_privilege('service_role','shoppingapp_sync.pin_item_chain(uuid,uuid,jsonb,uuid)','execute')
  then raise exception 'Effect proof writable by API role'; end if;
  marker := (shoppingapp_sync.capture_list(l)).marker;
+ perform set_config('request.jwt.claim.sub',foreign_actor::text,true);
+ foreign_marker := (shoppingapp_sync.capture_list(foreign_list)).marker;
+ perform set_config('request.jwt.claim.sub',actor::text,true);
  set local role authenticated;
  r := public.add_e4_ordered_item(a,l,i,'Milk',false,2,'l',created);
  if r->>'item_version' is distinct from '1' then raise exception 'Unexpected add version'; end if;
@@ -123,14 +130,34 @@ begin
  reset role;
  if exists(select from shoppingapp_sync.item_effect where owner_id=actor) then
    raise exception 'Old receipt replay regenerated evidence'; end if;
+ -- Leave an actual pinned dependency in B to exercise cascading cleanup
+ -- of the intent, origin, effect and the interposed deferred FK.
+ perform set_config('request.jwt.claim.sub',foreign_actor::text,true);
+ foreign_body := jsonb_build_object('nonce',foreign_nonce,'item_dependencies',
+   jsonb_build_object(k::text,jsonb_build_array(foreign_op)));
+ foreign_intent := shoppingapp_sync.operation_key(foreign_actor,foreign_marker,foreign_nonce);
+ perform shoppingapp_sync.pin_item_chain(foreign_marker,foreign_intent,foreign_body,k);
+ if not exists(select from shoppingapp_sync.item_effect_dependency
+    where owner_id=foreign_actor and operation_id=foreign_intent)
+ then raise exception 'Missing account deletion dependency fixture'; end if;
+ perform set_config('request.jwt.claim.sub',actor::text,true);
 end;
 $$;
--- Delete the second account's fresh evidence; prove account ownership cleanup.
-delete from auth.users where id='48000000-0000-4000-8000-000000000072';
+-- Complete the same deletion worker path as production, not a raw Auth
+-- delete (personal lists must be removed before the Auth FK can cascade).
+insert into shoppingapp_deletion.tombstones(account_id)
+ values ('48000000-0000-4000-8000-000000000072');
+select shoppingapp_deletion.finish_one();
+set constraints all immediate;
 do $$
 begin
- if exists(select from shoppingapp_sync.item_effect where owner_id='48000000-0000-4000-8000-000000000072')
- then raise exception 'Deleted account left effect evidence'; end if;
+ if exists(select from auth.users where id='48000000-0000-4000-8000-000000000072')
+ or exists(select from shoppingapp_sync.item_effect where owner_id='48000000-0000-4000-8000-000000000072')
+ or exists(select from shoppingapp_sync.item_effect_dependency where owner_id='48000000-0000-4000-8000-000000000072')
+ or exists(select from shoppingapp_sync.intent where owner_id='48000000-0000-4000-8000-000000000072')
+ or exists(select from shoppingapp_sync.origin where owner_id='48000000-0000-4000-8000-000000000072')
+ or not exists(select from auth.users where id='48000000-0000-4000-8000-000000000071')
+ then raise exception 'Account cleanup failed or touched another account'; end if;
 end;
 $$;
 rollback;
