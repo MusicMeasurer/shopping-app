@@ -237,6 +237,8 @@ export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIn
     }
   }
   if((status.state==='done'||status.state==='cancelled')&&(conflicts.length||decisions.some(r=>r.result===null)))throw error()
+  if(status.effects===0&&(objects.some(r=>r.outcome!=='preserved')||
+    lists.some(r=>r.outcome!=='preserved')||decisions.some(r=>r.result!==null&&r.choice!=='replan_merge')))throw error()
   return {...status,objects,lists,conflicts,decisions}
 }
 
@@ -353,6 +355,15 @@ export function recordListIntentReceipt(queue:ListIntentQueueState,incoming:List
   }
   if(previous&&(receipt.effects<previous.effects||
       (previous.state==='done'||previous.state==='cancelled')&&JSON.stringify(previous)!==JSON.stringify(receipt)))throw error()
+  // Results are immutable cumulative evidence. A subsequent partial
+  // receipt may add results, never remove or replace earlier ones.
+  const canonical=(value:unknown):string=>value!==null&&typeof value==='object'&&!Array.isArray(value)?
+    '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical((value as Record<string,unknown>)[k])).join(',')+'}':
+    JSON.stringify(value)
+  if(previous&&(['objects','lists'] as const).some(kind=>previous[kind].some(old=>
+    !receipt[kind].some(now=>canonical(old)===canonical(now)))))throw error()
+  if(previous&&previous.decisions.some(old=>old.result!==null&&
+    !receipt.decisions.some(now=>canonical(old)===canonical(now))))throw error()
   if(previous&&receipt.conflicts.some(c=>previous.conflicts.some(old=>old.conflict_id===c.conflict_id&&Number(old.revision)>Number(c.revision))))throw error()
   const pendingDecision=queue.command?.decision
   // The parent lock makes a non-pending apply receipt authoritative. A

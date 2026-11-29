@@ -249,3 +249,47 @@ it('persists a v2 completion in the existing request, atomically fences cancella
   expect(await again.readAccountItems(accountId)).toEqual([item])
   await again.close()
 })
+
+it('applies exact partial tombstones atomically, retaining disputed items and the parent lock across restart',async()=>{
+  const name='completion-v2-partial-'+crypto.randomUUID(),accountId=crypto.randomUUID()
+  const db=createStorage(name),localListId='groceries',remoteListId=crypto.randomUUID(),operationId=crypto.randomUUID()
+  const milk={...createItem(localListId,'Milk'),purchased:true},tea={...createItem(localListId,'Tea'),purchased:true}
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:2}])
+  for(const item of [milk,tea]){
+    await db.saveAccountItem(accountId,item)
+    await db.recordAccountItemVersion(accountId,remoteListId,item.id,1)
+  }
+  const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+    snapshot:{kind:'permanent',name:'Groceries',revision:2,items:[milk,tea].map(item=>({id:item.id,version:1,
+      name:item.name,purchased:true,quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}))}}
+  expect(await db.cacheAccountListOrigins(accountId,[origin])).toBe(true)
+  const saved=await makeSavedListIntent(origin,operationId,'all_purchased')
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
+  const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
+  await db.queueAccountCompletion(request,true,saved)
+  await db.transitionListIntent(key,0,{kind:'stage',action:'apply'})
+  const result={item_id:milk.id,list_id:remoteListId,base_version:1,final_version:2,outcome:'archived',provenance:'applied',
+    base_snapshot:{name:milk.name,version:1,purchased:true,quantity:null,unit:null},
+    final_snapshot:{name:milk.name,version:2,purchased:true,quantity:null,unit:null,deleted:true},
+    archive_id:crypto.randomUUID(),archive_ordinal:0,destination_list_id:null,destination_item_id:null}
+  const receipt={operationId:saved.identity.operationId,state:'partial' as const,effects:1,terminalAt:null,
+    objects:[result],lists:[],conflicts:[],decisions:[]}
+  await expect(db.transitionListIntent(key,1,{kind:'record',source:'apply',receipt:{...receipt,objects:[{
+    ...result,final_snapshot:{...result.final_snapshot,deleted:false}}]}})).rejects.toThrow('Unconfirmed receipt tombstone')
+  expect(await db.readAccountItems(accountId)).toHaveLength(2)
+  expect((await db.readAccountCompletionRequests(accountId))[0].v2?.generation).toBe(1)
+  expect(await db.transitionListIntent(key,1,{kind:'record',source:'apply',receipt})).toMatchObject({kind:'saved',state:{generation:2}})
+  await db.close()
+  const again=createStorage(name)
+  expect(await again.readAccountItems(accountId)).toEqual([tea])
+  expect((await again.readAccountItemVersions(accountId)).find(v=>v.itemId===milk.id)?.version).toBe(2)
+  expect((await again.readLocalCompletionView(accountId)).snapshots?.[0].items.map(i=>i.name)).toEqual(['Tea'])
+  expect(await again.transitionListIntent(key,2,{kind:'record',source:'inspect',receipt})).toMatchObject({kind:'saved',state:{generation:3}})
+  await expect(again.transitionListIntent(key,3,{kind:'record',source:'inspect',receipt:{...receipt,objects:[]}})).rejects.toThrow()
+  expect(await again.readAccountItems(accountId)).toEqual([tea])
+  expect(await again.hasAccountSyncWork(accountId)).toBe(true)
+  await expect(again.saveAccountItemsToSync(accountId,[createItem(localListId,'Bread')])).rejects.toThrow('Completion pending')
+  expect(await again.cancelUnsentAccountCompletion(request)).toBe(false)
+  await again.close()
+})

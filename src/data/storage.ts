@@ -75,8 +75,9 @@ type CompletionItems = [string, string, boolean, number | null, string | null][]
 
 function completionArchive(request: ScopedCompletionRequest, id: string): CloudArchiveCompletion | undefined {
   if (request.mode === 'delete_list' || request.mode === 'none_purchased') return
+  const settled=new Set(request.v2?.receipt?.objects.map(row=>row.item_id)??[])
   const items = (JSON.parse(request.items) as CompletionItems)
-    .filter(([, , purchased]) => request.mode === 'all_purchased' || purchased)
+    .filter(([itemId, , purchased]) => !settled.has(itemId)&&(request.mode === 'all_purchased' || purchased))
     .map(([, name, , quantity, unit], ordinal) => ({ name, quantity, unit, ordinal }))
   if (items.length) return {
     id, operationId: request.operationId, sourceListId: request.remoteListId, sourceListName: request.name,
@@ -1849,7 +1850,8 @@ export function createStorage(name = 'shopping-app') {
           .filter(([, , purchased]) => request.mode !== 'archive_purchased' || purchased).map(([id]) => id),
       }))
       const confirmedOperations = new Set(confirmed.map(row => row.operationId))
-      const pending = requests.filter(request => request.fromLocalCopy && !confirmedOperations.has(request.operationId))
+      const pending = requests.filter(request => request.fromLocalCopy &&
+        (request.v2 ? request.v2.receipt?.state!=='done' : !confirmedOperations.has(request.operationId)))
         .flatMap(request => {
           const snapshot = completionArchive(request, request.operationId)
           return snapshot ? [{ ...snapshot, pending: true }] : []
@@ -1966,7 +1968,8 @@ export function createStorage(name = 'shopping-app') {
      * its domain effects are reconciled by the v2 worker. */
     async transitionListIntent(key:ListIntentQueueKey,generation:number,transition:ListIntentQueueTransition):
       Promise<{kind:'saved';state:ListIntentQueueState}|{kind:'cancelled'}|{kind:'stale'}>{
-      const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountListMappings'],'readwrite')
+      const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountListMappings',
+        'accountItems','accountItemVersions','accountOperations','accountSyncEvents'],'readwrite')
       try{
         if(await tx.objectStore('accountDeletions').get(key.accountId))throw new Error('Account data was deleted')
         const requests=tx.objectStore('accountCompletionRequests'), mappings=tx.objectStore('accountListMappings')
@@ -1988,6 +1991,43 @@ export function createStorage(name = 'shopping-app') {
           if(request)await requests.delete(request.key)
           else if(mapping){const {pendingMerge:_pending,...rest}=mapping;await mappings.put(rest)}
           await tx.done;return {kind:'cancelled'}
+        }
+        // Apply only explicit item tombstones from a completion receipt.
+        // Partial results keep the parent locked. Never reconstruct active
+        // purchases or archive rows from a historical operation snapshot.
+        // Merge needs an atomic two-list snapshot and is reconciled separately.
+        if(request&&transition.kind==='record'&&transition.receipt.state!=='unknown'&&next.receipt){
+          const bound=await mappings.get(accountKey(key.accountId,key.localListId))
+          if(!bound||bound.remoteListId!==key.remoteListId)throw new Error('List mapping changed')
+          const items=tx.objectStore('accountItems'),versions=tx.objectStore('accountItemVersions')
+          const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(key.accountId)
+          for(const result of next.receipt.objects){
+            if(result.outcome==='preserved')continue
+            if(!['archived','deleted','reconciled'].includes(String(result.outcome))||
+              result.list_id!==key.remoteListId||typeof result.item_id!=='string')throw new Error('Invalid completion outcome')
+            const final=result.final_snapshot as Record<string,unknown>,base=result.base_snapshot as Record<string,unknown>
+            if(final.deleted!==true||final.version!==result.final_version||base.version!==result.base_version||
+              !Number.isSafeInteger(result.final_version)||Number(result.final_version)<=0)
+              throw new Error('Unconfirmed receipt tombstone')
+            const id=result.item_id,version=Number(result.final_version),rowKey=accountKey(key.accountId,id)
+            const [existing,known]=await Promise.all([items.get(rowKey),versions.get(rowKey)])
+            if((existing&&existing.item.listId!==key.localListId)||(known&&known.remoteListId!==key.remoteListId)||
+              pending.some(({operation:op})=>(op.kind==='upsert'?op.item.id:op.itemId)===id))
+              throw new Error('Receipt conflicts with local item scope')
+            // A newer observed version is never overwritten by an older
+            // receipt. Equal-version active data is inconsistent, not proof.
+            if(known&&known.version>version)continue
+            if(existing&&known?.version===version)throw new Error('Receipt conflicts with active item version')
+            if(existing&&!known)throw new Error('Unverified local item version')
+            if(existing)await items.delete(rowKey)
+            if(!known||known.version<version)await versions.put({key:rowKey,accountId:key.accountId,
+              itemId:id,remoteListId:key.remoteListId,version})
+          }
+          // The hashed server key, not the local nonce, identifies the
+          // operation in semantic feed. Keep its ownership across restart.
+          const semantic=tx.objectStore('accountSyncEvents')
+          await semantic.put(rememberOwnOperation(await semantic.get(key.accountId)??newSemanticState(key.accountId),
+            next.saved.identity.operationId))
         }
         if(request)await requests.put({...request,v2:next})
         else if(mapping&&merge)await mappings.put({...mapping,pendingMerge:{...merge,v2:next}})
