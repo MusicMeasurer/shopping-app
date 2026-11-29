@@ -274,3 +274,87 @@ export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,owne
   return {inspect:(saved:SavedListIntent)=>send(saved,'inspect'),apply:(saved:SavedListIntent)=>send(saved,'apply'),
     cancel:(saved:SavedListIntent)=>send(saved,'cancel'),resolve:(saved:SavedListIntent,d:ListIntentDecision)=>send(saved,'resolve',d)}
 }
+
+/** A v2 record lives inside the existing completion request or queued merge,
+ * never in an additional operation queue. The local ID is the original nonce. */
+export type ListIntentQueueState=Readonly<{
+  saved:SavedListIntent
+  generation:number
+  delivery:'unsent'|'claimed'
+  command?:Readonly<{action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}>
+  receipt?:Exclude<ListIntentReceipt,{state:'unknown'}>
+  unknown?:boolean
+}>
+export type ListIntentMode='marked_only'|'all_purchased'|'none_purchased'|'archive_purchased'|'delete_list'|'merge'
+
+/** Prepare exclusively from the persisted, previously confirmed origin.
+ * A caller with pending dependencies must reconcile/prove its projection
+ * before enqueueing; this helper does not refresh or infer a marker. */
+export async function makeSavedListIntent(source:ListOrigin,nonce:string,mode:ListIntentMode,
+  pair?:{target:ListOrigin;choices:Readonly<Record<string,unknown>>}):Promise<SavedListIntent>{
+  const expected=(origin:ListOrigin)=>({name:origin.snapshot.name,kind:origin.snapshot.kind,
+    items:Object.fromEntries(origin.snapshot.items.map(i=>[i.id,{version:i.version,name:i.name,purchased:i.purchased,
+      quantity:i.quantity,unit:i.unit}]))})
+  const identity=await listIntentIdentity(source,nonce)
+  if((mode==='merge')!==(pair!==undefined)||pair&&pair.target.ownerId!==source.ownerId)throw error()
+  const payload:Record<string,unknown>={nonce,mode,source:{list_id:source.listId,marker:source.marker},
+    item_dependencies:{},expected:{source:expected(source),...(pair?{target:expected(pair.target)}:{})}}
+  if(pair){payload.target={list_id:pair.target.listId,marker:pair.target.marker};payload.merge_choices=structuredClone(pair.choices)}
+  const saved={identity,payload}
+  receiptScopes(saved)
+  return structuredClone(saved)
+}
+
+export async function initialListIntentQueue(saved:SavedListIntent,ownerId:string,nonce:string,
+  sourceId:string,mode:ListIntentMode,targetId?:string):Promise<ListIntentQueueState>{
+  const copy=structuredClone(saved), scopes=receiptScopes(copy)
+  if(copy.identity.ownerId!==ownerId||copy.identity.nonce!==nonce||copy.payload.mode!==mode||
+      scopes[0]!==sourceId||scopes[1]!==targetId)throw error()
+  const identity=await listIntentIdentity(copy.identity,nonce)
+  if(identity.operationId!==copy.identity.operationId)throw error()
+  return {saved:copy,generation:0,delivery:'unsent'}
+}
+
+/** A local CAS generation fences delayed responses from earlier commands.
+ * The caller persists the new generation BEFORE performing any RPC. */
+export function stageListIntentCommand(queue:ListIntentQueueState,action:'apply'|'cancel'|'resolve',
+  decision?:ListIntentDecision):ListIntentQueueState{
+  const receipt=queue.receipt
+  if(receipt?.state==='done'||receipt?.state==='cancelled')throw error()
+  const command={action,...(decision?{decision:structuredClone(decision)}:{})}
+  if((action==='resolve')!==(decision!==undefined))throw error()
+  if(action==='cancel'&&(queue.delivery==='unsent'||(receipt?.effects??0)>0))throw error()
+  if(queue.command&&JSON.stringify(queue.command)===JSON.stringify(command))
+    return {...queue,generation:queue.generation+1}
+  if(action==='apply'&&(queue.delivery!=='unsent'||queue.unknown))throw error()
+  if(action==='resolve'){
+    if(queue.unknown||queue.command||!decision)throw error()
+    entityId(decision.nonce);obj(decision.details)
+    const conflict=receipt?.conflicts.find(c=>c.conflict_id===decision.conflictId&&c.revision===decision.revision)
+    if(!conflict||!(conflict.choices as string[]).includes(decision.choice))throw error()
+  }
+  if(action==='cancel'&&queue.command?.action==='resolve')throw error()
+  return {...queue,delivery:'claimed',generation:queue.generation+1,command}
+}
+
+/** Retain a known receipt if an inspection yields unknown. An inspection
+ * cannot by itself assert that a still-in-flight command was never applied.
+ * Terminal done stays durable until domain reconciliation, not merely HTTP. */
+export function recordListIntentReceipt(queue:ListIntentQueueState,incoming:ListIntentReceipt,
+  source:'inspect'|'apply'|'cancel'|'resolve'):ListIntentQueueState{
+  if(queue.delivery!=='claimed'||source!=='inspect'&&source!==queue.command?.action)throw error()
+  const raw=incoming.state==='unknown'?{operation_id:incoming.operationId,state:incoming.state}:
+    {operation_id:incoming.operationId,state:incoming.state,effects:incoming.effects,terminal_at:incoming.terminalAt,
+      objects:incoming.objects,lists:incoming.lists,conflicts:incoming.conflicts,decisions:incoming.decisions}
+  const receipt=parseListIntentReceipt(raw,queue.saved), previous=queue.receipt
+  if(receipt.state==='unknown'){
+    if(source!=='inspect'||previous?.state==='done'||previous?.state==='cancelled')throw error()
+    return {...queue,generation:queue.generation+1,unknown:true}
+  }
+  if(previous&&(receipt.effects<previous.effects||
+      (previous.state==='done'||previous.state==='cancelled')&&JSON.stringify(previous)!==JSON.stringify(receipt)))throw error()
+  if(previous&&receipt.conflicts.some(c=>previous.conflicts.some(old=>old.conflict_id===c.conflict_id&&Number(old.revision)>Number(c.revision))))throw error()
+  const settled=receipt.state==='done'||receipt.state==='cancelled'||source!=='inspect'||
+    queue.command?.action==='cancel'&&receipt.effects>0
+  return {...queue,generation:queue.generation+1,receipt,unknown:false,...(settled?{command:undefined}:{})}
+}

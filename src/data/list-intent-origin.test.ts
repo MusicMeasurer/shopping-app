@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createListIntentTransport, parseListIntentReceipt, captureListOrigin, captureMergeOrigins, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
+import { makeSavedListIntent, initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, createListIntentTransport, parseListIntentReceipt, captureListOrigin, captureMergeOrigins, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const marker = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -160,5 +160,40 @@ describe('048 full receipt transport',()=>{
       p_marker:marker,p_operation:operationId,p_nonce:nonce,p_conflict:itemId,p_revision:2,
       p_decision_nonce:listId,p_choice:'preserve',p_details:{},
     })
+  })
+})
+
+describe('048 durable command transitions',()=>{
+  const make=async()=>{
+    const saved=await makeSavedListIntent(parseListOrigin(envelope,ownerId,listId),nonce,'all_purchased')
+    return initialListIntentQueue(saved,ownerId,nonce,listId,'all_purchased')
+  }
+  const known=(state:'partial'|'cancelled'|'done',effects:number)=>({operationId,state,effects,
+    terminalAt:state==='partial'?null:time,objects:[],lists:[],conflicts:[],decisions:[]})
+  it('builds exact expected scope from original origin and keeps identity unchanged after claim',async()=>{
+    const queue=await make()
+    expect(queue.saved.payload).toMatchObject({nonce,mode:'all_purchased',source:{list_id:listId,marker},
+      expected:{source:{name:'Покупки',kind:'permanent',items:{[itemId]:{version:3,name:'Молоко',purchased:true,quantity:1.5,unit:'л'}}}}})
+    expect(queue.saved.identity.operationId).toBe(operationId)
+    const claimed=stageListIntentCommand(queue,'apply')
+    expect(claimed).toMatchObject({generation:1,delivery:'claimed',command:{action:'apply'}})
+    expect(stageListIntentCommand(claimed,'apply').saved).toEqual(queue.saved)
+    const unknown=recordListIntentReceipt(claimed,{operationId,state:'unknown'},'inspect')
+    expect(unknown).toMatchObject({unknown:true,command:{action:'apply'}})
+    const cancel=stageListIntentCommand(unknown,'cancel')
+    expect(cancel.saved).toEqual(queue.saved)
+    expect(cancel.command?.action).toBe('cancel')
+    expect(recordListIntentReceipt(cancel,known('cancelled',0),'cancel')).toMatchObject({receipt:{state:'cancelled'},unknown:false})
+  })
+  it('cannot cancel partial effects or regress to an older/unknown success',async()=>{
+    const q=stageListIntentCommand(await make(),'apply')
+    const partial=recordListIntentReceipt(q,known('partial',1),'apply')
+    expect(()=>stageListIntentCommand(partial,'cancel')).toThrow()
+    const unknown=recordListIntentReceipt(partial,{operationId,state:'unknown'},'inspect')
+    expect(unknown.receipt?.state).toBe('partial')
+    expect(()=>recordListIntentReceipt(unknown,known('cancelled',0),'inspect')).toThrow()
+    const done=recordListIntentReceipt(partial,known('done',1),'inspect')
+    expect(()=>recordListIntentReceipt(done,{operationId,state:'unknown'},'inspect')).toThrow()
+    expect(()=>stageListIntentCommand(done,'cancel')).toThrow()
   })
 })
