@@ -354,7 +354,13 @@ export function recordListIntentReceipt(queue:ListIntentQueueState,incoming:List
   if(previous&&(receipt.effects<previous.effects||
       (previous.state==='done'||previous.state==='cancelled')&&JSON.stringify(previous)!==JSON.stringify(receipt)))throw error()
   if(previous&&receipt.conflicts.some(c=>previous.conflicts.some(old=>old.conflict_id===c.conflict_id&&Number(old.revision)>Number(c.revision))))throw error()
+  const pendingDecision=queue.command?.decision
+  // The parent lock makes a non-pending apply receipt authoritative. A
+  // superseded conflict revision cannot execute the older pending choice.
   const settled=receipt.state==='done'||receipt.state==='cancelled'||source!=='inspect'||
-    queue.command?.action==='cancel'&&receipt.effects>0
+    queue.command?.action==='apply'&&receipt.state!=='pending'||
+    queue.command?.action==='cancel'&&receipt.effects>0||
+    queue.command?.action==='resolve'&&pendingDecision!==undefined&&receipt.state!=='pending'&&
+      !receipt.conflicts.some(c=>c.conflict_id===pendingDecision.conflictId&&Number(c.revision)<=pendingDecision.revision)
   return {...queue,generation:queue.generation+1,receipt,unknown:false,...(settled?{command:undefined}:{})}
 }

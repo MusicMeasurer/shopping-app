@@ -1,0 +1,81 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type { Storage,ListIntentQueueKey } from './storage'
+import { createListIntentTransport,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
+
+type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'>
+type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
+type Action='apply'|'cancel'|'resolve'
+
+/** One shared coordinator for v2 completions and merges. It operates on
+ * existing durable rows, never creates a replacement origin or queue.
+ * A done receipt is NOT local domain reconciliation. The parent stays
+ * durable and locked until a separate atomic reconciliation succeeds. */
+export function createListIntentWorker(storage:QueueStorage,client:Pick<SupabaseClient,'rpc'>,ownerId:string,isActive:()=>boolean){
+  const transport=createListIntentTransport(client,ownerId,isActive)
+  function assertActive(key:ListIntentQueueKey){
+    if(key.accountId!==ownerId||!isActive())throw new Error('Аккаунт изменился')
+  }
+  async function current(key:ListIntentQueueKey):Promise<ListIntentQueueState|undefined>{
+    assertActive(key)
+    const rows=key.kind==='completion'?await storage.readAccountCompletionRequests(ownerId):
+      await storage.readQueuedListMerges(ownerId)
+    assertActive(key)
+    const row=rows.find(r=>r.operationId===key.operationId&&('source' in r?
+      r.source.localListId===key.localListId&&r.source.remoteListId===key.remoteListId:
+      r.localListId===key.localListId&&r.remoteListId===key.remoteListId))
+    return row?.v2
+  }
+  async function execute(key:ListIntentQueueKey,state:ListIntentQueueState,action:Action,decision?:ListIntentDecision):Promise<Result>{
+    assertActive(key)
+    const staged=await storage.transitionListIntent(key,state.generation,{kind:'stage',action,decision})
+    assertActive(key)
+    if(staged.kind!=='saved')return staged
+    // Read the command persisted by the transaction, not the caller's
+    // mutable decision/payload. A failed response leaves this exact command.
+    const queued=staged.state,command=queued.command
+    if(!command||command.action!==action)throw new Error('Команда синхронизации изменилась')
+    const receipt=command.action==='resolve'&&command.decision?
+      await transport.resolve(queued.saved,command.decision):
+      command.action==='cancel'?await transport.cancel(queued.saved):
+      await transport.apply(queued.saved)
+    assertActive(key)
+    const result=await storage.transitionListIntent(key,queued.generation,{kind:'record',receipt,source:command.action})
+    assertActive(key)
+    return result
+  }
+  async function inspect(key:ListIntentQueueKey,state:ListIntentQueueState):Promise<Result>{
+    assertActive(key)
+    if(state.delivery==='unsent')return {kind:'saved',state}
+    // Terminal receipts are already durable. Never turn a later GC result
+    // into an unknown local state or emit a new destructive action.
+    if(state.receipt?.state==='done'||state.receipt?.state==='cancelled')return {kind:'saved',state}
+    const receipt=await transport.inspect(state.saved)
+    assertActive(key)
+    const result=await storage.transitionListIntent(key,state.generation,{kind:'record',receipt,source:'inspect'})
+    assertActive(key)
+    return result
+  }
+  async function withCurrent(key:ListIntentQueueKey,fn:(state:ListIntentQueueState)=>Promise<Result>):Promise<Result>{
+    const state=await current(key)
+    return state?fn(state):{kind:'stale'}
+  }
+  return {
+    /** First delivery is allowed only for a durable unsent intention.
+     * Subsequent automatic processing inspects rather than replays. */
+    advance:(key:ListIntentQueueKey)=>withCurrent(key,state=>state.delivery==='unsent'?
+      execute(key,state,'apply'):inspect(key,state)),
+    inspect:(key:ListIntentQueueKey)=>withCurrent(key,state=>inspect(key,state)),
+    /** Explicit retry sends the same durable command; unknown is not a
+     * request to refresh the origin or create a replacement ID. */
+    retry:(key:ListIntentQueueKey)=>withCurrent(key,state=>state.command?
+      execute(key,state,state.command.action,state.command.decision):inspect(key,state)),
+    cancel:(key:ListIntentQueueKey)=>withCurrent(key,async state=>{
+      if(state.delivery!=='unsent')return execute(key,state,'cancel')
+      assertActive(key)
+      const result=await storage.transitionListIntent(key,state.generation,{kind:'cancel-unsent'})
+      assertActive(key)
+      return result
+    }),
+    resolve:(key:ListIntentQueueKey,decision:ListIntentDecision)=>withCurrent(key,state=>execute(key,state,'resolve',decision)),
+  }
+}
