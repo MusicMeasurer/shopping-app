@@ -2,6 +2,9 @@
 begin;
 insert into auth.users(id) values ('48000000-0000-4000-8000-000000000001');
 select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000001',true);
+-- Simulate a mature installation with the previous daily GC 48 hours ago.
+delete from shoppingapp_sync.retention;
+insert into shoppingapp_sync.retention(complete_since) values (now()-interval '92 days');
 do $$
 declare
  actor uuid := auth.uid();
@@ -35,6 +38,9 @@ begin
    if sqlerrm <> 'Immutable operation mismatch' then raise; end if;
  end;
  update shoppingapp_sync.origin set issued_at=now()-interval '91 days' where marker=origin_id;
+ if exists(select from shoppingapp_sync.retention where complete_since>=now()-interval '91 days') then
+   raise exception 'Invalid time-boundary fixture';
+ end if;
  update shoppingapp_sync.retention set days=180 where singleton;
  if not exists (select from shoppingapp_sync.retention where complete_since >= now()-interval '90 days') then
    raise exception 'Retention extension moved the boundary backwards';
@@ -48,6 +54,42 @@ begin
  exception when raise_exception then
    if sqlerrm <> 'Origin unavailable' then raise; end if;
  end;
+end;
+$$;
+rollback;
+
+begin;
+insert into auth.users(id) values ('48000000-0000-4000-8000-000000000003');
+select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000003',true);
+do $$
+declare
+ actor uuid := auth.uid();
+ old_marker uuid; active_marker uuid;
+ evidence_op uuid := gen_random_uuid();
+ active_op uuid := gen_random_uuid();
+ item uuid := gen_random_uuid();
+begin
+ insert into shoppingapp_sync.origin(owner_id,list_id,snapshot,issued_at)
+ values(actor,gen_random_uuid(),'{}',now()-interval '100 days') returning marker into old_marker;
+ insert into shoppingapp_sync.origin(owner_id,list_id,snapshot)
+ values(actor,gen_random_uuid(),'{}') returning marker into active_marker;
+ insert into shoppingapp_sync.intent(owner_id,operation_id,marker,payload,state,effects,terminal_at)
+ values(actor,evidence_op,old_marker,'{}','done',1,now()-interval '99 days');
+ insert into shoppingapp_sync.intent(owner_id,operation_id,marker,payload,state,effects)
+ values(actor,active_op,active_marker,'{}','partial',1);
+ insert into shoppingapp_sync.object_result(owner_id,operation_id,item_id,base_version,final_version,outcome)
+ values(actor,evidence_op,item,1,2,'deleted');
+ insert into shoppingapp_sync.evidence_dependency values(actor,active_op,evidence_op,item);
+ perform shoppingapp_sync.collect();
+ if not exists(select from shoppingapp_sync.object_result where owner_id=actor and operation_id=evidence_op)
+ then raise exception 'Live dependency lost its evidence'; end if;
+ delete from shoppingapp_sync.evidence_dependency where owner_id=actor and operation_id=active_op;
+ perform shoppingapp_sync.collect();
+ if exists(select from shoppingapp_sync.origin where owner_id=actor and marker=old_marker)
+ then raise exception 'Released evidence was not collected'; end if;
+ delete from auth.users where id=actor;
+ if exists(select from shoppingapp_sync.intent where owner_id=actor)
+ then raise exception 'Account cleanup left private intents'; end if;
 end;
 $$;
 rollback;
