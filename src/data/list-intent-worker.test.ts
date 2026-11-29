@@ -225,3 +225,28 @@ it('recovers a new list through snapshot fallback when delta lacks terminal evid
   expect((await db.readAccountListMappings(account)).find(row=>row.remoteListId===list)?.metadata).toBeUndefined()
   await db.close()
 })
+
+it('compares a claimed unknown expired operation without retrying, clearing the lock or rebinding its origin',async()=>{
+  const {db,key,saved,item}=await fixture()
+  const rpc=vi.fn().mockRejectedValueOnce(new Error('lost response'))
+  const worker=createListIntentWorker(db,{rpc} as never,key.accountId,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('lost response')
+  const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+  rpc.mockResolvedValueOnce({data:unknown,error:null})
+  await worker.advance(key)
+  await expect(worker.retry(key)).rejects.toThrow('неизвестен')
+  rpc.mockResolvedValueOnce({data:unknown,error:null})
+    .mockResolvedValueOnce({data:{status:'active',list_id:key.remoteListId,item_id:null,expired:true,revision:3,kind:'permanent'},error:null})
+    .mockResolvedValueOnce({data:{position:'9',lists:[{id:key.remoteListId,owner_id:key.accountId,name:'New name',
+      kind:'permanent',position:0,revision:3}],items:[]},error:null})
+    .mockResolvedValueOnce({data:unknown,error:null})
+  const review=await worker.reviewClaimed(key)
+  expect(review).toMatchObject({local:saved,receipt:{state:'unknown'},origins:[{expired:true}],serverPosition:'9',canDiscard:false})
+  expect(await worker.discardReviewedUnsent(key,review!.generation)).toBe(false)
+  expect((await db.readAccountCompletionRequests(key.accountId))[0].v2?.saved).toEqual(saved)
+  expect(await db.readAccountItems(key.accountId)).toEqual([item])
+  expect(await db.readAccountFeedPosition(key.accountId)).toBeUndefined()
+  expect(rpc.mock.calls.map(([method])=>method)).toEqual(['apply_e4_list_intent_v2','inspect_e4_list_receipt_v2',
+    'inspect_e4_list_receipt_v2','inspect_e4_removal_v2','snapshot_e4_account_changes','inspect_e4_list_receipt_v2'])
+  await db.close()
+})

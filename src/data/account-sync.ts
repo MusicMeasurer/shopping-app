@@ -279,8 +279,15 @@ export function createAccountSync(
     return inspectRemovalEvidence(client,accountId,origin,itemId,isActive)
   }
   async function handleRejected(operation: PendingItemOperation, error: unknown): Promise<boolean> {
-    if (operation.kind !== 'cloud-update' && operation.kind !== 'cloud-delete') return false
     const message = (error as { message?: string } | null)?.message
+    if(operation.kind==='cloud-add'&&options.v2Removal&&message==='List unavailable'){
+      const proof=await removalEvidence(null)
+      assertActive()
+      await storage.reconcileRejectedEdit(accountId,operation,{defer:true,lateReview:proof})
+      options.onReconciled?.()
+      return true
+    }
+    if (operation.kind !== 'cloud-update' && operation.kind !== 'cloud-delete') return false
     if (message !== 'Version conflict' && message !== 'Item unavailable' &&
       !(options.v2Removal&&message==='List unavailable')) return false
     const state = await fetchItemState(operation.itemId)

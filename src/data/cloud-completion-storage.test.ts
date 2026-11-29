@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { createStorage, type CloudCompletionIntent } from './storage'
 import { createItem } from '../domain/shopping'
 import { createListIntentWorker } from './list-intent-worker'
+import { retainLateCloudListChange } from './e4-cloud-list-operations'
 import { vi } from 'vitest'
 import { makeSavedListIntent, type ListOrigin } from './list-intent-origin'
 
@@ -444,5 +445,33 @@ it('persists an offline intention without a marker, compares read-only and disca
   expect(await again.readAccountCompletionRequests(accountId)).toEqual([])
   expect(await again.readAccountItems(accountId)).toEqual([item])
   expect(rpc.mock.calls.map(([method])=>method)).toEqual(['snapshot_e4_account_changes'])
+  await again.close()
+})
+
+it('retains a late list type change with proven deletion and blocks legacy resend after restart',async()=>{
+  const name='late-list-type-'+crypto.randomUUID(),accountId=crypto.randomUUID(),db=createStorage(name)
+  const localListId='groceries',remoteListId=crypto.randomUUID(),other=crypto.randomUUID()
+  const metadata={id:remoteListId,ownerId:accountId,name:'Groceries',kind:'oneoff' as const,position:0,revision:1}
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.bindAccountList(accountId,'other',other)
+  await db.cacheAccountListMetadata(accountId,[metadata,{...metadata,id:other,name:'Other',position:1}])
+  const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+    snapshot:{name:'Groceries',kind:'oneoff',revision:1,items:[]}}
+  await db.cacheAccountListOrigins(accountId,[origin])
+  await db.queueLocalListChange(accountId,localListId,'kind','permanent')
+  await db.queueLocalListChange(accountId,'other','rename','Independent')
+  const change=(await db.readLocalListChanges(accountId))[0]
+  const rpc=vi.fn().mockResolvedValue({data:{status:'deleted',list_id:remoteListId,item_id:null,expired:false,
+    revision:2,evidence_operation_id:crypto.randomUUID()},error:null})
+  expect(await retainLateCloudListChange(db,{rpc} as never,accountId,change,()=>true)).toBe(true)
+  await db.close()
+  const again=createStorage(name)
+  expect((await again.readLocalListChanges(accountId))[0]).toMatchObject({operationId:change.operationId,
+    change:{action:'kind',kind:'permanent'},lateReview:{status:'deleted',version:2}})
+  expect((await again.readSyncableLocalListChanges(accountId)).map(row=>row.localListId)).toEqual(['other'])
+  await expect(again.prepareLocalListChange(accountId,change,metadata)).rejects.toThrow()
+  await expect(again.finishLocalListChange(accountId,change)).rejects.toThrow()
+  await expect(again.queueLocalListChange(accountId,localListId,'rename','Changed')).rejects.toThrow('сверка')
+  expect(rpc.mock.calls).toEqual([['inspect_e4_removal_v2',{p_marker:origin.marker,p_list:remoteListId,p_item:null}]])
   await again.close()
 })

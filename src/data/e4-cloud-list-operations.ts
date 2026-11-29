@@ -1,5 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
+import type { Storage,LocalListChange } from './storage'
+import { inspectRemovalEvidence,type RemovalEvidence } from './list-intent-origin'
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
@@ -57,4 +59,19 @@ export async function sendCloudListChange(
     name: receipt.name, kind: receipt.kind as 'permanent' | 'oneoff',
     position: receipt.position as number,
   }
+}
+
+/** Candidate handler for a missing list on 048. Retain the original type,
+ * rename/reorder intention with the evidence; never recreate a list by name. */
+export async function retainLateCloudListChange(storage:Pick<Storage,'readAccountListOrigin'|'retainLateListChange'>,
+  client:Pick<SupabaseClient,'rpc'>,accountId:string,change:LocalListChange,isActive:()=>boolean){
+  if(!isActive())throw new Error('Аккаунт изменился')
+  const origin=await storage.readAccountListOrigin(accountId,change.localListId)
+  if(!isActive())throw new Error('Аккаунт изменился')
+  const evidence:RemovalEvidence=origin&&origin.listId===change.remoteListId?
+    await inspectRemovalEvidence(client,accountId,origin,null,isActive):
+    {status:'unknown',listId:change.remoteListId,itemId:null,expired:null}
+  if(!isActive())throw new Error('Аккаунт изменился')
+  if(evidence.status==='active'&&!evidence.expired)return false
+  return storage.retainLateListChange(accountId,change,evidence)
 }

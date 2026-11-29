@@ -110,6 +110,7 @@ export interface LocalListChange {
   before: ListMetadata
   targetId?: string
   prepared?: CloudListMetadata
+  lateReview?: RemovalEvidence
 }
 export interface QueuedListMerge {
   operationId: string
@@ -656,7 +657,7 @@ export function createStorage(name = 'shopping-app') {
       for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
       for (const row of mappings) {
         for (const change of row.pendingMetadata ?? []) add(change.operationId,
-          [change.localListId, change.targetId ? local.get(change.targetId) : undefined], 'lists', false, undefined, undefined, change.change.action)
+          [change.localListId, change.targetId ? local.get(change.targetId) : undefined], 'lists', !!change.lateReview, undefined, undefined, change.change.action)
         const merge = row.pendingMerge
         if (merge) {
           add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', !!merge.reviewOnly, undefined, undefined, 'merge')
@@ -2806,10 +2807,11 @@ export function createStorage(name = 'shopping-app') {
       return rows.filter(row => !row.conflict && !row.deferred && !row.cancellationId).map(row => row.operation)
     },
     async readLateItemReviews(accountId:string){
-      const db=await database
-      if(await db.get('accountDeletions',accountId))return []
-      return (await db.getAllFromIndex('accountOperations','byAccount',accountId)).flatMap(row=>
-        row.lateReview?[{operation:row.operation,evidence:row.lateReview}]:[])
+      const tx=(await database).transaction(['accountDeletions','accountOperations'])
+      const deleted=await tx.objectStore('accountDeletions').get(accountId)
+      const rows=deleted?[]:await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
+      await tx.done
+      return rows.flatMap(row=>row.lateReview?[{operation:row.operation,evidence:row.lateReview}]:[])
     },
     async readItemDeletionConflicts(accountId: string): Promise<ItemDeletionConflict[]> {
       const rows = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
@@ -2841,6 +2843,7 @@ export function createStorage(name = 'shopping-app') {
         // A proven removal conflict cannot be dismissed by the legacy
         // tombstone-only resolver. Compare the exact evidence and keep the
         // original intent if the proposed replacement collides.
+        if(current.lateReview&&!('defer' in decision))throw new Error('Требуется явная сверка судьбы товара.')
         if(current.conflict?.lateRemoval&&(!('serverVersion' in decision)||
           stableIntentJson(current.conflict.lateRemoval)!==stableIntentJson(decision.lateResolution)))
           throw new Error('Требуется подтверждение судьбы товара.')
@@ -2917,7 +2920,7 @@ export function createStorage(name = 'shopping-app') {
       const key = accountKey(accountId, operationId)
       const tx = (await database).transaction('accountOperations', 'readwrite')
       const row = await tx.store.get(key)
-      if (!row || row.cancellationId) {
+      if (!row || row.cancellationId||row.conflict||row.deferred) {
         await tx.done
         throw new PendingOperationMissingError()
       }
@@ -3314,6 +3317,26 @@ export function createStorage(name = 'shopping-app') {
     async readLocalListChanges(accountId: string) {
       return orderedListChanges(await (await database).getAllFromIndex('accountListMappings', 'byAccount', accountId))
     },
+    async readSyncableLocalListChanges(accountId:string){
+      const rows=orderedListChanges(await (await database).getAllFromIndex('accountListMappings','byAccount',accountId))
+      const blocked=new Set(rows.filter(row=>row.lateReview).flatMap(row=>[row.remoteListId,...(row.targetId?[row.targetId]:[])]))
+      return rows.filter(row=>!blocked.has(row.remoteListId)&&(!row.targetId||!blocked.has(row.targetId)))
+    },
+    async retainLateListChange(accountId:string,change:LocalListChange,evidence:RemovalEvidence):Promise<boolean>{
+      if(evidence.listId!==change.remoteListId||evidence.itemId!==null||evidence.status==='active'&&!evidence.expired)
+        throw new Error('Invalid late list evidence')
+      const tx=(await database).transaction(['accountDeletions','accountListMappings'],'readwrite')
+      try{
+        if(await tx.objectStore('accountDeletions').get(accountId)){await tx.done;return false}
+        const mappings=tx.objectStore('accountListMappings'),mapping=await mappings.get(accountKey(accountId,change.localListId))
+        const saved=mapping?.pendingMetadata?.find(row=>row.operationId===change.operationId)
+        if(!mapping||mapping.remoteListId!==change.remoteListId||!saved||
+          stableIntentJson(saved)!==stableIntentJson(change)){await tx.done;return false}
+        await mappings.put({...mapping,pendingMetadata:mapping.pendingMetadata!.map(row=>row.operationId===change.operationId?
+          {...row,lateReview:structuredClone(evidence)}:row)})
+        await tx.done;listSyncLedger.fail(accountId,change.operationId);listSyncLedger.changed();return true
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
+    },
     async queueLocalListChange(accountId: string, id: string, action: 'rename' | 'kind' | 'reorder', value: string) {
       const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountCompletionRequests', 'accountCompletions'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
@@ -3326,6 +3349,10 @@ export function createStorage(name = 'shopping-app') {
         const projected = projectListMetadata(mappings)
         const before = projected.get(id)
         if (!mapping || !before) throw new Error('Локальная копия списка недоступна.')
+        if(mappings.some(row=>row.pendingMetadata?.some(op=>op.lateReview&&
+          (op.localListId===id||op.targetId===mapping.remoteListId||
+            action==='reorder'&&(op.localListId===value||op.targetId===mappings.find(m=>m.localListId===value)?.remoteListId)))))
+          throw new Error('Требуется явная сверка судьбы списка.')
         const requests = await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)
         const intents = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
         if ([...requests, ...intents.map(row => row.intent)].some(row => row.localListId === id || (action === 'reorder' && row.localListId === value)))
@@ -3357,7 +3384,7 @@ export function createStorage(name = 'shopping-app') {
       const tx = (await database).transaction('accountListMappings', 'readwrite')
       const mapping = await tx.store.get(accountKey(accountId, change.localListId))
       const saved = mapping?.pendingMetadata?.find(row => row.operationId === change.operationId)
-      if (!mapping || !saved || before.ownerId !== accountId || before.id !== change.remoteListId) {
+      if (!mapping || !saved ||saved.lateReview|| before.ownerId !== accountId || before.id !== change.remoteListId) {
         await tx.done
         throw new Error('Локальная операция со списком недоступна.')
       }
@@ -3372,6 +3399,9 @@ export function createStorage(name = 'shopping-app') {
       const tx = (await database).transaction('accountListMappings', 'readwrite')
       const mapping = await tx.store.get(accountKey(accountId, change.localListId))
       if (mapping?.pendingMetadata) {
+        if(mapping.pendingMetadata.some(row=>row.operationId===change.operationId&&row.lateReview)){
+          await tx.done;throw new Error('Требуется явная сверка судьбы списка.')
+        }
         await tx.store.put({ ...mapping, pendingMetadata: mapping.pendingMetadata.filter(row => row.operationId !== change.operationId) })
       }
       await tx.done

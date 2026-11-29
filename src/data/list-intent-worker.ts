@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { TerminalFeedEvidenceMissing,type Storage,type ListIntentQueueKey } from './storage'
 import { readSyncEventBatch } from './sync-event-feed'
 import { fetchReceiptArchives } from './cloud-archive'
-import { createListIntentTransport,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
+import { createListIntentTransport,inspectRemovalEvidence,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
 
 type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readTerminalFeedBoundary'|'applyAccountFeed'|'readUnsentListIntentReview'|'discardUnsentListIntentReview'>
 type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
@@ -93,6 +93,32 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
   }
   return {
     reconcile,
+    /** A claimed intention can be compared but cannot be discarded on
+     * the strength of an absent receipt or an expired/missing marker.
+     * The observations are sequential reads, not one server transaction. */
+    reviewClaimed:async(key:ListIntentQueueKey)=>{
+      const state=await current(key)
+      if(!state||state.delivery!=='claimed'||state.receipt?.state==='done'||state.receipt?.state==='cancelled')return undefined
+      const first=await transport.inspect(state.saved)
+      assertActive(key)
+      const payload=state.saved.payload,source=payload.source as {list_id:string;marker:string},
+        target=payload.target as {list_id:string;marker:string}|undefined
+      const scopes=[source,...(target?[target]:[])]
+      const origins=await Promise.all(scopes.map(scope=>inspectRemovalEvidence(client,ownerId,
+        {ownerId,listId:scope.list_id,marker:scope.marker},null,isActive)))
+      const batch=await readSyncEventBatch(client,ownerId,undefined,isActive)
+      assertActive(key)
+      if(batch.kind!=='snapshot')throw new Error('Не удалось получить актуальный снимок для сверки')
+      const last=await transport.inspect(state.saved)
+      assertActive(key)
+      const latest=await current(key)
+      if(!latest||latest.generation!==state.generation||JSON.stringify(latest)!==JSON.stringify(state)||
+        JSON.stringify(first)!==JSON.stringify(last))return undefined
+      const ids=new Set(scopes.map(scope=>scope.list_id))
+      return {local:state.saved,generation:state.generation,receipt:last,previousReceipt:state.receipt,origins,
+        serverPosition:batch.position,server:batch.changes.filter(change=>ids.has(change.listId)),
+        canDiscard:false as const}
+    },
     /** Explicit comparison only; never persists a refreshed origin or sends
      * a destructive RPC. A caller must present this evidence to the user. */
     reviewUnsent:async(key:ListIntentQueueKey)=>{

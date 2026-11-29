@@ -1248,7 +1248,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   }
 
   async function syncLocalListChanges(accountId: string, client: SupabaseClient, stillActive: () => boolean, onlyListId?: string) {
-    const queue = (await storage.readLocalListChanges(accountId)).filter(row => !onlyListId ||
+    const queue = (await storage.readSyncableLocalListChanges(accountId)).filter(row => !onlyListId ||
       row.localListId === onlyListId || row.targetId === (cloudBindings[onlyListId] ?? onlyListId))
     if (!queue.length) return true
     if (await verifiedAccountId(client) !== accountId || !stillActive()) return false

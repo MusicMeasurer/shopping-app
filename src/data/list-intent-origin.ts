@@ -361,6 +361,7 @@ export function stageListIntentCommand(queue:ListIntentQueueState,action:'apply'
   const command={action,...(decision?{decision:structuredClone(decision)}:{})}
   if((action==='resolve')!==(decision!==undefined))throw error()
   if(action==='cancel'&&(queue.delivery==='unsent'||(receipt?.effects??0)>0))throw error()
+  if(queue.unknown&&action==='apply')throw new Error('Исход операции неизвестен. Требуется явная сверка.')
   if(queue.command&&JSON.stringify(queue.command)===JSON.stringify(command))
     return {...queue,generation:queue.generation+1}
   if(action==='apply'&&(queue.delivery!=='unsent'||queue.unknown))throw error()
@@ -456,7 +457,8 @@ export function parseRemovalEvidence(raw:unknown,listId:string,itemId:string|nul
   }
   throw error()
 }
-export async function inspectRemovalEvidence(client:Pick<SupabaseClient,'rpc'>,ownerId:string,origin:ListOrigin,
+export async function inspectRemovalEvidence(client:Pick<SupabaseClient,'rpc'>,ownerId:string,
+  origin:Pick<ListOrigin,'ownerId'|'marker'|'listId'>,
   itemId:string|null,isActive:()=>boolean):Promise<RemovalEvidence>{
   if(!isActive()||origin.ownerId!==ownerId)throw error()
   entityId(ownerId);entityId(origin.marker);entityId(origin.listId)
