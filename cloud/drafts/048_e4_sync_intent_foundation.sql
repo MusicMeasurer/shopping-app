@@ -78,6 +78,18 @@ create table shoppingapp_sync.intent (
  check (state <> 'partial' or effects > 0)
 );
 create index intent_origin on shoppingapp_sync.intent(owner_id,marker);
+-- The primary origin is already an FK of intent. A merge must additionally
+-- retain its exact target origin for the lifetime of the parent receipt.
+create table shoppingapp_sync.intent_target (
+ owner_id uuid not null,
+ operation_id uuid not null,
+ marker uuid not null,
+ primary key(owner_id,operation_id),
+ foreign key(owner_id,operation_id) references shoppingapp_sync.intent on delete cascade,
+ foreign key(owner_id,marker) references shoppingapp_sync.origin deferrable initially deferred
+);
+create index sync_intent_target_marker on shoppingapp_sync.intent_target(owner_id,marker);
+alter table shoppingapp_sync.intent_target enable row level security;
 create table shoppingapp_sync.object_result (
  owner_id uuid not null,
  operation_id uuid not null,
@@ -227,7 +239,8 @@ begin
  and not exists(select from shoppingapp_sync.conflict c
    where (c.owner_id,c.operation_id)=(i.owner_id,i.operation_id));
  delete from shoppingapp_sync.origin o where o.issued_at<boundary and not exists
-   (select from shoppingapp_sync.intent i where (i.owner_id,i.marker)=(o.owner_id,o.marker));
+   (select from shoppingapp_sync.intent i where (i.owner_id,i.marker)=(o.owner_id,o.marker))
+ and not exists(select from shoppingapp_sync.intent_target t where (t.owner_id,t.marker)=(o.owner_id,o.marker));
  delete from shoppingapp_sync.item_effect e where e.recorded_at<boundary and not exists
    (select from shoppingapp_sync.item_effect_dependency d
     where (d.owner_id,d.effect_operation_id)=(e.owner_id,e.effect_operation_id));
@@ -401,6 +414,109 @@ begin
  return shoppingapp_sync.inspect_intent(p_marker,p_operation,p_nonce);
 end;
 $$;
+-- Private scoped envelope for the future destructive writers. All scope,
+-- mode and dependency IDs belong to the same immutable payload. Object
+-- outcome/choice validation remains a separate contract before any apply.
+create function shoppingapp_sync.lock_scoped_intent(p_marker uuid,p_operation uuid,p_payload jsonb)
+returns shoppingapp_sync.intent language plpgsql set search_path='' as $$
+declare
+ prior shoppingapp_sync.intent;
+ primary_origin shoppingapp_sync.origin;
+ target_origin shoppingapp_sync.origin;
+ source_list uuid;
+ target_list uuid;
+ target_marker uuid;
+ mode_now text;
+ dep record;
+ item_dep record;
+ step jsonb;
+ seen uuid[];
+ step_id uuid;
+ saved_target uuid;
+begin
+ perform shoppingapp_sync.require_protocol('v2');
+ if jsonb_typeof(p_payload) is distinct from 'object'
+ or p_payload - array['nonce','mode','source','target','item_dependencies'] <> '{}'::jsonb
+ or jsonb_typeof(p_payload->'nonce') is distinct from 'string'
+ or jsonb_typeof(p_payload->'mode') is distinct from 'string'
+ or jsonb_typeof(p_payload->'source') is distinct from 'object'
+ or (p_payload->'source') - array['list_id','marker'] <> '{}'::jsonb
+ or jsonb_typeof(p_payload->'source'->'list_id') is distinct from 'string'
+ or jsonb_typeof(p_payload->'source'->'marker') is distinct from 'string'
+ or jsonb_typeof(p_payload->'item_dependencies') is distinct from 'object'
+ then raise exception 'Invalid scoped intent payload' using errcode='22023'; end if;
+ mode_now := p_payload->>'mode';
+ source_list := (p_payload->'source'->>'list_id')::uuid;
+ if source_list::text is distinct from p_payload->'source'->>'list_id'
+ or p_marker::text is distinct from p_payload->'source'->>'marker'
+ or (p_payload->>'nonce')::uuid::text is distinct from p_payload->>'nonce'
+ or mode_now not in ('marked_only','all_purchased','none_purchased','archive_purchased','delete_list','merge')
+ then raise exception 'Invalid scoped intent identity' using errcode='22023'; end if;
+ if mode_now='merge' then
+   if jsonb_typeof(p_payload->'target') is distinct from 'object'
+   or (p_payload->'target') - array['list_id','marker'] <> '{}'::jsonb
+   or jsonb_typeof(p_payload->'target'->'list_id') is distinct from 'string'
+   or jsonb_typeof(p_payload->'target'->'marker') is distinct from 'string'
+   then raise exception 'Invalid merge target' using errcode='22023'; end if;
+   target_list := (p_payload->'target'->>'list_id')::uuid;
+   target_marker := (p_payload->'target'->>'marker')::uuid;
+   if target_list::text is distinct from p_payload->'target'->>'list_id'
+   or target_marker::text is distinct from p_payload->'target'->>'marker'
+   or target_list=source_list or target_marker=p_marker
+   then raise exception 'Invalid merge target' using errcode='22023'; end if;
+ elsif p_payload ? 'target' then
+   raise exception 'Unexpected merge target' using errcode='22023';
+ end if;
+ -- Scope dependency keys by list, then item; reject unknown lists and
+ -- malformed/duplicate step IDs rather than silently ignoring them.
+ for dep in select key,value from jsonb_each(p_payload->'item_dependencies') loop
+   if dep.key is distinct from source_list::text and dep.key is distinct from target_list::text
+   or jsonb_typeof(dep.value) is distinct from 'object'
+   then raise exception 'Invalid dependency scope' using errcode='22023'; end if;
+   for item_dep in select key,value from jsonb_each(dep.value) loop
+     if item_dep.key::uuid::text is distinct from item_dep.key
+     or jsonb_typeof(item_dep.value) is distinct from 'array'
+     then raise exception 'Invalid item dependency' using errcode='22023'; end if;
+     if jsonb_array_length(item_dep.value)=0 then
+       raise exception 'Empty dependency chain' using errcode='22023'; end if;
+     seen := array[]::uuid[];
+     for step in select value from jsonb_array_elements(item_dep.value) loop
+       if jsonb_typeof(step) is distinct from 'string' then
+         raise exception 'Invalid dependency identifier' using errcode='22023'; end if;
+       step_id := (step#>>'{}')::uuid;
+       if step_id::text is distinct from step#>>'{}' or step_id=any(seen) then
+         raise exception 'Invalid or duplicate dependency identifier' using errcode='22023'; end if;
+       seen := array_append(seen,step_id);
+     end loop;
+   end loop;
+ end loop;
+ prior := shoppingapp_sync.lock_intent(p_marker,p_operation,p_payload);
+ select * into strict primary_origin from shoppingapp_sync.origin
+ where owner_id=prior.owner_id and marker=prior.marker;
+ if primary_origin.list_id is distinct from source_list then
+   raise exception 'Origin scope unavailable' using errcode='42501'; end if;
+ select marker into saved_target from shoppingapp_sync.intent_target
+ where owner_id=prior.owner_id and operation_id=prior.operation_id;
+ if prior.terminal_at is not null then
+   -- Terminal replay uses the saved scope and immutable payload, not a
+   -- newly captured origin. The FK retains the target until parent GC.
+   if saved_target is distinct from target_marker then
+     raise exception 'Stored intent scope mismatch' using errcode='55000'; end if;
+   return prior;
+ end if;
+ if target_marker is not null then
+   target_origin := shoppingapp_sync.require_fresh_origin(target_marker,target_list);
+   if saved_target is not null and saved_target is distinct from target_marker then
+     raise exception 'Stored intent scope mismatch' using errcode='55000'; end if;
+   insert into shoppingapp_sync.intent_target(owner_id,operation_id,marker)
+     values(prior.owner_id,prior.operation_id,target_origin.marker) on conflict do nothing;
+ elsif saved_target is not null then
+   raise exception 'Stored intent scope mismatch' using errcode='55000';
+ end if;
+ return prior;
+end;
+$$;
+
 -- Called only by the actual mutation branch of the three reviewed writers.
 -- The writer still holds its list lock. Do not acquire retention/protocol
 -- locks here: the collector does not need domain locks and a fresh insert
@@ -436,33 +552,20 @@ begin
 end;
 $$;
 
--- Prove and retain an explicitly declared dependency chain for an item.
--- The immutable intent payload supplies the ordered operation IDs in
--- item_dependencies[item UUID]. An absent item may start only with a real
--- add. An existing item may continue only at its exact server version.
--- This helper intentionally supports the primary origin only; a multi-list
--- intent must additionally bind and pin its secondary origins before apply.
--- Returns the proven snapshot, not the current domain state or permission
--- to apply. A caller must still reconcile and compare the intended result.
-create function shoppingapp_sync.pin_item_chain(p_marker uuid,p_operation uuid,p_payload jsonb,p_item uuid)
+-- Common proof engine. Only private callers pass a locked intent and its
+-- server-owned origin. The result is a proven snapshot, not an apply grant.
+create function shoppingapp_sync.prove_item_chain(prior shoppingapp_sync.intent,
+ source shoppingapp_sync.origin,p_item uuid,steps jsonb)
 returns jsonb language plpgsql set search_path='' as $$
 declare
- prior shoppingapp_sync.intent;
- source shoppingapp_sync.origin;
  effect shoppingapp_sync.item_effect;
- steps jsonb;
  step jsonb;
  previous jsonb;
  last_revision bigint;
 begin
- perform shoppingapp_sync.require_protocol('v2');
- prior := shoppingapp_sync.lock_intent(p_marker,p_operation,p_payload);
- if prior.terminal_at is not null or p_item is null then
-   raise exception 'Dependency intent unavailable' using errcode='55000';
- end if;
- select * into strict source from shoppingapp_sync.origin
- where owner_id=prior.owner_id and marker=prior.marker;
- steps := prior.payload->'item_dependencies'->(p_item::text);
+ if prior.terminal_at is not null or p_item is null
+ or prior.owner_id is distinct from source.owner_id then
+   raise exception 'Dependency intent unavailable' using errcode='55000'; end if;
  if jsonb_typeof(steps) is distinct from 'array' then
    raise exception 'Missing declared item dependencies' using errcode='22023';
  end if;
@@ -493,6 +596,51 @@ begin
    last_revision := effect.list_revision;
  end loop;
  return previous;
+end;
+$$;
+
+-- Foundation-only entry used by existing primary chain fixtures. New
+-- destructive writers must use the scoped envelope and pin_scoped_item_chain.
+create function shoppingapp_sync.pin_item_chain(p_marker uuid,p_operation uuid,p_payload jsonb,p_item uuid)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ prior shoppingapp_sync.intent;
+ source shoppingapp_sync.origin;
+begin
+ perform shoppingapp_sync.require_protocol('v2');
+ prior := shoppingapp_sync.lock_intent(p_marker,p_operation,p_payload);
+ select * into strict source from shoppingapp_sync.origin
+ where owner_id=prior.owner_id and marker=prior.marker;
+ return shoppingapp_sync.prove_item_chain(prior,source,p_item,prior.payload->'item_dependencies'->(p_item::text));
+end;
+$$;
+
+create function shoppingapp_sync.pin_scoped_item_chain(p_marker uuid,p_operation uuid,p_payload jsonb,p_list uuid,p_item uuid)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ prior shoppingapp_sync.intent;
+ source shoppingapp_sync.origin;
+begin
+ prior := shoppingapp_sync.lock_scoped_intent(p_marker,p_operation,p_payload);
+ select o.* into source from shoppingapp_sync.origin o
+ where o.owner_id=prior.owner_id and o.list_id=p_list and
+ (o.marker=prior.marker or exists(select from shoppingapp_sync.intent_target t
+   where t.owner_id=prior.owner_id and t.operation_id=prior.operation_id and t.marker=o.marker));
+ if not found then raise exception 'Origin scope unavailable' using errcode='42501'; end if;
+ return shoppingapp_sync.prove_item_chain(prior,source,p_item,
+   prior.payload->'item_dependencies'->(p_list::text)->(p_item::text));
+end;
+$$;
+
+-- Closed candidate cancellation path shares the scoped payload check. It
+-- retains target provenance until the terminal receipt itself is collected.
+create function shoppingapp_sync.cancel_scoped_intent(p_marker uuid,p_operation uuid,p_payload jsonb)
+returns shoppingapp_sync.intent language plpgsql set search_path='' as $$
+declare prior shoppingapp_sync.intent;
+begin
+ prior := shoppingapp_sync.lock_scoped_intent(p_marker,p_operation,p_payload);
+ if prior.terminal_at is not null then return prior; end if;
+ return shoppingapp_sync.cancel_zero_effect(p_marker,p_operation,p_payload);
 end;
 $$;
 

@@ -203,6 +203,7 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_personal_list_merge.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_intent_foundation.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_item_effect.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_scoped_intent.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_ordered_item_and_name_conflict.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_item_attributes.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_item_cancellation.sql
