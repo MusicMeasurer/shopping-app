@@ -105,3 +105,8 @@ Merge: merge_choices map нормализованное имя → {keep_id,rena
 ### Продолжение 4.3 — частичные квитанции и архив
 
 На [69f5856](https://github.com/MusicMeasurer/shopping-app/commit/69f585679fe9f5f399b5121b86e398cbd855d017) candidate worker проверяет архивные ссылки по существующим read-only таблицам и атомарно сохраняет подтверждённые позиции, точные item tombstones и receipt. Незавершённый parent сохраняет барьер, immutable результаты не регрессируют; hash key совместим с semantic feed. Dependency-free enqueue и прежние storage paths защищены. Terminal list/merge/recovery reconciliation, действующий worker и UI, item_dependencies, late/expired/unknown остаются открытыми. [Испытания](TEST_RESULTS.md#sync-ui-43-partial-receipts).
+
+
+### Продолжение 4.3 — terminal reconciliation
+
+На [4c665c0](https://github.com/MusicMeasurer/shopping-app/commit/4c665c094ef097aeaa8ceea46b607d7426ddd1dd) candidate worker.reconcile использует существующий bounded semantic feed и deferred; при недостатке доказательств — fresh snapshot. Cursor/generation CAS, local snapshot fence, receipt completeness and independent IDs, atomic data/cursor/parent commit. Done без локального подтверждения по-прежнему не снимает барьер. Подключение active worker/UI, dependencies, late/unknown/expired, old-client fence и end-to-end 048 acceptance открыты. [Испытания](TEST_RESULTS.md#sync-ui-43-terminal-reconciliation).
