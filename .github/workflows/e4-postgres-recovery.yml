@@ -207,6 +207,7 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_expected_plan.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_receipt_contract.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_cutover_readiness.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_apply_v2.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_ordered_item_and_name_conflict.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_item_attributes.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_item_cancellation.sql
