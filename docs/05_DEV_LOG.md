@@ -4,7 +4,7 @@
 
 ## 30.11 · Основа 4.1
 
-[e8e857e](https://github.com/MusicMeasurer/shopping-app/commit/e8e857ed6235d6cb0c5a4d83278d65cece73e848): снимок/статус, гонки и gate проверены. Далее f8ed1b3, приёмка открыта. Scope, зависимости, мутации — продолжить. [Начало](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation) · [Итог](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-protocol-fence).
+На [f8ed1b3](https://github.com/MusicMeasurer/shopping-app/commit/f8ed1b3edda36eefebfcf6da97cd1a30b81acd90) isolated SQL и CI success: барьер старых RPC, атомарные снимки и ID. 4.1 открыта: доказательства локальных зависимостей, payload, GC и интеграция. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-protocol-origin). Полигон 047.
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
