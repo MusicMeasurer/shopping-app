@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI 4.1–4.2
 
-4.1 и серверная 4.2 приняты: [b38b8b4](https://github.com/MusicMeasurer/shopping-app/commit/b38b8b48e9e3faccb13e62f20dad7ad7684c659d), реальные apply/resolve, SQL/CI success. Далее 4.3; 048 не применена. [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-actual-apply).
+4.1 и серверная 4.2 приняты: [897f627](https://github.com/MusicMeasurer/shopping-app/commit/897f627d74aff676d21ffdf8e6aaf04adc9505f3), итоговая матрица SQL success; код b38b8b4. Далее 4.3; 048 не применена. [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
