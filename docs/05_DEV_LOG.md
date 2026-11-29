@@ -2,6 +2,10 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
+## 30.11 · Основа 4.1
+
+На b3df7f3 подготовлены закрытая схема 048, привязка ID к исходному серверному снимку, защита отмены до первого эффекта и GC с сохранением зависимостей. 4.1 открыта, 4.2–4.3 ожидают её контрольной точки. [Доказательства и остаток](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation).
+
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
 - На точном SHA [16fe1dc](https://github.com/MusicMeasurer/shopping-app/commit/16fe1dc075e5ee6940ee1723f484774553192c1f) успешны [CI 46240147509](https://github.com/MusicMeasurer/shopping-app/actions/runs/46240147509) и [Hosted 46240147510](https://github.com/MusicMeasurer/shopping-app/actions/runs/46240147510). CI — 472 unit, 4 hosted-only skipped, build, 41/41 WebKit, 21/21 account-email. Hosted — четыре интеграционные проверки, A/B 9/9, cloud-browser 15/15 и диагностическая регрессия 1/1. INC-A1 пройден в четырёх сочетаниях сессии и видимости. [Доказательства](archive/2026-W48/TEST_RESULTS.md#log-328-h1).
