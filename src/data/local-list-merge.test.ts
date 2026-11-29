@@ -143,3 +143,29 @@ it('commits both merge scopes and independent moved ID from the same authoritati
   expect((await db.readAccountItemVersions(accountId)).find(v=>v.itemId===item.id)?.version).toBe(2)
   await db.close()
 })
+
+it('waits for pending dependencies in both merge scopes before the original intention can be dispatched',async()=>{
+  const accountId=crypto.randomUUID(),db=createStorage('merge-dependencies-'+crypto.randomUUID())
+  const source={id:crypto.randomUUID(),ownerId:accountId,name:'Source',kind:'oneoff' as const,position:0,revision:1}
+  const target={...source,id:crypto.randomUUID(),name:'Target',kind:'permanent' as const,position:1}
+  for(const row of [source,target])await db.bindAccountList(accountId,row.id,row.id)
+  await db.cacheAccountListMetadata(accountId,[source,target])
+  const origin=(row:typeof source|typeof target):ListOrigin=>({ownerId:accountId,listId:row.id,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:row.name,kind:row.kind,revision:row.revision,items:[]}})
+  const so=origin(source),to=origin(target)
+  expect(await db.cacheAccountListOrigins(accountId,[so,to])).toBe(true)
+  const operations=[source,target].map((row,i)=>({kind:'cloud-add' as const,operationId:crypto.randomUUID(),
+    localListId:row.id,remoteListId:row.id,item:createItem(row.id,i?'Tea':'Milk')})).map(op=>({...op,itemId:op.item.id}))
+  for(const op of operations)await db.saveAccountEdit(accountId,op)
+  const operationId=crypto.randomUUID(),saved=await db.prepareSavedListIntent(accountId,source.id,operationId,'merge',
+    {targetLocalListId:target.id,choices:new Map()})
+  await db.queueLocalListMerge(accountId,await db.readLocalListMerge(accountId,source.id,target.id),new Map(),operationId,saved)
+  const key={accountId,operationId,localListId:source.id,remoteListId:source.id,kind:'merge' as const}
+  for(const op of operations){
+    await expect(db.transitionListIntent(key,0,{kind:'stage',action:'apply'})).rejects.toThrow('Ожидается подтверждение')
+    await db.claimAccountPending(accountId,op.operationId)
+    await db.commitAccountReceipt(accountId,op.operationId,op.remoteListId,op.itemId,1,2)
+  }
+  expect(await db.transitionListIntent(key,0,{kind:'stage',action:'apply'})).toMatchObject({kind:'saved',state:{delivery:'claimed',saved}})
+  await db.close()
+})

@@ -144,13 +144,63 @@ function intentSnapshotMatches(saved:SavedListIntent,scope:'source'|'target',met
   })
 }
 
-function matchesOriginProjection(saved:SavedListIntent,scope:'source'|'target',mapping:ScopedListMapping):boolean{
+function matchesOriginProjection(saved:SavedListIntent,scope:'source'|'target',mapping:ScopedListMapping,
+  steps:readonly OriginItemStep[]=mapping.originSteps??[]):boolean{
   if(!mapping.origin)return false
-  const projected=projectOriginItems(mapping.origin,mapping.originSteps)
+  const projected=projectOriginItems(mapping.origin,steps)
   const expected=(saved.payload.expected as Record<string,unknown>)[scope]
   const deps=saved.payload.item_dependencies as Record<string,unknown>
   return stableIntentJson(expected)===stableIntentJson(projected.expected)&&
     stableIntentJson(deps[mapping.remoteListId]??{})===stableIntentJson(projected.dependencies)
+}
+/** Project already queued ordinary edits on the captured origin. A
+ * prospective revision is only a local ordering placeholder: it is not
+ * stored as a server receipt. First dispatch rechecks the actual receipts.
+ * Unscoped legacy operations, ambiguous bases and conflicts fail closed. */
+function pendingOriginProjection(mapping:ScopedListMapping,operations:readonly ScopedOperation[],versions:readonly ScopedVersion[]){
+  const origin=mapping.origin
+  if(!origin||origin.ownerId!==mapping.accountId||origin.listId!==mapping.remoteListId)
+    throw new Error('Требуется сверка исходного снимка.')
+  const fail=()=>{throw new Error('Требуется сверка несинхронизированных изменений.')}
+  const pending=operations.filter(({operation:op})=>op.kind==='upsert'?op.item.listId===mapping.localListId:
+    op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&v.remoteListId===mapping.remoteListId)):
+    op.remoteListId===mapping.remoteListId||op.localListId===mapping.localListId)
+  const steps=[...(mapping.originSteps??[])]
+  const base=projectOriginItems(origin,steps).expected.items
+  let revision=Math.max(origin.snapshot.revision,...steps.map(step=>step.listRevision))
+  const projectedVersions=[...versions],seen=new Set<string>()
+  const putStep=(op:CloudPendingOperation)=>{
+    const afterVersion=op.kind==='cloud-add'?1:op.expectedVersion+1
+    const after=op.kind==='cloud-delete'?null:{version:afterVersion,name:op.item.name,purchased:op.item.purchased,
+      quantity:op.item.quantity??null,unit:op.item.unit??null}
+    steps.push({operationId:op.operationId,itemId:op.itemId,action:op.kind==='cloud-add'?'add':op.kind==='cloud-delete'?'delete':'update',
+      beforeVersion:op.kind==='cloud-add'?null:op.expectedVersion,afterVersion,listRevision:++revision,after})
+    const at=projectedVersions.findIndex(v=>v.itemId===op.itemId)
+    const v={key:accountKey(mapping.accountId,op.itemId),accountId:mapping.accountId,itemId:op.itemId,
+      remoteListId:mapping.remoteListId,version:afterVersion}
+    if(at<0)projectedVersions.push(v);else projectedVersions[at]=v
+  }
+  for(const row of pending){
+    const op=row.operation
+    if(op.kind==='upsert'||op.kind==='delete')throw new Error('Требуется сверка несинхронизированных изменений.')
+    if(row.accountId!==mapping.accountId||op.remoteListId!==mapping.remoteListId||op.localListId!==mapping.localListId||
+      row.conflict||row.deferred||row.cancellationId||seen.has(op.itemId))fail()
+    seen.add(op.itemId)
+    const known=versions.find(v=>v.itemId===op.itemId),before=base[op.itemId]
+    if(op.kind==='cloud-add'?(known!==undefined||before!==undefined):
+      (!before||known?.remoteListId!==mapping.remoteListId||known.version!==op.expectedVersion||
+      before.version!==op.expectedVersion))fail()
+    if(op.kind!=='cloud-delete'&&(op.item.id!==op.itemId||op.item.listId!==op.localListId))fail()
+    putStep(op)
+    if(row.following){
+      if(op.kind!=='cloud-update'||row.neverDispatched||row.following.item.id!==op.itemId||
+        row.following.item.listId!==op.localListId)throw new Error('Требуется сверка несинхронизированных изменений.')
+      if(!sameItemSnapshot(op.item,row.following.item))putStep({...op,operationId:row.following.operationId,
+        expectedVersion:op.expectedVersion+1,item:row.following.item})
+    }
+  }
+  projectOriginItems(origin,steps)
+  return {steps,versions:projectedVersions,hasPending:pending.length>0}
 }
 function exactDependencyScopes(saved:SavedListIntent,scopes:readonly string[]):boolean{
   return Object.keys(saved.payload.item_dependencies as Record<string,unknown>).every(id=>scopes.includes(id))
@@ -1939,12 +1989,11 @@ export function createStorage(name = 'shopping-app') {
         if(v2){
         const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
         const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
-        if(pending.some(({operation:op})=>op.kind==='upsert'?(id=>id===localListId)(op.item.listId):
-          op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&(id=>id===remoteListId)(v.remoteListId))):
-          (id=>id===remoteListId)(op.remoteListId)))throw new Error('Требуется сверка несинхронизированных изменений.')
-          if(!mapping||mapping.pendingMetadata?.length||mapping.origin?.marker!==v2.saved.identity.marker||
-            !exactDependencyScopes(v2.saved,[remoteListId])||!matchesOriginProjection(v2.saved,'source',mapping)||
-            !intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,versions,remoteListId))
+          if(!mapping)throw new Error('Требуется сверка исходного снимка.')
+          const projection=pendingOriginProjection(mapping,pending,versions)
+          if(mapping.pendingMetadata?.length||mapping.origin?.marker!==v2.saved.identity.marker||
+            !exactDependencyScopes(v2.saved,[remoteListId])||!matchesOriginProjection(v2.saved,'source',mapping,projection.steps)||
+            !intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,projection.versions,remoteListId))
             throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
         }
         await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}), key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
@@ -2036,8 +2085,30 @@ export function createStorage(name = 'shopping-app') {
         let next:ListIntentQueueState|undefined
         if(transition.kind==='cancel-unsent'){
           if(state.delivery!=='unsent'){await tx.done;return {kind:'stale'}}
-        }else if(transition.kind==='stage')next=stageListIntentCommand(state,transition.action,transition.decision)
-        else next=recordListIntentReceipt(state,transition.receipt,transition.source)
+        }else if(transition.kind==='stage'){
+          if(transition.action==='apply'&&state.delivery==='unsent'){
+            const [operations,versions,rows]=await Promise.all([
+              tx.objectStore('accountOperations').index('byAccount').getAll(key.accountId),
+              tx.objectStore('accountItemVersions').index('byAccount').getAll(key.accountId),
+              tx.objectStore('accountItems').index('byAccount').getAll(key.accountId)])
+            const scopes=merge?[
+              {scope:'source' as const,localListId:merge.source.localListId,remoteListId:merge.source.remoteListId},
+              {scope:'target' as const,localListId:merge.target.localListId,remoteListId:merge.target.remoteListId}]:
+              [{scope:'source' as const,localListId:key.localListId,remoteListId:key.remoteListId}]
+            for(const scope of scopes){
+              const bound=await mappings.get(accountKey(key.accountId,scope.localListId))
+              const wire=state.saved.payload[scope.scope] as {marker:string}
+              if(!bound||bound.remoteListId!==scope.remoteListId||bound.origin?.marker!==wire.marker||bound.pendingMetadata?.length)
+                throw new Error('Требуется явная сверка исходного снимка.')
+              const projection=pendingOriginProjection(bound,operations,versions)
+              if(projection.hasPending)throw new Error('Ожидается подтверждение зависимых изменений.')
+              if(!matchesOriginProjection(state.saved,scope.scope,bound)||
+                !intentSnapshotMatches(state.saved,scope.scope,bound.metadata,rows.map(r=>r.item).filter(i=>i.listId===scope.localListId),versions,scope.remoteListId))
+                throw new Error('Требуется явная сверка исходного снимка.')
+            }
+          }
+          next=stageListIntentCommand(state,transition.action,transition.decision)
+        }else next=recordListIntentReceipt(state,transition.receipt,transition.source)
         if(!next||next.receipt?.state==='cancelled'){
           if(request)await requests.delete(request.key)
           else if(mapping){const {pendingMerge:_pending,...rest}=mapping;await mappings.put(rest)}
@@ -2991,18 +3062,21 @@ export function createStorage(name = 'shopping-app') {
      * Enqueue rechecks the exact projection in its own transaction. */
     async prepareSavedListIntent(accountId:string,localListId:string,nonce:string,mode:ListIntentMode,
       pair?:{targetLocalListId:string;choices:ReadonlyMap<string,MergeChoice>}):Promise<SavedListIntent>{
-      const tx=(await database).transaction(['accountDeletions','accountListMappings'])
+      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountOperations','accountItemVersions'])
       const deleted=await tx.objectStore('accountDeletions').get(accountId)
       const store=tx.objectStore('accountListMappings')
       const source=deleted?undefined:await store.get(accountKey(accountId,localListId))
       const target=deleted||!pair?undefined:await store.get(accountKey(accountId,pair.targetLocalListId))
+      const [operations,versions]=await Promise.all([tx.objectStore('accountOperations').index('byAccount').getAll(accountId),
+        tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)])
       await tx.done
       if(!source?.origin||source.origin.ownerId!==accountId||source.origin.listId!==source.remoteListId||
         (pair&&(!target?.origin||target.origin.ownerId!==accountId||target.origin.listId!==target.remoteListId)))
         throw new Error('Требуется сверка исходного снимка.')
       return makeSavedListIntent(source.origin,nonce,mode,pair&&target?.origin?
         {target:target.origin,choices:wireMergeChoices(pair.choices)}:undefined,
-        {source:source.originSteps??[],target:target?.originSteps})
+        {source:pendingOriginProjection(source,operations,versions).steps,
+          target:target?pendingOriginProjection(target,operations,versions).steps:undefined})
     },
     async readAccountListMappings(accountId: string): Promise<ScopedListMapping[]> {
       accountKey(accountId, 'check')
@@ -3045,21 +3119,19 @@ export function createStorage(name = 'shopping-app') {
         const current = mergeSnapshot(mappings, rows.map(row => row.item), sourceId, targetId)
         if (!sameMergeSnapshot(expected, current)) throw new ListMergeConflict()
         if(v2){
-          const remoteTouched=(id:string)=>id===source.remoteListId||id===target.remoteListId
-        const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
-        const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
-        if(pending.some(({operation:op})=>op.kind==='upsert'?touched(op.item.listId):
-          op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&remoteTouched(v.remoteListId))):
-          remoteTouched(op.remoteListId)))throw new Error('Требуется сверка несинхронизированных изменений.')
+          const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
+          const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
+          const sourceProjection=pendingOriginProjection(source,pending,versions)
+          const targetProjection=pendingOriginProjection(target,pending,versions)
           if(source.pendingMetadata?.length||target.pendingMetadata?.length)throw new ListMergeConflict()
           const projected=projectListMetadata(mappings)
           if(source.remoteListId!==sourceScope?.list_id||target.remoteListId!==targetScope?.list_id||
             source.origin?.marker!==v2.saved.identity.marker||
             target.origin?.marker!==(v2.saved.payload.target as {marker:string}).marker||
             !exactDependencyScopes(v2.saved,[source.remoteListId,target.remoteListId])||
-            !matchesOriginProjection(v2.saved,'source',source)||!matchesOriginProjection(v2.saved,'target',target)||
-            !intentSnapshotMatches(v2.saved,'source',projected.get(sourceId),current.items.filter(i=>i.listId===sourceId),versions,source.remoteListId)||
-            !intentSnapshotMatches(v2.saved,'target',projected.get(targetId),current.items.filter(i=>i.listId===targetId),versions,target.remoteListId)||
+            !matchesOriginProjection(v2.saved,'source',source,sourceProjection.steps)||!matchesOriginProjection(v2.saved,'target',target,targetProjection.steps)||
+            !intentSnapshotMatches(v2.saved,'source',projected.get(sourceId),current.items.filter(i=>i.listId===sourceId),sourceProjection.versions,source.remoteListId)||
+            !intentSnapshotMatches(v2.saved,'target',projected.get(targetId),current.items.filter(i=>i.listId===targetId),targetProjection.versions,target.remoteListId)||
             stableIntentJson(v2.saved.payload.merge_choices)!==stableIntentJson(wireMergeChoices(choices)))throw new ListMergeConflict()
         }
         const bind = ({ localListId, remoteListId }: ScopedListMapping) => ({ localListId, remoteListId })

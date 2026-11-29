@@ -350,3 +350,61 @@ it('retains the original marker and confirmed add/update/delete dependencies acr
   expect((await reopened.readAccountCompletionRequests(accountId))[0].v2?.saved).toEqual(saved)
   await reopened.close()
 })
+
+it('queues an intention with an unsent item edit, then permits first dispatch only after the same receipt is committed',async()=>{
+  const name='pending-dependency-'+crypto.randomUUID(),accountId=crypto.randomUUID(),db=createStorage(name)
+  const localListId='groceries',remoteListId=crypto.randomUUID(),operationId=crypto.randomUUID()
+  const item=createItem(localListId,'Milk'),edit=crypto.randomUUID()
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:1}])
+  await db.saveAccountItem(accountId,item)
+  await db.recordAccountItemVersion(accountId,remoteListId,item.id,1)
+  const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+    snapshot:{kind:'permanent',name:'Groceries',revision:1,items:[{id:item.id,version:1,name:item.name,purchased:false,
+      quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}]}}
+  expect(await db.cacheAccountListOrigins(accountId,[origin])).toBe(true)
+  await db.saveAccountEdit(accountId,{kind:'cloud-update',operationId:edit,localListId,remoteListId,itemId:item.id,
+    expectedVersion:1,item:{...item,purchased:true}})
+  const saved=await db.prepareSavedListIntent(accountId,localListId,operationId,'all_purchased')
+  expect(saved.payload.item_dependencies).toEqual({[remoteListId]:{[item.id]:[edit]}})
+  expect(saved.payload.expected).toMatchObject({source:{items:{[item.id]:{version:2,purchased:true}}}})
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
+  const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
+  await db.queueAccountCompletion(request,false,saved)
+  await expect(db.transitionListIntent(key,0,{kind:'stage',action:'apply'})).rejects.toThrow('Ожидается подтверждение')
+  expect(await db.cancelUnsentAccountItemEdit(accountId,edit,item.id)).toBe('changed')
+  expect(await db.requestAccountItemCancellation(accountId,edit,item.id)).toBe('changed')
+  await db.close()
+  const again=createStorage(name)
+  expect((await again.readAccountCompletionRequests(accountId))[0].v2?.saved).toEqual(saved)
+  await again.claimAccountPending(accountId,edit)
+  await again.commitAccountReceipt(accountId,edit,remoteListId,item.id,2,2)
+  expect(await again.transitionListIntent(key,0,{kind:'stage',action:'apply'})).toMatchObject({kind:'saved',state:{delivery:'claimed',saved}})
+  await again.close()
+})
+it('keeps the original intention unsent when a dependency is rejected and reconciled to another value',async()=>{
+  const accountId=crypto.randomUUID(),db=createStorage('failed-dependency-'+crypto.randomUUID())
+  const localListId='groceries',remoteListId=crypto.randomUUID(),operationId=crypto.randomUUID(),edit=crypto.randomUUID()
+  const item=createItem(localListId,'Milk')
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:1}])
+  await db.saveAccountItem(accountId,item);await db.recordAccountItemVersion(accountId,remoteListId,item.id,1)
+  const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+    snapshot:{kind:'permanent',name:'Groceries',revision:1,items:[{id:item.id,version:1,name:item.name,purchased:false,
+      quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}]}}
+  await db.cacheAccountListOrigins(accountId,[origin])
+  await db.saveAccountEdit(accountId,{kind:'cloud-update',operationId:edit,localListId,remoteListId,itemId:item.id,
+    expectedVersion:1,item:{...item,purchased:true}})
+  const saved=await db.prepareSavedListIntent(accountId,localListId,operationId,'all_purchased')
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
+  const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
+  await db.queueAccountCompletion(request,false,saved)
+  const operation=await db.claimAccountPending(accountId,edit)
+  if(operation.kind!=='cloud-update')throw new Error('fixture')
+  await db.reconcileRejectedEdit(accountId,operation,{serverVersion:2,serverItem:{...item,name:'Remote'}})
+  await expect(db.transitionListIntent(key,0,{kind:'stage',action:'apply'})).rejects.toThrow('сверка')
+  expect((await db.readAccountCompletionRequests(accountId))[0].v2).toMatchObject({delivery:'unsent',generation:0,saved})
+  expect(await db.transitionListIntent(key,0,{kind:'cancel-unsent'})).toEqual({kind:'cancelled'})
+  expect(await db.readAccountItems(accountId)).toMatchObject([{name:'Remote',purchased:false}])
+  await db.close()
+})
