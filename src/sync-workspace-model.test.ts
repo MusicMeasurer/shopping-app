@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SyncIndicator } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, completionItemIntents, type SyncRow } from './sync-workspace-model'
+import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, completionItemIntents, pendingListHidden, type SyncRow } from './sync-workspace-model'
 const rows: SyncRow[] = [
   { id:'waiting', listIds:['b'], itemIds:['y'], state:'waiting', counted:true, title:'Ожидание', description:'Товар ожидает' },
   { id:'error', listIds:['a'], state:'error', counted:false, title:'Ошибка', description:'Ошибка обмена' },
@@ -74,4 +74,15 @@ it('projects archived and deleted children without counting them as operations',
   expect(projected[0].itemIds).toEqual(['a','b','c'])
   expect(projected[0].children?.map(child=>child.status)).toEqual(['Ожидает архивирования','Ожидает удаления без архива','Ожидает завершения'])
   expect(firstSyncTarget(projected,{itemId:'b'})).toBe('completion')
+})
+
+it('hides only pending deletion or oneoff completion when display is disabled', () => {
+  for (const kind of ['permanent','oneoff'] as const) {
+    expect(pendingListHidden(kind,'delete',false)).toBe(true)
+    expect(pendingListHidden(kind,'delete',true)).toBe(false)
+    expect(pendingListHidden(kind,'archive_purchased',false)).toBe(false)
+    expect(pendingListHidden(kind,'complete',false)).toBe(kind==='oneoff')
+    expect(pendingListHidden(kind,'complete',true)).toBe(false)
+    expect(pendingListHidden(kind,undefined,false)).toBe(false)
+  }
 })

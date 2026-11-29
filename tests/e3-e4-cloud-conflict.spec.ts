@@ -1,3 +1,4 @@
+import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { UI_TIMEOUT, SERVER_WRITE_TIMEOUT, REMOTE_UPDATE_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice } from './auth-test-phases'
 import { devices, expect, test, type Page } from '@playwright/test'
@@ -21,7 +22,7 @@ async function openList(page: Page, listName: string) {
   await waitForAuthChoice(page)
   await expect(refuse.or(account)).toBeVisible({ timeout: UI_TIMEOUT })
   if (await refuse.isVisible()) await refuse.click()
-  await page.getByRole('button', { name: listName, exact: true }).click()
+  await selectListCard(page, listName)
   await expect(page.getByRole('heading', { name: listName, exact: true })).toBeVisible()
 }
 
@@ -33,8 +34,9 @@ async function editAmount(page: Page, item: string, amount: number) {
   await expect(editor).toHaveCount(0)
 }
 
-test('two WebKit sessions retain a newer offline amount and a later cloud purchase mark', async ({ page: offlinePage, context, browser }) => {
+for (const showPending of [false,true]) test(`two WebKit sessions retain a newer offline amount and a later cloud purchase mark [visibility=${showPending}]`, async ({ page: offlinePage, context, browser }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,showPending)
   const syncTimeout = SERVER_WRITE_TIMEOUT
   if (url !== 'https://gmrqeubhotjpmtwokfeq.supabase.co' || !key || !email || !password)
     throw new Error('Refusing to run outside the established isolated E3 lab')
@@ -73,6 +75,7 @@ test('two WebKit sessions retain a newer offline amount and a later cloud purcha
       ...devices['iPhone 13'], baseURL: 'http://127.0.0.1:4173', serviceWorkers: 'block',
     })
     try {
+      await pendingVisibility(otherContext,showPending)
       const onlinePage = await otherContext.newPage()
       await openList(onlinePage, listName)
       await expect(checkbox(onlinePage, 1)).toBeVisible()
@@ -206,8 +209,9 @@ async function incidentLocalQueue(page: Page, account: string, list: string) {
   }), { account, list })
 }
 
-test('INC-A1: remote deletion against an offline edit exposes review, converges and permits further writes', async ({ page, context, browser }) => {
+for (const showPending of [false,true]) test(`INC-A1: remote deletion against an offline edit exposes review, converges and permits further writes [visibility=${showPending}]`, async ({ page, context, browser }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,showPending)
   const lab = await incidentLab()
   const name = 'INC_A1_' + crypto.randomUUID()
   const itemName = 'Молоко конфликт', keepName = 'Контроль остатка'
@@ -218,6 +222,7 @@ test('INC-A1: remote deletion against an offline edit exposes review, converges 
     const keepId = await lab.seed(id, keepName)
     await openList(page, name)
     other = await browser.newContext({ ...devices['iPhone 13'], baseURL: 'http://127.0.0.1:4173', serviceWorkers: 'block' })
+    await pendingVisibility(other,showPending)
     const online = await other.newPage()
     await openList(online, name)
     for (const p of [page, online]) {
@@ -272,8 +277,9 @@ test('INC-A1: remote deletion against an offline edit exposes review, converges 
   }
 })
 
-test('INC-A2: externally deleted list with a durable unsent deletion does not block the other list after recovery', async ({ page, context }) => {
+for (const showPending of [false,true]) test(`INC-A2: externally deleted list with a durable unsent deletion does not block the other list after recovery [visibility=${showPending}]`, async ({ page, context }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,showPending)
   const lab = await incidentLab()
   const suffix = crypto.randomUUID(), lost = 'INC_A2_LOST_' + suffix, keep = 'INC_A2_KEEP_' + suffix
   const keepItem = 'Независимая покупка'
@@ -283,9 +289,9 @@ test('INC-A2: externally deleted list with a durable unsent deletion does not bl
     const keepItemId = await lab.seed(keepId, keepItem)
     await openList(page, lost)
     await expect(page.getByRole('checkbox', { name: 'Удаляемая покупка · 1 л', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: keep, exact: true }).click()
+    await selectListCard(page, keep)
     await expect(page.getByRole('checkbox', { name: keepItem + ' · 1 л', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: lost, exact: true }).click()
+    await selectListCard(page, lost)
     await context.setOffline(true)
     await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false)
     await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
@@ -293,6 +299,12 @@ test('INC-A2: externally deleted list with a durable unsent deletion does not bl
     await page.getByRole('dialog', { name: 'Удалить список?' }).getByRole('button', { name: 'Удалить', exact: true }).click()
     await expect.poll(() => incidentLocalQueue(page, lab.accountId, lostId), { timeout: 5000 }).toEqual({ requests: 1, intents: 0 })
     expect(await lab.activeList(lostId)).not.toBeNull()
+    await expect(page.getByRole('navigation',{name:'Списки покупок'}).getByRole('button',{name:lost,exact:true})).toHaveCount(showPending?1:0)
+    // Visibility alone must not replace the durable semantic source context.
+    await expect.poll(()=>page.evaluate(async account=>new Promise<string|null>((resolve,reject)=>{
+      const open=indexedDB.open('shopping-app'); open.onerror=()=>reject(open.error)
+      open.onsuccess=()=>{ const db=open.result; const tx=db.transaction('accountSyncEvents','readonly'); const get=tx.objectStore('accountSyncEvents').get(account);get.onsuccess=()=>resolve(get.result?.context?.listId??null);get.onerror=()=>reject(get.error);tx.oncomplete=()=>db.close() }
+    }),lab.accountId)).toBe(lostId)
     // Equivalent to the administrator's actual incident recovery: a separate,
     // owner-authorized operation, not a forged receipt for the offline request.
     await lab.remove(lostId)
@@ -333,7 +345,7 @@ test('INC-A2: externally deleted list with a durable unsent deletion does not bl
       await notice.getByRole('button', { name: 'Понятно', exact: true }).click()
     }
     await expect(notice).toHaveCount(0)
-    await page.getByRole('button', { name: keep, exact: true }).click()
+    await selectListCard(page, keep)
     await page.getByRole('checkbox', { name: keepItem + ' · 1 л', exact: true }).click()
     await expect.poll(() => lab.itemRows(keepId), { timeout: SERVER_WRITE_TIMEOUT }).toEqual([
       { id: keepItemId, name: keepItem, quantity: 1, purchased: true },
@@ -341,7 +353,7 @@ test('INC-A2: externally deleted list with a durable unsent deletion does not bl
     await page.reload()
     await expect(page.getByRole('navigation', { name: 'Списки покупок' })).toBeVisible({ timeout: 30000 })
     await expect(page.getByRole('button', { name: lost, exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: keep, exact: true }).click()
+    await selectListCard(page, keep)
     await expect(page.getByRole('checkbox', { name: keepItem + ' · 1 л', exact: true })).toBeChecked()
     await expect(queueRow).toHaveCount(0)
     await expect(page.locator('.profile-menu-trigger').getByText('Синхронизировано', { exact: false })).toBeVisible({ timeout: REMOTE_UPDATE_TIMEOUT })

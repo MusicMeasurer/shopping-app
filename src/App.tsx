@@ -20,7 +20,7 @@ import { WorkspaceViewport } from './WorkspaceViewport'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
 import { SyncIndicator, SyncIndicatorIcon, syncIndicatorLabels, type DisplaySyncIndicatorState } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { projectSyncWork, syncOperationCount, completionItemIntents, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
+import { projectSyncWork, syncOperationCount, completionItemIntents, pendingListHidden, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
 import { useListSyncIndicators } from './hooks/useListSyncIndicators'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef, type FormEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
@@ -758,12 +758,15 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const semanticNotice = semanticPresented?.fate.notice
   const semanticNoticeKey = semanticPresented ? noticeKey(semanticPresented) : undefined
   const lostListIds = new Set([lostSyncListId(semanticPresented), lostSyncListId(semanticPending)])
-  const visibleLists = (accountId === null && localLists !== null ? localLists : (accountId !== null ? [...accountCloudLists.map(row => ({ ...row, symbol: accountSymbols[row.id] ?? defaultListSymbol })), ...drafts] : lists.map(row => ({ ...row, kind: 'permanent' as const })))).filter(row => {
+  // A local pending intention changes presentation, not the semantic source
+  // context. Keep it until actual reconciliation or an explicit selection.
+  const contextLists = (accountId === null && localLists !== null ? localLists : (accountId !== null ? [...accountCloudLists.map(row => ({ ...row, symbol: accountSymbols[row.id] ?? defaultListSymbol })), ...drafts] : lists.map(row => ({ ...row, kind: 'permanent' as const })))).filter(row => {
     if (lostListIds.has(cloudBoundLists[row.id] ?? row.id)) return false
-    if (localCopy && mergedSources.has(row.id)) return false
-    const intent = listIntent(row.id)
-    return showPendingElements || (intent !== 'delete' && !(row.kind === 'oneoff' && intent === 'complete'))
+    return !(localCopy && mergedSources.has(row.id))
   })
+  const visibleLists = contextLists.filter(row => !pendingListHidden(row.kind, listIntent(row.id), showPendingElements))
+  const activeContextAvailable = contextLists.some(row => row.id === active)
+  const activeHiddenByIntent = activeContextAvailable && !visibleLists.some(row => row.id === active)
   useEffect(() => {
     if (!semanticEnabled || !accountId || semanticRunning.current) return
     let cancelled = false
@@ -798,12 +801,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   // Do not let the ordinary first-card fallback overwrite a durable recovery.
   useEffect(() => {
     if (accountId === null && localLists === null) return
-    if (visibleLists.some(list => list.id === active)) return
+    if (visibleLists.some(list => list.id === active) || (semanticEnabled && activeHiddenByIntent)) return
     if (deferListFallback(semanticEnabled, semanticLoaded, semanticState, !!semanticNavigation,
       cloudStatus === 'signed-out' || cloudStatus === 'paused')) return
     const next = cachedFallbackList(semanticState, cloudBoundLists, visibleLists)
     if (next !== null) setActive(next)
-  }, [visibleLists, active, accountId, localLists, semanticEnabled, semanticLoaded, semanticNavigation, semanticState, cloudBoundLists, cloudStatus])
+  }, [visibleLists, active, accountId, localLists, semanticEnabled, activeHiddenByIntent, semanticLoaded, semanticNavigation, semanticState, cloudBoundLists, cloudStatus])
   async function createLocalList(event: FormEvent) {
     event.preventDefault()
     if (accountId !== null || !localLists || creatingList) return
@@ -829,10 +832,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [editingId, setEditingId] = useState<string | null>(null)
   // Capture real selections, never the temporary recovery state.
   useEffect(() => {
-    if (semanticEnabled && accountId && activeVisible && !showArchive &&
+    if (semanticEnabled && accountId && activeContextAvailable && !showArchive &&
       !semanticPending && !semanticPresented && !semanticNavigation)
       void storage.recordAccountSyncContext(accountId, active, editingId ?? undefined).catch(() => {})
-  }, [storage, accountId, active, activeVisible, editingId, showArchive, cloudBoundLists[active], semanticEnabled,
+  }, [storage, accountId, active, activeContextAvailable, editingId, showArchive, cloudBoundLists[active], semanticEnabled,
     !!semanticPending, !!semanticPresented, !!semanticNavigation])
   const [editingName, setEditingName] = useState('')
   const [editingQuantity, setEditingQuantity] = useState('')
@@ -1130,12 +1133,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   // override semantic navigation or change synchronization indicators.
   const latestBindings = useRef(cloudBoundLists)
   latestBindings.current = cloudBoundLists
-  const latestVisible = useRef(visibleLists)
-  latestVisible.current = visibleLists
+  const latestContextLists = useRef(contextLists)
+  latestContextLists.current = contextLists
   const latestActive = useRef(active)
   latestActive.current = active
   const semanticOrigin = semanticPresented?.origin ?? semanticPending?.origin
-  const hasLostContext = !!semanticOrigin && (!activeVisible ||
+  const hasLostContext = !!semanticOrigin && (!activeContextAvailable ||
     (semanticOrigin.itemId ? semanticOrigin.itemId === editingId :
       semanticOrigin.listId === (cloudBoundLists[active] ?? active)))
   const clearLostEditor = useCallback(() => {
@@ -1169,11 +1172,11 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           // A new list may have been explicitly selected/created during a silent
           // recovery. Preserve that valid choice rather than overriding it.
           const current = latestActive.current
-          if (action === 'silent' && latestVisible.current.some(row => row.id === current) &&
+          if (action === 'silent' && latestContextLists.current.some(row => row.id === current) &&
             originListId !== (latestBindings.current[current] ?? current)) return
           clearLostEditor()
           pendingViewport.current = result.resetViewport ? { x: 0, y: 0, rail: 0 } : lastLiveViewport.current
-          const id = localSyncListId(result.nextListId, latestBindings.current, latestVisible.current)
+          const id = localSyncListId(result.nextListId, latestBindings.current, latestContextLists.current)
           if (id !== null) {
             setActive(id)
             try { localStorage.setItem(workspaceKey + ':list', id) } catch { /* durable context is already stored */ }
@@ -1217,9 +1220,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       setSemanticNavigation(undefined)
       return
     }
-    const target = localSyncListId(semanticNavigation.nextListId, cloudBoundLists, visibleLists)
+    const target = localSyncListId(semanticNavigation.nextListId, cloudBoundLists, contextLists)
     if (semanticNavigation.nextListId !== null && target === null) return
-    if (semanticNavigation.nextListId === null && visibleLists.length) {
+    if (semanticNavigation.nextListId === null && contextLists.length) {
       // A later update may already have created a live list. Never recreate deleted data.
       pendingViewport.current = null
       setSemanticNavigation(undefined)
@@ -1232,7 +1235,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       setNewListDialog(true)
     }
     setSemanticNavigation(undefined)
-  }, [semanticNavigation, semanticLoaded, semanticPending, semanticPresented, semanticState, cloudBoundLists, visibleLists])
+  }, [semanticNavigation, semanticLoaded, semanticPending, semanticPresented, semanticState, cloudBoundLists, contextLists])
   useLayoutEffect(() => {
     const target = pendingViewport.current
     if (!target || semanticNavigation || semanticPending || semanticPresented || shopping.loading) return
@@ -1580,7 +1583,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       <p role="status">Объединение будет отправлено при синхронизации аккаунта.</p>}
     {showArchive && accountId !== null && cloudArchive ? cloudArchive : showArchive && accountId === null ? <PurchaseHistory snapshots={archives} /> : visibleLists.length === 0 || (semanticEnabled && !list) ? <section aria-labelledby="list-title">
       <h2 id="list-title">Списки покупок</h2>
-      <p>{visibleLists.length ? 'Выберите список.' : 'Чтобы добавить товары, создайте список.'}</p>
+      {activeHiddenByIntent ? <><p role="status">Список скрыт до подтверждения операции. Можно выбрать другой список или открыть синхронизацию.</p><button type="button" onClick={()=>setSyncEntry({listId:active})}>Открыть синхронизацию</button></> : <p>{visibleLists.length ? 'Выберите список.' : 'Чтобы добавить товары, создайте список.'}</p>}
     </section> : <section aria-labelledby="list-title">
       <ListHeading name={list?.name ?? 'Списки покупок'} remaining={remaining}
         indicators={list && <ListIndicators kind={list.kind} cloudStatus={cloudStatus}/>}
@@ -1636,6 +1639,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           </section>
         </div>}
 
+      {activeListLocked && <p role="status">Обычные действия недоступны до завершения операции или её безопасной отмены. <button type="button" onClick={()=>setSyncEntry({listId:active})}>Открыть синхронизацию</button></p>}
       {list && !canWriteItems(active) && <p role="status">Облачный список доступен для просмотра. Добавление товаров станет доступно после подтверждённой привязки к локальному хранилищу.</p>}
       <form onSubmit={submit}><div className="input-row"><textarea id="item-name" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={shopping.loading || shopping.busy || activeListLocked}/><button className="add" disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
             <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">

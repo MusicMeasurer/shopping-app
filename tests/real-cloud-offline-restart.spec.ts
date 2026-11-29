@@ -1,3 +1,4 @@
+import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { UI_TIMEOUT, LOCAL_SAVE_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice, expectCloudProfile } from './auth-test-phases'
 import { test, expect } from '@playwright/test'
@@ -7,6 +8,7 @@ import { createClient } from '@supabase/supabase-js'
 // Test creates one uniquely named item and removes it in finally. No production.
 test('bound account queues an offline add across browser restart and syncs after reconnect', async ({ page, context }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,true)
   const url = process.env.VITE_SUPABASE_URL
   const key = process.env.VITE_SUPABASE_PUBLISHABLE_KEY
   const email = process.env.E3_USER_A_EMAIL
@@ -44,7 +46,7 @@ test('bound account queues an offline add across browser restart and syncs after
       await page.getByRole('button', { name: 'Новый список', exact: true }).click()
       await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(listName)
       await page.getByRole('button', { name: 'Создать', exact: true }).click()
-      await page.getByRole('button', { name: listName, exact: true }).click()
+      await selectListCard(page,listName)
       const { data, error } = await api.from('shopping_lists').select('id').eq('name', listName).single()
       if (error) throw error
       listId = data.id
@@ -66,7 +68,7 @@ test('bound account queues an offline add across browser restart and syncs after
     expect(before).toHaveLength(0)
     await page.reload()
     await expect(page.getByText('Локальный профиль: нет сети.', { exact: false })).toBeVisible({ timeout: AUTH_TIMEOUT })
-    if (integrated) await page.getByRole('button', { name: listName, exact: true }).click()
+    if (integrated) await selectListCard(page,listName)
     await expect(page.getByRole('checkbox', { name })).toBeVisible()
     await page.getByLabel('Что нужно купить?', { exact: false }).fill(afterRestartName)
     await page.getByRole('button', { name: 'Добавить товар' }).click()
@@ -76,7 +78,7 @@ test('bound account queues an offline add across browser restart and syncs after
     // Connectivity event must reverify the account and drain the durable queue
     // without requiring another page reload or manual cloud action.
     await expectCloudProfile(page)
-    if (integrated) await page.getByRole('button', { name: listName, exact: true }).click()
+    if (integrated) await selectListCard(page,listName)
     await expect(page.getByRole('checkbox', { name })).toBeVisible({ timeout: LOCAL_SAVE_TIMEOUT })
     await expect.poll(async () => {
       const { data, error } = await api.from('shopping_items').select('id').eq('list_id', listId).eq('name', name).is('deleted_at', null)

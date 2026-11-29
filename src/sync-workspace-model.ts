@@ -91,3 +91,8 @@ export function completionItemIntents(work: readonly SyncWork[]): Map<string,Pen
     result.set(item.id,item.archive===undefined?'complete':item.archive?'archive':'delete')
   return result
 }
+
+/** Presentation filter only: the source remains available to semantic recovery. */
+export function pendingListHidden(kind: 'permanent'|'oneoff', intent: SyncWork['listAction'], show: boolean): boolean {
+  return !show && (intent === 'delete' || (kind === 'oneoff' && intent === 'complete'))
+}

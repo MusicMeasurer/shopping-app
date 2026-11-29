@@ -1,3 +1,4 @@
+import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { checkStandardCardLabels } from './card-label-layout'
 import { UI_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT, REMOTE_UPDATE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice } from './auth-test-phases'
@@ -139,7 +140,8 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
 test.describe('queued cloud list operations', () => {
   test.use({ serviceWorkers: 'block' })
 
-  test('a lost deletion response leaves the other list usable and is recovered after restart', async ({ page }) => {
+  test('a lost deletion response leaves the other list usable and is recovered after restart', async ({ page,context }) => {
+    await pendingVisibility(context,true)
     test.setTimeout(120000)
     await page.goto('/shopping-app/')
     await page.getByRole('button', { name: 'Войти в аккаунт' }).click()
@@ -177,7 +179,7 @@ test.describe('queued cloud list operations', () => {
     await createDialog.getByRole('button', { name: 'Отмена', exact: true }).click()
     await expect(page.getByRole('heading', { name: second, exact: true })).toBeVisible()
 
-    await page.getByRole('button', { name: first, exact: true }).click()
+    await selectListCard(page, first)
     await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Объединить со списком', exact: true }).click()
     const merge = page.getByRole('dialog', { name: 'Объединить списки' })
@@ -209,7 +211,7 @@ test.describe('queued cloud list operations', () => {
       await route.abort()
     })
     async function deleteList(name: string) {
-      await page.getByRole('button', { name: name, exact: true }).click()
+      await selectListCard(page, name)
       await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
       await page.getByRole('menuitem', { name: /Удалить список/ }).click()
       await page.getByRole('dialog', { name: 'Удалить список?' }).getByRole('button', { name: 'Удалить', exact: true }).click()
@@ -234,8 +236,9 @@ test.describe('queued cloud list operations', () => {
   })
 })
 
-test('remote item archival and active-list deletion are acknowledged once and survive restart', async ({ page }) => {
+for (const showPending of [false,true]) test(`remote item archival and active-list deletion are acknowledged once and survive restart [visibility=${showPending}]`, async ({ page,context }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,showPending)
   const client = createClient(url, key, { auth: { persistSession: false } })
   const { data: auth, error } = await client.auth.signInWithPassword({ email, password })
   expect(error).toBeNull()
@@ -292,9 +295,9 @@ test('remote item archival and active-list deletion are acknowledged once and su
     await waitForAuthChoice(page)
     await expect(decline.or(page.getByRole('button', { name: 'Открыть аккаунт' }))).toBeVisible({ timeout: UI_TIMEOUT })
     if (await decline.isVisible()) await decline.click()
-    await page.getByRole('button', { name: keepName, exact: true }).click()
+    await selectListCard(page, keepName)
     await expect.poll(() => captured()).toBe(keepId)
-    await page.getByRole('button', { name: lostName, exact: true }).click()
+    await selectListCard(page, lostName)
     await expect.poll(() => captured()).toBe(lostId)
     await page.getByRole('button', { name: 'Изменить ' + itemName, exact: true }).click()
     const editor = page.getByRole('dialog', { name: 'Редактирование товара' })
@@ -336,8 +339,9 @@ test('remote item archival and active-list deletion are acknowledged once and su
   }
 })
 
-test('remote merge restores the recipient and keeps an already shown notice before later deletion', async ({ page }) => {
+for (const showPending of [false,true]) test(`remote merge restores the recipient and keeps an already shown notice before later deletion [visibility=${showPending}]`, async ({ page,context }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,showPending)
   const client = createClient(url, key, { auth: { persistSession: false } })
   const auth = await client.auth.signInWithPassword({ email, password })
   expect(auth.error).toBeNull()
@@ -658,13 +662,13 @@ test.describe('list card sync indicators', () => {
         await page.getByLabel('Что нужно купить?').fill(name)
         await page.getByRole('button', { name: 'Добавить товар' }).click()
       }
-      await card(names[0]).click()
+      await card(names[0]).locator('.list-name').click()
       await add('Indicator A')
       await expect.poll(() => firstHeld, { timeout: UI_TIMEOUT }).toBe(true)
       await expect(indicator(ids[0])).toHaveAttribute('data-sync-state','running')
       await expect(page.locator('.open-list-sync')).toHaveAttribute('data-sync-state','running')
       await expect(indicator(ids[1])).toHaveCount(0)
-      await card(names[1]).click()
+      await card(names[1]).locator('.list-name').click()
       await expect(indicator(ids[0])).toHaveAttribute('data-sync-state','running')
       async function checkSize(expected: number) {
         expect(await indicator(ids[0]).evaluate(el => {
@@ -691,7 +695,7 @@ test.describe('list card sync indicators', () => {
       // its label, with the shared active-card and open-list indicator.
       await checkStandardCardLabels(card(names[0]), card(names[1]), [2, 2])
       await checkSize(27)
-      await card(names[1]).click()
+      await card(names[1]).locator('.list-name').click()
       await add('Indicator B')
       await expect(indicator(ids[1])).toHaveAttribute('data-sync-state','waiting')
       const openWaiting = page.locator('.open-list-sync[data-sync-state="waiting"]')
@@ -702,7 +706,7 @@ test.describe('list card sync indicators', () => {
       await expect(syncDialog.getByText('Indicator B',{exact:true})).toBeVisible()
       await syncDialog.getByRole('button',{name:'Назад',exact:true}).click()
       await expect(syncDialog).toHaveCount(0)
-      await card(names[0]).click()
+      await card(names[0]).locator('.list-name').click()
       await expect(indicator(ids[0])).toHaveAttribute('data-sync-state','running')
       await expect(indicator(ids[1])).toHaveAttribute('data-sync-state','waiting')
       release()
@@ -710,14 +714,14 @@ test.describe('list card sync indicators', () => {
       await expect(page.locator('.open-list-sync')).toHaveAttribute('data-sync-state','error')
       await expect(indicator(ids[1])).toHaveAttribute('data-sync-state','success', { timeout: SERVER_WRITE_TIMEOUT })
       await expect(indicator(ids[1])).toHaveCount(0, { timeout: UI_TIMEOUT })
-      await card(names[1]).click()
+      await card(names[1]).locator('.list-name').click()
       await expect(card(names[1])).toHaveAttribute('aria-pressed', 'true')
       const beforeSelection = calls.length
       await card(names[0]).locator('.list-symbol').click()
       await expect(card(names[0])).toHaveAttribute('aria-pressed', 'true')
       await expect(indicator(ids[0])).toHaveAttribute('data-sync-state','error')
       expect(calls).toHaveLength(beforeSelection)
-      await card(names[1]).click()
+      await card(names[1]).locator('.list-name').click()
       failA = false
       const before = calls.length
       await indicator(ids[0]).click()
@@ -730,7 +734,7 @@ test.describe('list card sync indicators', () => {
 
       // A read of the unchanged server state must not dismiss an unconfirmed
       // direct rename. The card retries the same operation UUID and payload.
-      await card(names[0]).click()
+      await card(names[0]).locator('.list-name').click()
       const renameRoute = '**/rest/v1/rpc/apply_e4_list_metadata'
       const attempts: string[] = []
       await page.route(renameRoute, async route => {
