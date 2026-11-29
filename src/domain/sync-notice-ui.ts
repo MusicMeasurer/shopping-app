@@ -53,3 +53,16 @@ export function cachedFallbackList(state: AccountSemanticState | undefined,
   }
   return available[0]?.id ?? null
 }
+
+/** A queued automatic fallback must not overwrite a selection made after its
+ * render. Evaluate against the current React state, not the captured state. */
+export function applyListFallback(current: string, observed: string, target: string): string {
+  return current === observed ? target : current
+}
+
+/** A delayed recovery may navigate only if no newer explicit live choice wins.
+ * A genuinely removed/hidden-by-server target cannot block required recovery. */
+export function newerLiveSelection(startedRevision: number, explicit: { id: string; revision: number },
+  available: readonly { id: string }[]): boolean {
+  return explicit.revision > startedRevision && available.some(row => row.id === explicit.id)
+}

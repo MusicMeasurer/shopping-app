@@ -1,5 +1,5 @@
 import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
-import { UI_TIMEOUT, SERVER_WRITE_TIMEOUT, REMOTE_UPDATE_TIMEOUT } from './test-timeouts'
+import { UI_TIMEOUT, SERVER_WRITE_TIMEOUT, REMOTE_UPDATE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice } from './auth-test-phases'
 import { devices, expect, test, type Page } from '@playwright/test'
 import { createClient } from '@supabase/supabase-js'
@@ -103,7 +103,13 @@ async function observeListSelection(page: Page, listName: string, remoteId: stri
         tx.onabort=()=>{db.close();resolve({available:false})}
       }
     }),{account:accountId,remote:remoteId})
-    console.log('[INC-A1 selection]',JSON.stringify({device,result,timeline,semantic}))
+    const applicationTrace=await page.evaluate(()=>{
+      try {
+        const events=JSON.parse(localStorage.getItem('shopping-app:sync-diagnostics:v1')??'[]')
+        return events.filter((row:{stage?:string})=>['selection-manual','selection-fallback','selection-recovery'].includes(row.stage??'')).map((row:{at:number;stage:string;outcome:string;count?:number})=>({at:row.at,stage:row.stage,outcome:row.outcome,count:row.count}))
+      } catch { return [] }
+    })
+    console.log('[INC-A1 selection]',JSON.stringify({device,result,timeline,semantic,applicationTrace}))
   }
 }
 
@@ -329,6 +335,15 @@ for (const showPending of [false,true]) test(`INC-A1: remote deletion against an
     const online = await other.newPage()
     await openList(online, name,{remoteId:id,accountId:lab.accountId,device:'second;visibility='+showPending})
     for (const p of [page, online]) {
+      // A click is not accepted merely because its heading appeared once.
+      // After initial semantic reconciliation the chosen live list must still
+      // be selected and must be the durable context; never click again.
+      await expect.poll(()=>p.evaluate(async ({account,remote})=>new Promise<boolean>((resolve,reject)=>{
+        const open=indexedDB.open('shopping-app');open.onerror=()=>reject(open.error)
+        open.onsuccess=()=>{const db=open.result;const tx=db.transaction('accountSyncEvents','readonly');const get=tx.objectStore('accountSyncEvents').get(account);tx.oncomplete=()=>{const row=get.result;db.close();resolve(row?.ready===true&&row.evidence?.caughtUp===true&&row.context?.listId===remote&&!row.pending&&!row.presented)};tx.onabort=()=>{db.close();reject(tx.error)}}
+      }),{account:lab.accountId,remote:id}),{timeout:INITIAL_SYNC_TIMEOUT}).toBe(true)
+      await expect(p.getByRole('navigation',{name:'Списки покупок'}).getByRole('button',{name,exact:true})).toHaveAttribute('aria-pressed','true')
+      await expect(p.getByRole('heading',{name,exact:true})).toBeVisible()
       await expect(p.getByRole('checkbox', { name: itemName + ' · 1 л', exact: true })).toBeVisible()
       await expect(p.getByRole('checkbox', { name: keepName + ' · 1 л', exact: true })).toBeVisible()
     }

@@ -1,8 +1,8 @@
 import { SyncDiagnosticsControl } from './SyncDiagnosticsControl'
-import { syncDiagnosticsEnabled } from './data/sync-diagnostics'
+import { markSync, syncDiagnosticsEnabled } from './data/sync-diagnostics'
 import { workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
 import { noticeKey, type AccountSemanticState, type Acknowledgement } from './data/sync-event-state'
-import { cachedFallbackList, deferListFallback, localSyncListId, lostSyncListId } from './domain/sync-notice-ui'
+import { cachedFallbackList, deferListFallback, localSyncListId, lostSyncListId, applyListFallback, newerLiveSelection } from './domain/sync-notice-ui'
 import { SyncContextNotice } from './SyncContextNotice'
 import { ListMergeDialog } from './ListMergeDialog'
 import type { ListMergeActions } from './domain/list-merge'
@@ -461,6 +461,16 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     try { localStorage.setItem('shopping-content-size', value) } catch { /* storage disabled */ }
   }
   const [active, setActive] = useState<ListId>(() => { try { return localStorage.getItem(workspaceKey + ':list') ?? 'groceries' } catch { return 'groceries' } })
+  const explicitSelection = useRef({id:'',revision:0})
+  const latestActive = useRef(active)
+  latestActive.current = active
+  function selectExplicitList(id: ListId) {
+    explicitSelection.current = {id,revision:explicitSelection.current.revision+1}
+    // Record the choice at event time, even before React commits it.
+    latestActive.current = id
+    markSync('selection-manual','ok',{count:explicitSelection.current.revision})
+    setActive(id)
+  }
   const [localLists, setLocalLists] = useState<ShoppingListRecord[] | null>(null)
   const [localNotice, setLocalNotice] = useState<ListActionMessage>()
   const notice = accountId === null ? localNotice : completionNotice
@@ -607,7 +617,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         await storage.saveAccountDraftList(accountId, { id, name: newListName, kind: newListKind, symbol: newListSymbol, createdAt: Date.now() })
         const updated = await storage.readAccountDraftLists(accountId)
         setDrafts(updated)
-        setActive(id)
+        selectExplicitList(id)
         setRevealCard({ id })
         setListError(null)
         setNewListDialog(false)
@@ -621,7 +631,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (!id) return
     // The callback returns the verified, bound list ID only after success.
     // Background list refreshes must not independently change the selection.
-    setActive(id)
+    selectExplicitList(id)
     setNewListDialog(false)
     setRevealCard({ id })
   }
@@ -733,7 +743,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }>()
   const [semanticBusy, setSemanticBusy] = useState(false)
   const [semanticError, setSemanticError] = useState('')
-  const [semanticNavigation, setSemanticNavigation] = useState<Extract<Acknowledgement, { kind: 'navigate' }>>()
+  const [semanticNavigation, setSemanticNavigation] = useState<Extract<Acknowledgement, { kind: 'navigate' }> & { selectionRevision: number }>()
   const [deferredAck, setDeferredAck] = useState<string>()
   const semanticRunning = useRef(false)
   const semanticAttempt = useRef('')
@@ -802,7 +812,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (deferListFallback(semanticEnabled, semanticLoaded, semanticState, !!semanticNavigation,
       cloudStatus === 'signed-out' || cloudStatus === 'paused')) return
     const next = cachedFallbackList(semanticState, cloudBoundLists, visibleLists)
-    if (next !== null) setActive(next)
+    if (next !== null) {
+      markSync('selection-fallback','queued',{count:explicitSelection.current.revision})
+      setActive(current => applyListFallback(current, active, next))
+    }
   }, [visibleLists, active, accountId, localLists, semanticEnabled, activeHiddenByIntent, semanticLoaded, semanticNavigation, semanticState, cloudBoundLists, cloudStatus])
   async function createLocalList(event: FormEvent) {
     event.preventDefault()
@@ -815,7 +828,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       if (guestProfileId) await storage.saveProfileList(guestProfileId, list)
       else await storage.saveList(list)
       setLocalLists(previous => previous ? [...previous, list] : [list])
-      setActive(list.id)
+      selectExplicitList(list.id)
       setRevealCard({ id: list.id })
       setNewListName('')
       setNewListDialog(false)
@@ -833,7 +846,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       !semanticPending && !semanticPresented && !semanticNavigation)
       void storage.recordAccountSyncContext(accountId, active, editingId ?? undefined).catch(() => {})
   }, [storage, accountId, active, activeContextAvailable, editingId, showArchive, cloudBoundLists[active], semanticEnabled,
-    !!semanticPending, !!semanticPresented, !!semanticNavigation])
+    !!semanticPending, !!semanticPresented, !!semanticNavigation, semanticLoaded, semanticState?.ready, semanticState?.evidence?.caughtUp])
   const [editingName, setEditingName] = useState('')
   const [editingQuantity, setEditingQuantity] = useState('')
   const [editingUnit, setEditingUnit] = useState('')
@@ -984,7 +997,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       const listId=item?.listId??actionId.slice('open-list:'.length)
       if(!visibleLists.some(value=>value.id===listId)) throw new Error('List no longer visible')
       if(active!==listId) {setName('');setItemNotice('');setItemInputError('')}
-      setShowArchive(false);setActive(listId);setMenuTarget(null);setSyncEntry(undefined);setRevealCard({id:listId})
+      setShowArchive(false);selectExplicitList(listId);setMenuTarget(null);setSyncEntry(undefined);setRevealCard({id:listId})
       if(item) setSyncNavigationTarget({listId,itemId:item.id})
       return
     }
@@ -1123,8 +1136,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   latestBindings.current = cloudBoundLists
   const latestContextLists = useRef(contextLists)
   latestContextLists.current = contextLists
-  const latestActive = useRef(active)
-  latestActive.current = active
   const semanticOrigin = semanticPresented?.origin ?? semanticPending?.origin
   const hasLostContext = !!semanticOrigin && (!activeContextAvailable ||
     (semanticOrigin.itemId ? semanticOrigin.itemId === editingId :
@@ -1143,6 +1154,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     originListId?: string | null) => {
     if (!accountId || semanticRunning.current) return
     const lifetime = semanticLifetime.current
+    const selectionRevision = explicitSelection.current.revision
     const alive = () => lifetime === semanticLifetime.current
     semanticRunning.current = true
     setSemanticBusy(true)
@@ -1160,8 +1172,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           // A new list may have been explicitly selected/created during a silent
           // recovery. Preserve that valid choice rather than overriding it.
           const current = latestActive.current
-          if (action === 'silent' && latestContextLists.current.some(row => row.id === current) &&
-            originListId !== (latestBindings.current[current] ?? current)) return
+          if (newerLiveSelection(selectionRevision,explicitSelection.current,latestContextLists.current) ||
+            (action === 'silent' && latestContextLists.current.some(row => row.id === current) &&
+              originListId !== (latestBindings.current[current] ?? current))) {
+            markSync('selection-recovery','skipped',{count:explicitSelection.current.revision})
+            return
+          }
+          markSync('selection-recovery','queued',{count:selectionRevision})
           clearLostEditor()
           pendingViewport.current = result.resetViewport ? { x: 0, y: 0, rail: 0 } : lastLiveViewport.current
           const id = localSyncListId(result.nextListId, latestBindings.current, latestContextLists.current)
@@ -1169,7 +1186,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
             setActive(id)
             try { localStorage.setItem(workspaceKey + ':list', id) } catch { /* durable context is already stored */ }
           }
-          setSemanticNavigation(result)
+          setSemanticNavigation({...result,selectionRevision})
         } else if (result.kind === 'next-notice') {
           setDeferredAck(undefined)
           const current = await storage.readAccountSemanticState(accountId)
@@ -1203,6 +1220,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     semanticNoticeKey, deferredAck, accountId, refreshRevision, draftRevision, runSemanticAction])
   useEffect(() => {
     if (!semanticNavigation || !semanticLoaded || semanticPending || semanticPresented) return
+    if (newerLiveSelection(semanticNavigation.selectionRevision,explicitSelection.current,contextLists)) {
+      pendingViewport.current = null
+      markSync('selection-recovery','skipped',{count:explicitSelection.current.revision})
+      setSemanticNavigation(undefined)
+      return
+    }
     if (semanticState?.ready && semanticState.context?.listId !== semanticNavigation.nextListId) {
       pendingViewport.current = null
       setSemanticNavigation(undefined)
@@ -1406,7 +1429,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         const { indicator, state, action } = listIndicator(row)
         const conflict = itemConflicts.find(value => value.localListId === row.id)
         return <div className="list-tile" data-list-id={row.id} key={row.id}>
-        <button className="list-select" title={row.name} aria-pressed={active===row.id} onClick={() => { setActive(row.id);setName('');setItemNotice('');setMenuTarget(null) }}><span className="list-symbol" aria-hidden="true">{row.symbol}</span><span className="list-name-wrap"><span className="list-name">{row.name}</span></span></button>
+        <button className="list-select" title={row.name} aria-pressed={active===row.id} onClick={() => { selectExplicitList(row.id);setName('');setItemNotice('');setMenuTarget(null) }}><span className="list-symbol" aria-hidden="true">{row.symbol}</span><span className="list-name-wrap"><span className="list-name">{row.name}</span></span></button>
         {state && <SyncIndicator key={state + ':' + (state === 'success' ? indicator?.since : '')}
           state={state} since={indicator?.since} name={row.name} onError={action} onWaiting={action} onConflict={action}/>}
         <div className="menu-anchor">{menuTrigger(row, 'card')}</div>
@@ -1522,7 +1545,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     {mergeSource && mergeActions && <ListMergeDialog source={mergeSource} targets={mergeTargets(mergeSource.id)}
       actions={mergeActions} onDismiss={() => setMergeSourceId(undefined)} onMerged={id => {
         setMergeSourceId(undefined)
-        setActive(id)
+        selectExplicitList(id)
         setRevealCard({ id })
         setLocalNotice({ text: 'Списки объединены.', at: Date.now() })
       }}/>}

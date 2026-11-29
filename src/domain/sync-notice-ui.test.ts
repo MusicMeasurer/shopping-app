@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { syncNoticeText, localSyncListId, lostSyncListId, relatedItemText, deferListFallback, cachedFallbackList } from './sync-notice-ui'
+import { syncNoticeText, localSyncListId, lostSyncListId, relatedItemText, deferListFallback, cachedFallbackList, applyListFallback, newerLiveSelection } from './sync-notice-ui'
 import { newSemanticState, type AccountSemanticState } from '../data/sync-event-state'
 import type { SyncNotice } from '../data/sync-event-fate'
 const base: SyncNotice = { position: '1', operationId: 'op', entity: 'list', sourceId: 'a', sourceName: 'Продукты', reason: 'deleted' }
@@ -64,5 +64,24 @@ describe('sync context notice UI contract', () => {
     expect(cachedFallbackList(state, { local: 'remote' }, [])).toBeNull()
     expect(cachedFallbackList({ ...state, pending: { origin: state.context!,
       fate: { kind: 'recover', nextListId: 'unrelated', resetViewport: true } } }, { local: 'remote' }, available)).toBe('unrelated')
+  })
+})
+
+describe('selection arbitration across asynchronous updates', () => {
+  it('reproduces the initial-load race: a stale fallback queued after a click must not overwrite it', () => {
+    const observed = 'groceries' // initial placeholder; no selected cloud card
+    const target = 'fallback'
+    const clicked = 'chosen'
+    // React applies the manual selection before the older render's queued effect.
+    expect(applyListFallback(clicked, observed, target)).toBe(clicked)
+    expect(applyListFallback(observed, observed, target)).toBe(target)
+    expect(applyListFallback('another-click', clicked, target)).toBe('another-click')
+  })
+  it('preserves a newer live explicit choice across both recovery phases, not an actually lost choice', () => {
+    const chosen = {id:'chosen',revision:2}
+    expect(newerLiveSelection(1,chosen,[{id:'chosen'},{id:'fallback'}])).toBe(true)
+    expect(newerLiveSelection(2,chosen,[{id:'chosen'}])).toBe(false)
+    expect(newerLiveSelection(1,chosen,[{id:'fallback'}])).toBe(false)
+    expect(newerLiveSelection(1,chosen,[])).toBe(false)
   })
 })
