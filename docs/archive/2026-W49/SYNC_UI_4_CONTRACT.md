@@ -90,3 +90,8 @@ Merge: merge_choices map нормализованное имя → {keep_id,rena
 - Не считать user-facing late recovery/notification или физические испытания принятыми только из SQL. Preflight включает новый inspect_e4_removal_v2, но ожидаемо блокирует активацию из-за отсутствия public cancel. После 4.3 — интеграция/проверки 5, аудит ACL service_role и нагрузка, затем отдельно согласованные установка/Hosted/cutover/публикация. Никаких изменений persistent 047/production сейчас.
 
 Дополнительная контрольная ревизия [897f627](https://github.com/MusicMeasurer/shopping-app/commit/897f627d74aff676d21ffdf8e6aaf04adc9505f3) отличается от b38b8b4 исключительно расширением SQL-матрицы, без изменений контракта или писателей. [Доказательства](TEST_RESULTS.md#sync-ui-048-final-matrix). Использовать её как базу 4.3; ограничения на активацию и пользовательскую приёмку сохраняются.
+
+
+### Промежуточная контрольная точка 4.3
+
+[49242d5](https://github.com/MusicMeasurer/shopping-app/commit/49242d546006c4a1c00fb68e887aca772519d50c): закрытый RPC отмены и транспорт квитанций реализованы, SQL и интеграционный CI успешны. Каталожный preflight в disposable проходит, но активация запрещена до закрытия всего контракта и отдельного разрешения. Durable queue, restore_list, reconciliation и UI ещё не подключены. [Подробности](TEST_RESULTS.md#sync-ui-43-cancel-transport).
