@@ -1,0 +1,48 @@
+# 2026-W44 · Итог недели
+
+Начальные требования и PWA; миграции 001–017, SQL/RLS/ACL, приглашения и контрольные испытания доступа.
+
+[Оглавление архива](../INDEX.md)
+
+- [Разработка и решения · DEVELOPMENT.md](DEVELOPMENT.md)
+- [Дефекты и диагностика · INCIDENTS.md](INCIDENTS.md)
+- [Результаты испытаний · TEST_RESULTS.md](TEST_RESULTS.md)
+
+## Записи журнала в исходном порядке
+
+- [2026-10-27—29 · Исторический контекст](DEVELOPMENT.md#log-001)
+- [2026-10-30—31 · Облачная модель и безопасность](DEVELOPMENT.md#log-002)
+- [2026-11-01 · Решение о процессе](DEVELOPMENT.md#log-003)
+- [Правило новых записей](DEVELOPMENT.md#log-004)
+- [2026-11-01 · Начат минимальный воспроизводимый контроль безопасности](DEVELOPMENT.md#log-005)
+- [2026-11-01 · CI-каркас статических SQL-проверок](TEST_RESULTS.md#log-006)
+- [2026-11-01 · Уточнение контроля эффективных прав](DEVELOPMENT.md#log-007)
+- [2026-11-01 · Создан одноразовый PostgreSQL CI-стенд](TEST_RESULTS.md#log-008)
+- [2026-11-01 · Первый успешный автоматический прогон](DEVELOPMENT.md#log-009)
+- [2026-11-01 · Mutation test](DEVELOPMENT.md#log-010)
+- [2026-11-01 · Real Supabase HTTP A/B probe prepared](DEVELOPMENT.md#log-011)
+- [2026-11-01 · Auth HTTP probe wiring](DEVELOPMENT.md#log-012)
+- [2026-11-01 · Real Supabase HTTP A/B read isolation PASS](TEST_RESULTS.md#log-013)
+- [2026-11-01 · HTTP negative write probe prepared](DEVELOPMENT.md#log-014)
+- [2026-11-01 · Real HTTP direct-write denial PASS](TEST_RESULTS.md#log-015)
+- [2026-11-01 · RPC item lifecycle HTTP scenario prepared, NOT RUN](DEVELOPMENT.md#log-016)
+- [2026-11-01 · Real HTTP RPC item lifecycle PASS](TEST_RESULTS.md#log-017)
+- [2026-11-01 · Shared membership revocation SQL test drafted (NOT RUN)](DEVELOPMENT.md#log-018)
+- [2026-11-01 · Membership SQL CI run #1 failed during bootstrap](INCIDENTS.md#log-019)
+- [2026-11-01 · Disposable PostgreSQL membership lifecycle PASS](TEST_RESULTS.md#log-020)
+- [2026-11-01 · Invitation 017 cross-check: source not located](DEVELOPMENT.md#log-021)
+- [2026-11-01 · Invitation protocol design 017 drafted (review only)](DEVELOPMENT.md#log-022)
+- [2026-11-01 · Draft 017 invitation-link SQL created](DEVELOPMENT.md#log-023)
+- [2026-11-01 · Invitation 017 disposable CI prepared](TEST_RESULTS.md#log-024)
+- [2026-11-01 · Invitation 017 SQL workflow: user reports PASS](TEST_RESULTS.md#log-025)
+- [2026-11-01 · Concurrent invitation claim test prepared](DEVELOPMENT.md#log-026)
+- [2026-11-01 · Invitation SQL workflow #5: PASS (screenshot)](TEST_RESULTS.md#log-027)
+- [2026-11-01 · Invitation 017 CI run #6: all three jobs PASS (screenshot)](TEST_RESULTS.md#log-028)
+- [2026-11-01 · Сверка журнала и документов (новый чат)](DEVELOPMENT.md#log-029)
+- [2026-11-01 · Invitation 017 audit automation verified after workflow alignment](DEVELOPMENT.md#log-030)
+- [2026-11-01 · Invitation transfer revocation CI gate](TEST_RESULTS.md#log-031)
+- [2026-11-01 · Nine-check invitation 017 CI green](TEST_RESULTS.md#log-032)
+- [2026-11-01 · Hosted migration lab 017 installed (not production)](DEVELOPMENT.md#log-033)
+- [2026-11-01 · Migration 017 hosted-lab read-only closeout and audit-process finding](DEVELOPMENT.md#log-034)
+- [2026-11-01 · Explicit decision: audit governance becomes mandatory development principle](DEVELOPMENT.md#log-035)
+- [2026-11-01 · Historical audit review completed](DEVELOPMENT.md#log-036)
