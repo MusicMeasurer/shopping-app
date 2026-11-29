@@ -87,6 +87,10 @@ it('v2 merge reuses the pendingMerge row and its two-list lock; unsent cancel re
   const reopened=createStorage(name),[pending]=await reopened.readQueuedListMerges(accountId)
   expect(pending.v2).toMatchObject({saved,generation:0,delivery:'unsent'})
   await expect(reopened.saveAccountItemsToSync(accountId,[createItem(target.id,'Tea')])).rejects.toThrow(/Объединение/)
+  await expect(reopened.saveAccountItem(accountId,createItem(target.id,'Tea'))).rejects.toThrow(/Объединение/)
+  await expect(reopened.removeAccountItem(accountId,item.id)).rejects.toThrow(/Объединение/)
+  await expect(reopened.applyReviewedRemoteDeletions(accountId,source.id,[{item,expectedLocalVersion:1,serverDeletedVersion:2}])).rejects.toThrow(/Объединение/)
+  await expect(reopened.recordAccountItemVersion(accountId,source.id,item.id,2)).rejects.toThrow('V2 list intent pending')
   await expect(reopened.prepareQueuedListMerge(accountId,pending,{sourceRevision:1,targetRevision:1})).rejects.toThrow('legacy merge')
   await expect(reopened.finishQueuedListMerge(accountId,pending)).rejects.toThrow('legacy merge')
   const key={accountId,operationId,localListId:source.id,remoteListId:source.id,kind:'merge' as const}

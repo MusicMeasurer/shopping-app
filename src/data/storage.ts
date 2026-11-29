@@ -1669,13 +1669,20 @@ export function createStorage(name = 'shopping-app') {
     },
     async saveAccountItem(accountId: string, item: Item): Promise<void> {
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountCompletions'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountCompletions','accountCompletionRequests','accountListMappings'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const intents = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
         if (intents.some(row => row.intent.localListId === item.listId))
           throw new Error('Completion pending; list edits are temporarily locked')
         const store = tx.objectStore('accountItems')
+        const old=await store.get(accountKey(accountId,item.id))
+        const scopes=new Set([item.listId,old?.item.listId])
+        if((await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId))
+          .some(row=>row.v2&&scopes.has(row.localListId)))throw new Error('Completion pending; list edits are temporarily locked')
+        if((await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
+          .some(row=>row.pendingMerge?.v2&&[...scopes].some(id=>id&&mergeTouches(row.pendingMerge,id))))
+          throw new Error('Объединение этих списков ожидает синхронизации.')
         checkItemNames((await store.index('byAccount').getAll(accountId)).map(row => row.item), [item])
         await store.put({ key: accountKey(accountId, item.id), accountId, item })
         await tx.done
@@ -1683,7 +1690,7 @@ export function createStorage(name = 'shopping-app') {
     },
     async removeAccountItem(accountId: string, itemId: string): Promise<void> {
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountCompletions'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountCompletions','accountCompletionRequests','accountListMappings','accountItemVersions'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const key = accountKey(accountId, itemId)
@@ -1692,6 +1699,13 @@ export function createStorage(name = 'shopping-app') {
         // Unknown item ownership is ambiguous while completion is pending: fail closed.
         if (intents.some(row => !existing || row.intent.localListId === existing.item.listId))
           throw new Error('Completion pending; list edits are temporarily locked')
+        const known=existing?undefined:await tx.objectStore('accountItemVersions').get(key)
+        const mappings=await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)
+        const affected=existing?.item.listId??mappings.find(row=>row.remoteListId===known?.remoteListId)?.localListId
+        if((await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId))
+          .some(row=>row.v2&&(!affected||row.localListId===affected)))throw new Error('Completion pending; list edits are temporarily locked')
+        if(mappings.some(row=>row.pendingMerge?.v2&&(!affected||mergeTouches(row.pendingMerge,affected))))
+          throw new Error('Объединение этих списков ожидает синхронизации.')
         await tx.objectStore('accountItems').delete(key)
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* closed */ }; await tx.done.catch(() => {}); throw error }
@@ -1875,7 +1889,7 @@ export function createStorage(name = 'shopping-app') {
       const { accountId, localListId, remoteListId } = request
       if(request.v2)throw new Error('Already prepared list intent')
       const v2=saved?await initialListIntentQueue(saved,accountId,request.operationId,remoteListId,request.mode):undefined
-      const tx = (await database).transaction(['accountDeletions', 'accountCompletionRequests', 'accountCompletions', 'accountListMappings', 'accountItems', 'accountDraftLists','accountItemVersions'], 'readwrite')
+      const tx = (await database).transaction(['accountDeletions', 'accountCompletionRequests', 'accountCompletions', 'accountListMappings', 'accountItems', 'accountDraftLists','accountItemVersions','accountOperations'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, localListId))
@@ -1896,9 +1910,16 @@ export function createStorage(name = 'shopping-app') {
         if (request.mode === 'archive_purchased') checkConfirmedPurchases(items, request.confirmedItemIds)
         const projected = local && mapping ? projectListMetadata(
           await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId) : undefined
-        if(v2&&(!mapping||mapping.origin?.marker!==v2.saved.identity.marker||!intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,
-          await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),remoteListId)))
-          throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
+        if(v2){
+        const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
+        const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
+        if(pending.some(({operation:op})=>op.kind==='upsert'?(id=>id===localListId)(op.item.listId):
+          op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&(id=>id===remoteListId)(v.remoteListId))):
+          (id=>id===remoteListId)(op.remoteListId)))throw new Error('Требуется сверка несинхронизированных изменений.')
+          if(!mapping||mapping.pendingMetadata?.length||mapping.origin?.marker!==v2.saved.identity.marker||
+            !intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,versions,remoteListId))
+            throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
+        }
         await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}), key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
@@ -2418,7 +2439,7 @@ export function createStorage(name = 'shopping-app') {
     async enqueueAccountPending(accountId: string, operation: PendingItemOperation): Promise<void> {
       const key = accountKey(accountId, operation.operationId)
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountOperations', 'accountCompletions', 'accountListMappings', 'accountItems'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountOperations', 'accountCompletions', 'accountListMappings', 'accountItems','accountCompletionRequests'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       const inFlight = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
       const affected = operation.kind === 'upsert'
@@ -2433,7 +2454,9 @@ export function createStorage(name = 'shopping-app') {
         await tx.done.catch(() => {})
         throw new Error('Объединение этих списков ожидает синхронизации.')
       }
-      if (inFlight.some(row => !affected || row.intent.localListId === affected)) {
+      const requests=await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)
+      if (inFlight.some(row => !affected || row.intent.localListId === affected)||
+          requests.some(row=>row.v2&&(!affected||row.localListId===affected))) {
         tx.abort()
         await tx.done.catch(() => {})
         throw new Error('Completion pending; cannot queue list edits')
@@ -2799,7 +2822,7 @@ export function createStorage(name = 'shopping-app') {
       const sourceScope=saved?.payload.source as {list_id?:string}|undefined
       const targetScope=saved?.payload.target as {list_id?:string}|undefined
       const v2=saved?await initialListIntentQueue(saved,accountId,operationId,sourceScope?.list_id??'','merge',targetScope?.list_id):undefined
-      const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountItems', 'accountCompletions', 'accountCompletionRequests','accountItemVersions'], 'readwrite')
+      const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountItems', 'accountCompletions', 'accountCompletionRequests','accountItemVersions','accountOperations'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const store = tx.objectStore('accountListMappings')
@@ -2818,7 +2841,13 @@ export function createStorage(name = 'shopping-app') {
         const current = mergeSnapshot(mappings, rows.map(row => row.item), sourceId, targetId)
         if (!sameMergeSnapshot(expected, current)) throw new ListMergeConflict()
         if(v2){
-          const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
+          const remoteTouched=(id:string)=>id===source.remoteListId||id===target.remoteListId
+        const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
+        const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
+        if(pending.some(({operation:op})=>op.kind==='upsert'?touched(op.item.listId):
+          op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&remoteTouched(v.remoteListId))):
+          remoteTouched(op.remoteListId)))throw new Error('Требуется сверка несинхронизированных изменений.')
+          if(source.pendingMetadata?.length||target.pendingMetadata?.length)throw new ListMergeConflict()
           const projected=projectListMetadata(mappings)
           if(source.remoteListId!==sourceScope?.list_id||target.remoteListId!==targetScope?.list_id||
             source.origin?.marker!==v2.saved.identity.marker||
@@ -2966,15 +2995,22 @@ export function createStorage(name = 'shopping-app') {
     }[], { partial = false } = {}): Promise<void> {
       if (rows.some(row => row.ownerId !== accountId)) throw new Error('Foreign list metadata')
       const byId = new Map(rows.map(row => [row.id, row]))
-      const tx = (await database).transaction('accountListMappings', 'readwrite')
-      for (const mapping of await tx.store.index('byAccount').getAll(accountId)) {
+      const tx = (await database).transaction(['accountDeletions','accountListMappings','accountCompletionRequests'], 'readwrite')
+      if(await tx.objectStore('accountDeletions').get(accountId)){await tx.done;return}
+      const store=tx.objectStore('accountListMappings')
+      const mappings=await store.index('byAccount').getAll(accountId)
+      const blocked=new Set((await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId))
+        .filter(row=>row.v2).map(row=>row.remoteListId))
+      for(const row of mappings)if(row.pendingMerge?.v2){blocked.add(row.pendingMerge.source.remoteListId);blocked.add(row.pendingMerge.target.remoteListId)}
+      for (const mapping of mappings) {
+        if(blocked.has(mapping.remoteListId))continue
         const row = byId.get(mapping.remoteListId)
         if (row) {
           const { name, kind, position, updatedAt } = row
-          await tx.store.put({ ...mapping, metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : mapping.metadata?.updatedAt !== undefined ? { updatedAt: mapping.metadata.updatedAt } : {}) }, cloudRevision: row.revision ?? mapping.cloudRevision })
+          await store.put({ ...mapping, metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : mapping.metadata?.updatedAt !== undefined ? { updatedAt: mapping.metadata.updatedAt } : {}) }, cloudRevision: row.revision ?? mapping.cloudRevision })
         } else if (!partial && mapping.metadata) {
           const { metadata: _metadata, ...withoutMetadata } = mapping
-          await tx.store.put(withoutMetadata)
+          await store.put(withoutMetadata)
         }
       }
       await tx.done
@@ -3190,11 +3226,13 @@ export function createStorage(name = 'shopping-app') {
       if (ids.size !== entries.length || entries.some(entry =>
         !Number.isSafeInteger(entry.version) || entry.version < 0)) throw new Error('Invalid import batch')
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountItemVersions', 'accountOperations', 'accountListMappings', 'accountCompletions'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountItemVersions', 'accountOperations', 'accountListMappings', 'accountCompletions','accountCompletionRequests'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const inFlight = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
-        if (inFlight.some(row => row.intent.remoteListId === remoteListId)) throw new Error('Completion pending; import/review blocked')
+        if (inFlight.some(row => row.intent.remoteListId === remoteListId)||
+          (await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))?.v2)
+          throw new Error('Completion pending; import/review blocked')
         if ((await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
           .some(row => mergeTouches(row.pendingMerge, entries[0].item.listId)))
           throw new Error('Объединение этих списков ожидает синхронизации.')
@@ -3283,11 +3321,16 @@ export function createStorage(name = 'shopping-app') {
         throw new Error('Invalid reviewed deletion batch')
       }
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountItemVersions', 'accountOperations', 'accountListMappings', 'accountCompletions'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountItemVersions', 'accountOperations', 'accountListMappings', 'accountCompletions','accountCompletionRequests'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const inFlight = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
-        if (inFlight.some(row => row.intent.remoteListId === remoteListId)) throw new Error('Completion pending; import/review blocked')
+        if (inFlight.some(row => row.intent.remoteListId === remoteListId)||
+          (await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))?.v2)
+          throw new Error('Completion pending; import/review blocked')
+        if((await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId))
+          .some(row=>row.pendingMerge?.v2&&(row.pendingMerge.source.remoteListId===remoteListId||
+            row.pendingMerge.target.remoteListId===remoteListId)))throw new Error('Объединение этих списков ожидает синхронизации.')
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, entries[0].item.listId))
         const queued = await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
         if (!mapping || mapping.remoteListId !== remoteListId ||
@@ -3327,14 +3370,21 @@ export function createStorage(name = 'shopping-app') {
           !Number.isSafeInteger(version) || version < 0) throw new Error('Invalid server item version')
       const key = accountKey(accountId, itemId)
       const db = await database
-      const tx = db.transaction('accountItemVersions', 'readwrite')
-      const existing = await tx.store.get(key)
+      const tx = db.transaction(['accountDeletions','accountItemVersions','accountCompletionRequests','accountListMappings'], 'readwrite')
+      const store=tx.objectStore('accountItemVersions')
+      if(await tx.objectStore('accountDeletions').get(accountId)){await tx.done;throw new Error('Account data was deleted')}
+      if((await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId)))?.v2||
+        (await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).some(row=>
+          row.pendingMerge?.v2&&(row.pendingMerge.source.remoteListId===remoteListId||row.pendingMerge.target.remoteListId===remoteListId))){
+        await tx.done;throw new Error('V2 list intent pending; version write blocked')
+      }
+      const existing = await store.get(key)
       if (existing && (existing.remoteListId !== remoteListId || version < existing.version)) {
         tx.abort()
         await tx.done.catch(() => {})
         throw new Error('Server version regression or list mismatch')
       }
-      await tx.store.put({ key, accountId, remoteListId, itemId, version })
+      await store.put({ key, accountId, remoteListId, itemId, version })
       await tx.done
     },
     async readAccountItemVersions(accountId: string): Promise<ScopedVersion[]> {
