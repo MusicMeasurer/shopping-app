@@ -4,7 +4,7 @@
 
 ## 30.11 · Основа 4.1
 
-На [f8ed1b3](https://github.com/MusicMeasurer/shopping-app/commit/f8ed1b3edda36eefebfcf6da97cd1a30b81acd90) isolated SQL и CI success: барьер старых RPC, атомарные снимки и ID. 4.1 открыта: доказательства локальных зависимостей, payload, GC и интеграция. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-protocol-origin). Полигон 047.
+На [87717dc](https://github.com/MusicMeasurer/shopping-app/commit/87717dcfddf0650583387dca6b665bca74fbde67) isolated SQL success: доказательства товарных изменений, зависимости/GC; прежние gate/снимки/ID сохранены. 4.1 открыта: scope/payload, результаты, контракты. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-item-evidence). Полигон 047.
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
