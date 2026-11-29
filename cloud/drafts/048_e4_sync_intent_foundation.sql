@@ -1619,6 +1619,7 @@ begin
  foreach signature in array array[
   'public.capture_e4_list_origin_v2(uuid)','public.capture_e4_merge_origins_v2(uuid,uuid)',
   'public.inspect_e4_list_intent_v2(uuid,uuid,uuid)','public.inspect_e4_list_receipt_v2(uuid,uuid,uuid)',
+  'public.inspect_e4_removal_v2(uuid,uuid,uuid)',
   'public.apply_e4_list_intent_v2(uuid,uuid,jsonb)','public.cancel_e4_list_intent_v2(uuid,uuid,jsonb)',
   'public.resolve_e4_list_conflict_v2(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb)'
  ] loop
@@ -2114,6 +2115,84 @@ $$;
 revoke all on function public.apply_e4_list_intent_v2(uuid,uuid,jsonb),
  public.resolve_e4_list_conflict_v2(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb)
  from public,anon,authenticated,service_role;
+
+-- Read-only evidence for a late ordinary edit/delete or type change.
+-- The old ordinary RPC still refuses to resurrect a tombstone. The 4.3
+-- queue can use this proof to distinguish archive priority, an explicit
+-- independent recovery decision, and an unavailable/unknown origin.
+-- Absence or a historical archive row alone never proves a result.
+create function public.inspect_e4_removal_v2(p_marker uuid,p_list uuid,p_item uuid)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+ actor uuid:=auth.uid();
+ policy shoppingapp_sync.retention;
+ src shoppingapp_sync.origin;
+ l public.shopping_lists;
+ i public.shopping_items;
+ base jsonb;
+ actual jsonb;
+ e shoppingapp_sync.object_result;
+ le shoppingapp_sync.list_result;
+ ordinary shoppingapp_sync.item_effect;
+ envelope jsonb;
+begin
+ perform shoppingapp_sync.require_protocol('v2');
+ if current_setting('transaction_isolation')<>'read committed' then raise exception 'Operation requires READ COMMITTED' using errcode='0A000'; end if;
+ select * into strict policy from shoppingapp_sync.retention where singleton for share;
+ select * into src from shoppingapp_sync.origin where owner_id=actor and marker=p_marker and list_id=p_list for share;
+ if not found then return jsonb_build_object('status','unknown'); end if;
+ envelope:=jsonb_build_object('status','unknown','expired',src.issued_at<greatest(policy.complete_since,clock_timestamp()-make_interval(days=>policy.days)),
+   'list_id',p_list,'item_id',p_item);
+ select * into l from public.shopping_lists where id=p_list for update;
+ if not found then return envelope; end if;
+ if l.owner_id<>actor or exists(select from public.list_members where list_id=p_list and user_id<>actor)
+ then raise exception 'Personal scope unavailable' using errcode='42501'; end if;
+ if p_item is null then
+   if l.deleted_at is null then return envelope||jsonb_build_object('status','active','revision',l.revision,'kind',l.kind); end if;
+   select * into le from shoppingapp_sync.list_result where owner_id=actor and list_id=p_list
+   and outcome in ('deleted','merged') and final_revision=l.revision
+   and final_revision>(src.snapshot->>'revision')::bigint
+   and final_snapshot->>'deleted'='true' order by operation_id limit 1;
+   if not found then return envelope; end if;
+   if le.outcome='merged' and not exists(select from public.shopping_lists where id=le.target_list_id and owner_id=actor)
+   then return envelope; end if;
+   return envelope||jsonb_build_object('status',le.outcome,'revision',le.final_revision,'evidence_operation_id',le.operation_id,
+     'target_list_id',le.target_list_id);
+ end if;
+ select value into base from jsonb_array_elements(src.snapshot->'items') where value->>'id'=p_item::text;
+ if not found then return envelope; end if;
+ select * into i from public.shopping_items where id=p_item and list_id=p_list for update;
+ if not found then return envelope; end if;
+ if i.deleted_at is null then
+   if l.deleted_at is null then return envelope||jsonb_build_object('status','active','version',i.version); end if;
+   return envelope;
+ end if;
+ actual:=jsonb_build_object('name',i.name,'version',i.version,'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit,'deleted',true);
+ if i.version<=(base->>'version')::bigint then return envelope; end if;
+ -- Prefer retained proven archive; verify the exact immutable entry.
+ select * into e from shoppingapp_sync.object_result r where r.owner_id=actor and r.list_id=p_list and r.item_id=p_item
+ and r.final_version=i.version and r.final_snapshot=actual and r.outcome='archived'
+ and exists(select from public.e4_archive_completions a join public.e4_archive_items x on x.completion_id=a.id
+   where a.id=r.archive_id and a.owner_id=actor and a.source_list_id=p_list and x.ordinal=r.archive_ordinal
+   and x.source_item_id=p_item and x.name=i.name and x.quantity is not distinct from i.quantity and x.unit is not distinct from i.unit)
+ order by r.recorded_at,r.operation_id limit 1;
+ if found then return envelope||jsonb_build_object('status','archived','version',i.version,
+   'evidence_operation_id',e.operation_id,'archive_id',e.archive_id,'archive_ordinal',e.archive_ordinal); end if;
+ select * into e from shoppingapp_sync.object_result r where r.owner_id=actor and r.list_id=p_list and r.item_id=p_item
+ and r.final_version=i.version and r.final_snapshot=actual and r.outcome in ('deleted','moved')
+ order by r.recorded_at,r.operation_id limit 1;
+ if found then
+   if e.outcome='moved' and not exists(select from public.shopping_lists where id=e.destination_list_id and owner_id=actor) then return envelope; end if;
+   return envelope||jsonb_build_object('status',e.outcome,'version',i.version,'evidence_operation_id',e.operation_id,
+     'destination_list_id',e.destination_list_id,'destination_item_id',e.destination_item_id);
+ end if;
+ select * into ordinary from shoppingapp_sync.item_effect r where r.owner_id=actor and r.list_id=p_list and r.item_id=p_item
+ and r.action='delete' and r.after_version=i.version and r.snapshot-array['id','created_at']=actual;
+ if found then return envelope||jsonb_build_object('status','deleted','version',i.version,'evidence_operation_id',ordinary.effect_operation_id); end if;
+ return envelope;
+end;
+$$;
+revoke all on function public.inspect_e4_removal_v2(uuid,uuid,uuid) from public,anon,authenticated,service_role;
 
 -- The two old public entrypoints are replaced in place, not renamed. The
 -- legacy merge calls legacy completion as SECURITY DEFINER: both must check

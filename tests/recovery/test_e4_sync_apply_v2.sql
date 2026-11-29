@@ -290,5 +290,147 @@ begin
 end;
 $$;
 
+
+-- Late ordinary writers must not modify confirmed archive or resurrect a
+-- list. The read-only 4.3 handoff supplies exact retained removal evidence.
+do $$
+declare
+ actor uuid:=auth.uid();
+ l uuid; t uuid; independent uuid; i uuid; j uuid; k uuid;
+ m uuid; mt uuid; n uuid; n2 uuid; op uuid; op2 uuid;
+ body jsonb; body2 jsonb; r jsonb; c jsonb;
+ old_archive jsonb; restored uuid; restore_op uuid;
+ cancel_op uuid; original_delete uuid; cancel_payload jsonb;
+ cancel_first boolean; other_list uuid;
+begin
+ if has_function_privilege('authenticated','public.inspect_e4_removal_v2(uuid,uuid,uuid)','execute')
+ or has_function_privilege('service_role','public.inspect_e4_removal_v2(uuid,uuid,uuid)','execute')
+ then raise exception 'Removal evidence exposed before cutover'; end if;
+ l:=gen_random_uuid(); i:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Late ordinary writes');
+ perform public.apply_e4_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null,2,'l');
+ m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ perform public.apply_e4_list_intent_v2(m,op,body);
+ select to_jsonb(x) into strict old_archive from public.e4_archive_items x where x.source_item_id=i;
+ begin
+   perform public.apply_e4_item_change(gen_random_uuid(),l,'update',i,'Late edit',false,1,7,'l');
+   raise exception 'Late ordinary edit resurrected purchase' using errcode='XX000';
+ exception when raise_exception then
+   if sqlerrm<>'Item unavailable' then raise; end if;
+ end;
+ begin
+   perform public.apply_item_change(gen_random_uuid(),l,'delete',i,null,null,1);
+   raise exception 'Late ordinary deletion accepted as new effect' using errcode='XX000';
+ exception when raise_exception then
+   if sqlerrm<>'Item unavailable' then raise; end if;
+ end;
+ r:=public.inspect_e4_removal_v2(m,l,i);
+ if r->>'status'<>'archived' or r->>'evidence_operation_id'<>op::text
+ or (select to_jsonb(x) from public.e4_archive_items x where x.source_item_id=i) is distinct from old_archive
+ then raise exception 'Late item proof incorrect'; end if;
+ -- A user-confirmed independent add can retain the edited values without
+ -- rewriting the old archive. The existing ordered add receipt is stable.
+ restored:=gen_random_uuid();restore_op:=gen_random_uuid();
+ perform public.add_e4_ordered_item(restore_op,l,restored,'Late edit',false,7,'l','2026-11-29T00:00:00Z');
+ perform public.add_e4_ordered_item(restore_op,l,restored,'Late edit',false,7,'l','2026-11-29T00:00:00Z');
+ if restored=i or (select count(*) from public.shopping_items where id=restored and deleted_at is null and quantity=7)<>1
+ or (select to_jsonb(x) from public.e4_archive_items x where x.source_item_id=i) is distinct from old_archive
+ then raise exception 'Independent late edit recovery changed archive'; end if;
+ -- A later type change on an already removed oneoff must be reconciled,
+ -- never applied to the old ID. Restoration is a separate 4.3 decision.
+ l:=gen_random_uuid();i:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name,kind) values(l,actor,'Late kind','oneoff');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'One',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ perform public.apply_e4_list_intent_v2(m,op,body);
+ begin
+   perform public.apply_e4_list_metadata(gen_random_uuid(),l,1,null,'permanent',null);
+   raise exception 'Late type edit resurrected list' using errcode='XX000';
+ exception when raise_exception then
+   if sqlerrm<>'List unavailable' then raise; end if;
+ end;
+ r:=public.inspect_e4_removal_v2(m,l,null);
+ if r->>'status'<>'deleted' or r->>'evidence_operation_id'<>op::text then raise exception 'Late list fate proof missing'; end if;
+ -- Historical rows without v2 provenance are not guessed.
+ l:=gen_random_uuid();i:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Unproven removal');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Unknown',false,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;
+ update public.shopping_items set deleted_at=now(),version=2 where id=i;
+ r:=public.inspect_e4_removal_v2(m,l,i);
+ if r->>'status'<>'unknown' or r ? 'evidence_operation_id' then raise exception 'Unknown removal inferred'; end if;
+ -- Scenario 7: same-name creation and cancellation of an unsent old
+ -- deletion, in both orders. Two identities persist until explicit choice.
+ foreach cancel_first in array array[true,false] loop
+   l:=gen_random_uuid();i:=gen_random_uuid();j:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Name pair '||l::text);
+   perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',false,null);
+   cancel_op:=gen_random_uuid();original_delete:=gen_random_uuid();
+   cancel_payload:=jsonb_build_object('operation_id',original_delete,'list_id',l,'item_id',i,'kind','delete','expected_version',1);
+   if cancel_first then perform public.cancel_e4_item_delete(cancel_op,cancel_payload); end if;
+   perform public.apply_item_change(gen_random_uuid(),l,'add',j,'Milk',false,null);
+   if not cancel_first then perform public.cancel_e4_item_delete(cancel_op,cancel_payload); end if;
+   if (select count(*) from public.shopping_items where list_id=l and deleted_at is null and name='Milk')<>2
+   then raise exception 'Same-name items silently merged'; end if;
+   perform public.resolve_e4_item_name_conflict(gen_random_uuid(),l,i,1,j,1,'Milk extra');
+   if (select count(*) from public.shopping_items where list_id=l and deleted_at is null)<>2
+   or not exists(select from public.shopping_items where id=j and name='Milk extra' and deleted_at is null)
+   then raise exception 'Explicit name resolution lost purchase'; end if;
+ end loop;
+ -- Pending completion on one merge scope blocks dependent merge, not a
+ -- third list. After explicit replan no old choice can execute.
+ l:=gen_random_uuid();t:=gen_random_uuid();independent:=gen_random_uuid();i:=gen_random_uuid();j:=gen_random_uuid();k:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Pending source'),(t,actor,'Pending target'),(independent,actor,'Unrelated');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',false,null);
+ perform public.apply_item_change(gen_random_uuid(),t,'add',j,'Tea',false,null);
+ perform public.apply_item_change(gen_random_uuid(),independent,'add',k,'Bread',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ perform public.apply_e4_item_change(gen_random_uuid(),l,'update',i,'Milk',false,1,3,'l');
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'conflict' then raise exception 'Completion conflict not retained'; end if;
+ m:=(shoppingapp_sync.capture_list(l)).marker;mt:=(shoppingapp_sync.capture_list(t)).marker;n2:=gen_random_uuid();op2:=shoppingapp_sync.operation_key(actor,m,n2);
+ body2:=shoppingapp_sync.test_payload(l,m,'merge',n2);
+ body2:=body2||jsonb_build_object('target',jsonb_build_object('list_id',t,'marker',mt),
+   'expected',(body2->'expected')||jsonb_build_object('target',shoppingapp_sync.test_payload(t,mt,'merge',n2)->'expected'->'source'),'merge_choices','{}'::jsonb);
+ r:=public.apply_e4_list_intent_v2(m,op2,body2);
+ if r->>'state'<>'conflict' or r->>'effects'<>'0' or not exists(select from public.shopping_items where id=i and deleted_at is null)
+ then raise exception 'Pending completion was overtaken'; end if;
+ c:=r->'conflicts'->0;
+ r:=public.resolve_e4_list_conflict_v2(m,op2,n2,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'replan_merge','{}');
+ if r->>'state'<>'cancelled' then raise exception 'Blocked merge not safely abandoned'; end if;
+ m:=(shoppingapp_sync.capture_list(independent)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ r:=public.apply_e4_list_intent_v2(m,op,shoppingapp_sync.test_payload(independent,m,'all_purchased',n));
+ if r->>'state'<>'done' or not exists(select from public.e4_archive_items where source_item_id=k)
+ then raise exception 'Unrelated list was blocked'; end if;
+ -- GC does not touch confirmed archive, cannot resurrect a collected
+ -- operation, and does not invent a proof for a lost origin.
+ l:=gen_random_uuid();i:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'GC archive');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Retained',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ perform public.apply_e4_list_intent_v2(m,op,body);
+ select to_jsonb(x) into strict old_archive from public.e4_archive_items x where x.source_item_id=i;
+ update shoppingapp_sync.origin set issued_at=now()-interval '100 days' where owner_id=actor and marker=m;
+ update shoppingapp_sync.intent set terminal_at=now()-interval '100 days' where owner_id=actor and operation_id=op;
+ r:=public.inspect_e4_removal_v2(m,l,i);
+ if r->>'status'<>'archived' or r->>'expired'<>'true' then raise exception 'Expired retained proof unavailable'; end if;
+ perform shoppingapp_sync.collect();
+ if exists(select from shoppingapp_sync.intent where owner_id=actor and operation_id=op)
+ or (select to_jsonb(x) from public.e4_archive_items x where x.source_item_id=i) is distinct from old_archive
+ or (public.inspect_e4_removal_v2(m,l,i))->>'status'<>'unknown'
+ then raise exception 'GC changed archive or fabricated proof'; end if;
+ begin
+   perform public.apply_e4_list_intent_v2(m,op,body);
+   raise exception 'Collected operation revived' using errcode='XX000';
+ exception when raise_exception then
+   if sqlerrm<>'Origin unavailable' then raise; end if;
+ end;
+end;
+$$;
+
 set constraints all immediate;
 rollback;
