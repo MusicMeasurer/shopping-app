@@ -112,6 +112,39 @@ create table shoppingapp_sync.evidence_dependency (
  foreign key(owner_id,evidence_operation_id,item_id) references shoppingapp_sync.object_result deferrable initially deferred
 );
 create index dependency_evidence on shoppingapp_sync.evidence_dependency(owner_id,evidence_operation_id,item_id);
+-- Proven effects of actual ordinary item mutations, never reconstructed
+-- from historic receipts. No FK to domain rows: tombstones and evidence have
+-- different lifetimes. Account deletion owns the cleanup.
+create table shoppingapp_sync.item_effect (
+ owner_id uuid not null references auth.users(id) on delete cascade,
+ effect_operation_id uuid not null,
+ list_id uuid not null,
+ item_id uuid not null,
+ action text not null check(action in ('add','update','delete')),
+ before_version bigint,
+ after_version bigint not null check(after_version>0),
+ list_revision bigint not null check(list_revision>0),
+ recorded_at timestamptz not null default clock_timestamp(),
+ snapshot jsonb not null check(jsonb_typeof(snapshot)='object'),
+ primary key(owner_id,effect_operation_id),
+ unique(owner_id,list_id,item_id,after_version),
+ check ((action='add' and before_version is null and after_version=1)
+    or (action in ('update','delete') and before_version is not null
+        and before_version>0 and after_version=before_version+1))
+);
+create index sync_item_effect_expiry on shoppingapp_sync.item_effect(recorded_at);
+create table shoppingapp_sync.item_effect_dependency (
+ owner_id uuid not null,
+ operation_id uuid not null,
+ effect_operation_id uuid not null,
+ primary key(owner_id,operation_id,effect_operation_id),
+ foreign key(owner_id,operation_id) references shoppingapp_sync.intent on delete cascade,
+ foreign key(owner_id,effect_operation_id) references shoppingapp_sync.item_effect deferrable initially deferred
+);
+create index sync_item_effect_dependency_lookup on shoppingapp_sync.item_effect_dependency(owner_id,effect_operation_id);
+alter table shoppingapp_sync.item_effect enable row level security;
+alter table shoppingapp_sync.item_effect_dependency enable row level security;
+
 alter table shoppingapp_sync.retention enable row level security;
 alter table shoppingapp_sync.origin enable row level security;
 alter table shoppingapp_sync.intent enable row level security;
@@ -195,6 +228,9 @@ begin
    where (c.owner_id,c.operation_id)=(i.owner_id,i.operation_id));
  delete from shoppingapp_sync.origin o where o.issued_at<boundary and not exists
    (select from shoppingapp_sync.intent i where (i.owner_id,i.marker)=(o.owner_id,o.marker));
+ delete from shoppingapp_sync.item_effect e where e.recorded_at<boundary and not exists
+   (select from shoppingapp_sync.item_effect_dependency d
+    where (d.owner_id,d.effect_operation_id)=(e.owner_id,e.effect_operation_id));
 end;
 $$;
 
@@ -250,6 +286,7 @@ begin
     where owner_id=prior.owner_id and operation_id=prior.operation_id returning * into prior;
    delete from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id;
    delete from shoppingapp_sync.evidence_dependency where owner_id=prior.owner_id and operation_id=prior.operation_id;
+   delete from shoppingapp_sync.item_effect_dependency where owner_id=prior.owner_id and operation_id=prior.operation_id;
  end if;
  return prior;
 end;
@@ -364,6 +401,101 @@ begin
  return shoppingapp_sync.inspect_intent(p_marker,p_operation,p_nonce);
 end;
 $$;
+-- Called only by the actual mutation branch of the three reviewed writers.
+-- The writer still holds its list lock. Do not acquire retention/protocol
+-- locks here: the collector does not need domain locks and a fresh insert
+-- is not eligible for collection. Replay branches never call this helper.
+create function shoppingapp_sync.record_item_effect(p_operation uuid,p_list uuid,p_item uuid,
+ p_action text,p_before bigint,p_after bigint,p_revision bigint)
+returns void language plpgsql set search_path='' as $$
+declare
+ actor uuid := auth.uid();
+ actual public.shopping_items;
+ receipt public.item_operations;
+begin
+ -- Do not extend the personal-list contract to a member's shared writes.
+ if not exists(select from public.shopping_lists where id=p_list and owner_id=actor
+    and revision=p_revision and deleted_at is null) then
+   return;
+ end if;
+ select * into strict actual from public.shopping_items where id=p_item and list_id=p_list;
+ select * into strict receipt from public.item_operations where actor_id=actor and operation_id=p_operation;
+ if receipt.list_id is distinct from p_list
+ or receipt.result->>'operation_id' is distinct from p_operation::text
+ or (receipt.result->>'list_revision')::bigint is distinct from p_revision
+ or (receipt.result->>'item_version')::bigint is distinct from p_after
+ or actual.version is distinct from p_after
+ or (actual.deleted_at is not null) is distinct from (p_action='delete')
+ then raise exception 'Item effect does not match committed mutation'; end if;
+ insert into shoppingapp_sync.item_effect(owner_id,effect_operation_id,list_id,item_id,
+    action,before_version,after_version,list_revision,snapshot)
+ values(actor,p_operation,p_list,p_item,p_action,p_before,p_after,p_revision,
+    jsonb_build_object('id',actual.id,'version',actual.version,'name',actual.name,
+      'purchased',actual.purchased,'quantity',actual.quantity,'unit',actual.unit,
+      'created_at',actual.created_at,'deleted',actual.deleted_at is not null));
+end;
+$$;
+
+-- Prove and retain an explicitly declared dependency chain for an item.
+-- The immutable intent payload supplies the ordered operation IDs in
+-- item_dependencies[item UUID]. An absent item may start only with a real
+-- add. An existing item may continue only at its exact server version.
+-- This helper intentionally supports the primary origin only; a multi-list
+-- intent must additionally bind and pin its secondary origins before apply.
+-- Returns the proven snapshot, not the current domain state or permission
+-- to apply. A caller must still reconcile and compare the intended result.
+create function shoppingapp_sync.pin_item_chain(p_marker uuid,p_operation uuid,p_payload jsonb,p_item uuid)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ prior shoppingapp_sync.intent;
+ source shoppingapp_sync.origin;
+ effect shoppingapp_sync.item_effect;
+ steps jsonb;
+ step jsonb;
+ previous jsonb;
+ last_revision bigint;
+begin
+ perform shoppingapp_sync.require_protocol('v2');
+ prior := shoppingapp_sync.lock_intent(p_marker,p_operation,p_payload);
+ if prior.terminal_at is not null or p_item is null then
+   raise exception 'Dependency intent unavailable' using errcode='55000';
+ end if;
+ select * into strict source from shoppingapp_sync.origin
+ where owner_id=prior.owner_id and marker=prior.marker;
+ steps := prior.payload->'item_dependencies'->(p_item::text);
+ if jsonb_typeof(steps) is distinct from 'array' then
+   raise exception 'Missing declared item dependencies' using errcode='22023';
+ end if;
+ if jsonb_array_length(steps)=0 then
+   raise exception 'Empty dependency chain' using errcode='22023';
+ end if;
+ select value into previous from jsonb_array_elements(source.snapshot->'items')
+ where value->>'id'=p_item::text;
+ last_revision := (source.snapshot->>'revision')::bigint;
+ if last_revision is null then raise exception 'Invalid origin snapshot'; end if;
+ for step in select value from jsonb_array_elements(steps) loop
+   if jsonb_typeof(step) is distinct from 'string' then
+     raise exception 'Invalid dependency identifier' using errcode='22023';
+   end if;
+   select * into effect from shoppingapp_sync.item_effect
+   where owner_id=prior.owner_id and effect_operation_id=(step#>>'{}')::uuid
+     and list_id=source.list_id and item_id=p_item;
+   if not found or effect.recorded_at<source.issued_at or effect.list_revision<=last_revision
+     or effect.before_version is distinct from (previous->>'version')::bigint
+     or coalesce((previous->>'deleted')::boolean,false)
+     or (previous is null and effect.action<>'add')
+     or (previous is not null and effect.action='add')
+   then raise exception 'Item dependency not proven; reconciliation required' using errcode='55000'; end if;
+   insert into shoppingapp_sync.item_effect_dependency(owner_id,operation_id,effect_operation_id)
+      values(prior.owner_id,prior.operation_id,effect.effect_operation_id)
+      on conflict do nothing;
+   previous := effect.snapshot;
+   last_revision := effect.list_revision;
+ end loop;
+ return previous;
+end;
+$$;
+
 -- The two old public entrypoints are replaced in place, not renamed. The
 -- legacy merge calls legacy completion as SECURITY DEFINER: both must check
 -- the gate before any effect. Refuse to overwrite a different function body.
@@ -588,6 +720,282 @@ begin
     values(actor, p_operation, p_target, fingerprint, receipt);
   perform shoppingapp_internal.annotate_e4_removals(actor,feed_after,p_source,p_operation,'merged',null,p_target,target_list.name,null);
   perform shoppingapp_internal.annotate_e4_removals(actor,feed_after,p_target,p_operation,'merged',null,p_target,target_list.name,null);
+  return receipt;
+end;
+$$;
+
+-- Verify exact reviewed 047 writer bodies and existing ACLs before adding
+-- one hook to the non-replay path. Refuse an unreviewed deployment drift.
+do $$
+declare f record;
+begin
+ for f in select p.oid,p.proname,p.prosrc,p.prosecdef,p.proconfig from pg_proc p
+ where p.oid in ('public.apply_item_change(uuid,uuid,text,uuid,text,boolean,bigint)'::regprocedure,
+ 'public.apply_e4_item_change(uuid,uuid,text,uuid,text,boolean,bigint,numeric,text)'::regprocedure,
+ 'public.add_e4_ordered_item(uuid,uuid,uuid,text,boolean,numeric,text,timestamp with time zone)'::regprocedure)
+ loop
+  if not f.prosecdef or f.proconfig is distinct from array['search_path=""']::text[]
+   or md5(f.prosrc) is distinct from (case f.proname
+    when 'apply_item_change' then 'e50b01be84cb4f9c998d9f15d5e2eaf4'
+    when 'apply_e4_item_change' then 'b14ddf05deed59874d70d8dc40166e2d'
+    when 'add_e4_ordered_item' then 'aea83d1535f40d722afd0abfd03d657f'
+   end)
+   or not has_function_privilege('authenticated',f.oid,'execute')
+   or has_function_privilege('anon',f.oid,'execute')
+   or has_function_privilege('service_role',f.oid,'execute')
+  then raise exception 'Item writer drift: %',f.proname; end if;
+ end loop;
+end;
+$$;
+
+create or replace function public.apply_item_change(
+ p_operation uuid, p_list uuid, p_action text, p_item uuid,
+ p_name text default null, p_purchased boolean default null,
+ p_expected_version bigint default null
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+ v_actor uuid := auth.uid();
+ v_hash text;
+ v_previous public.item_operations%rowtype;
+ v_item public.shopping_items%rowtype;
+ v_revision bigint;
+ v_result jsonb;
+ v_feed_after bigint;
+begin
+ if current_setting('transaction_isolation') <> 'read committed' then
+  raise exception 'Operation requires READ COMMITTED isolation'
+    using errcode = '0A000';
+ end if;
+ if v_actor is null or p_operation is null or p_list is null or p_item is null then
+  raise exception 'Invalid actor or identifiers';
+ end if;
+ if p_action not in ('add','update','delete') then
+  raise exception 'Unsupported action';
+ end if;
+ -- Lock the list before reading membership or mutating its items.
+ perform 1 from public.shopping_lists
+  where id = p_list and deleted_at is null for update;
+ if not found or not public.can_access_list(p_list) then
+  raise exception 'List unavailable';
+ end if;
+ -- A canonical text payload avoids relying on client-provided hashes.
+ v_hash := md5(jsonb_build_array(p_list,p_action,p_item,p_name,p_purchased,p_expected_version)::text);
+ select * into v_previous from public.item_operations
+  where actor_id = v_actor and operation_id = p_operation;
+ if found then
+  if v_previous.payload_hash <> v_hash then
+   raise exception 'Operation ID payload mismatch';
+  end if;
+  return v_previous.result;
+ end if;
+ if p_action = 'delete' then
+  select coalesce((select event_position from shoppingapp_internal.account_feed_positions where account_id=v_actor),0) into v_feed_after;
+ end if;
+ if p_action = 'add' then
+  if p_name is null or length(trim(p_name)) not between 1 and 120 then
+   raise exception 'Invalid name';
+  end if;
+  insert into public.shopping_items(id,list_id,name,purchased)
+   values(p_item,p_list,trim(p_name),coalesce(p_purchased,false))
+   returning * into v_item;
+ else
+  select * into v_item from public.shopping_items
+   where id = p_item and list_id = p_list and deleted_at is null for update;
+  if not found then raise exception 'Item unavailable'; end if;
+  if p_expected_version is null or p_expected_version <> v_item.version then
+   raise exception 'Version conflict';
+  end if;
+  if p_action = 'update' then
+   if p_name is not null and length(trim(p_name)) not between 1 and 120 then
+    raise exception 'Invalid name';
+   end if;
+   update public.shopping_items
+    set name = coalesce(trim(p_name),name),
+        purchased = coalesce(p_purchased,purchased),
+        version = version + 1
+    where id = p_item returning * into v_item;
+  else
+   update public.shopping_items
+    set deleted_at = now(), version = version + 1
+    where id = p_item returning * into v_item;
+  end if;
+ end if;
+ update public.shopping_lists set revision = revision + 1
+  where id = p_list returning revision into v_revision;
+ insert into public.list_changes(list_id,revision,item_id,kind,snapshot)
+  values(p_list,v_revision,p_item,p_action,
+   jsonb_build_object('id',v_item.id,'name',v_item.name,
+    'purchased',v_item.purchased,'version',v_item.version,
+    'deleted',v_item.deleted_at is not null));
+ v_result := jsonb_build_object('operation_id',p_operation,
+  'list_revision',v_revision,'item_version',v_item.version);
+ insert into public.item_operations(actor_id,operation_id,list_id,payload_hash,result)
+  values(v_actor,p_operation,p_list,v_hash,v_result);
+ perform shoppingapp_sync.record_item_effect(p_operation,p_list,p_item,p_action,
+   case when p_action='add' then null else p_expected_version end,v_item.version,v_revision);
+ if p_action = 'delete' then
+  perform shoppingapp_internal.annotate_e4_removals(v_actor,v_feed_after,p_list,p_operation,'deleted',null,null,null,p_item);
+ end if;
+ return v_result;
+end;
+$$;
+
+create or replace function public.apply_e4_item_change(
+ p_operation uuid, p_list uuid, p_action text, p_item uuid,
+ p_name text, p_purchased boolean, p_expected_version bigint,
+ p_quantity numeric, p_unit text
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+ v_actor uuid := auth.uid();
+ v_hash text;
+ v_previous public.item_operations%rowtype;
+ v_item public.shopping_items%rowtype;
+ v_revision bigint;
+ v_result jsonb;
+begin
+ if current_setting('transaction_isolation') <> 'read committed' then
+  raise exception 'Operation requires READ COMMITTED isolation'
+    using errcode = '0A000';
+ end if;
+ if v_actor is null or p_operation is null or p_list is null or p_item is null then
+  raise exception 'Invalid actor or identifiers';
+ end if;
+ if p_action is null or p_action not in ('add','update') then
+  raise exception 'Unsupported action';
+ end if;
+ if p_quantity is not null and (not (p_quantity > 0 and p_quantity < 1000000000)
+    or p_quantity <> round(p_quantity,3)) then
+  raise exception 'Invalid item quantity';
+ end if;
+ if p_unit is not null and length(btrim(p_unit)) not between 1 and 30 then
+  raise exception 'Invalid item unit';
+ end if;
+ -- Lock the list before reading membership or mutating its items.
+ perform 1 from public.shopping_lists
+  where id = p_list and deleted_at is null for update;
+ if not found or not public.can_access_list(p_list) then
+  raise exception 'List unavailable';
+ end if;
+ -- A canonical text payload avoids relying on client-provided hashes.
+ v_hash := md5(jsonb_build_array('e4-attributes',p_list,p_action,p_item,p_name,p_purchased,p_expected_version,p_quantity,btrim(p_unit))::text);
+ select * into v_previous from public.item_operations
+  where actor_id = v_actor and operation_id = p_operation;
+ if found then
+  if v_previous.payload_hash <> v_hash then
+   raise exception 'Operation ID payload mismatch';
+  end if;
+  return v_previous.result;
+ end if;
+ if p_action = 'add' then
+  if p_name is null or length(trim(p_name)) not between 1 and 120 then
+   raise exception 'Invalid name';
+  end if;
+  insert into public.shopping_items(id,list_id,name,purchased,quantity,unit)
+   values(p_item,p_list,trim(p_name),coalesce(p_purchased,false),p_quantity,btrim(p_unit))
+   returning * into v_item;
+ else
+  select * into v_item from public.shopping_items
+   where id = p_item and list_id = p_list and deleted_at is null for update;
+  if not found then raise exception 'Item unavailable'; end if;
+  if p_expected_version is null or p_expected_version <> v_item.version then
+   raise exception 'Version conflict';
+  end if;
+  if p_name is not null and length(trim(p_name)) not between 1 and 120 then
+   raise exception 'Invalid name';
+  end if;
+  update public.shopping_items
+   set name = coalesce(trim(p_name),name),
+       purchased = coalesce(p_purchased,purchased),
+       quantity = p_quantity,
+       unit = btrim(p_unit),
+       version = version + 1
+   where id = p_item returning * into v_item;
+ end if;
+ update public.shopping_lists set revision = revision + 1
+  where id = p_list returning revision into v_revision;
+ insert into public.list_changes(list_id,revision,item_id,kind,snapshot)
+  values(p_list,v_revision,p_item,p_action,
+   jsonb_build_object('id',v_item.id,'name',v_item.name,
+    'purchased',v_item.purchased,'version',v_item.version,
+    'quantity',v_item.quantity,'unit',v_item.unit,
+    'deleted',v_item.deleted_at is not null));
+ v_result := jsonb_build_object('operation_id',p_operation,
+  'list_revision',v_revision,'item_version',v_item.version);
+ insert into public.item_operations(actor_id,operation_id,list_id,payload_hash,result)
+  values(v_actor,p_operation,p_list,v_hash,v_result);
+ perform shoppingapp_sync.record_item_effect(p_operation,p_list,p_item,p_action,
+   case when p_action='add' then null else p_expected_version end,v_item.version,v_revision);
+ return v_result;
+end;
+$$;
+
+create or replace function public.add_e4_ordered_item(
+  p_operation uuid, p_list uuid, p_item uuid, p_name text, p_purchased boolean,
+  p_quantity numeric, p_unit text, p_created_at timestamptz
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor uuid := auth.uid();
+  fingerprint text;
+  prior public.e4_list_operations%rowtype;
+  receipt jsonb;
+  inserted public.shopping_items%rowtype;
+  new_revision bigint;
+  legacy_hash text;
+begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'Operation requires READ COMMITTED isolation' using errcode = '0A000';
+  end if;
+  if actor is null or p_operation is null or p_list is null or p_item is null
+      or p_created_at is null or not isfinite(p_created_at) then
+    raise exception 'Invalid ordered item payload';
+  end if;
+
+  perform 1 from public.shopping_lists where id = p_list and deleted_at is null for update;
+  if not found or not public.can_access_list(p_list) then raise exception 'List unavailable'; end if;
+
+  fingerprint := md5(jsonb_build_array('ordered-add', p_list, p_item, p_name, p_purchased,
+    p_quantity, btrim(p_unit), extract(epoch from p_created_at))::text);
+  select * into prior from public.e4_list_operations where actor_id = actor and operation_id = p_operation;
+  if found then
+    if prior.payload_hash <> fingerprint then raise exception 'Operation ID payload mismatch'; end if;
+    return prior.result;
+  end if;
+
+  -- Keep the original receipt format so an older deployed backend and an
+  -- upgraded backend can acknowledge the same queued request.
+  if exists(select 1 from public.item_operations where actor_id = actor and operation_id = p_operation) then
+    receipt := public.apply_e4_item_change(p_operation, p_list, 'add', p_item, p_name, p_purchased,
+      null, p_quantity, p_unit);
+  else
+    if p_name is null or length(trim(p_name)) not between 1 and 120 then raise exception 'Invalid name'; end if;
+    if p_quantity is not null and (not (p_quantity > 0 and p_quantity < 1000000000)
+      or p_quantity <> round(p_quantity, 3)) then raise exception 'Invalid item quantity'; end if;
+    if p_unit is not null and length(btrim(p_unit)) not between 1 and 30 then raise exception 'Invalid item unit'; end if;
+
+    insert into public.shopping_items(id, list_id, name, purchased, quantity, unit, created_at)
+      values(p_item, p_list, trim(p_name), coalesce(p_purchased, false), p_quantity, btrim(p_unit), p_created_at)
+      returning * into inserted;
+    update public.shopping_lists set revision = shopping_lists.revision + 1
+      where id = p_list returning shopping_lists.revision into new_revision;
+    insert into public.list_changes(list_id, revision, item_id, kind, snapshot)
+      values(p_list, new_revision, p_item, 'add', jsonb_build_object('id', inserted.id, 'name', inserted.name,
+        'purchased', inserted.purchased, 'version', inserted.version, 'quantity', inserted.quantity,
+        'unit', inserted.unit, 'deleted', false));
+    receipt := jsonb_build_object('operation_id', p_operation, 'list_revision', new_revision, 'item_version', inserted.version);
+    legacy_hash := md5(jsonb_build_array('e4-attributes', p_list, 'add', p_item, p_name, p_purchased,
+      null::bigint, p_quantity, btrim(p_unit))::text);
+    insert into public.item_operations(actor_id, operation_id, list_id, payload_hash, result)
+      values(actor, p_operation, p_list, legacy_hash, receipt);
+    perform shoppingapp_sync.record_item_effect(p_operation,p_list,p_item,'add',null,inserted.version,new_revision);
+  end if;
+  insert into public.e4_list_operations(actor_id, operation_id, list_id, payload_hash, result)
+    values(actor, p_operation, p_list, fingerprint, receipt);
   return receipt;
 end;
 $$;
