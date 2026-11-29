@@ -219,13 +219,16 @@ it('persists a v2 completion in the existing request, atomically fences cancella
   const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
     snapshot:{kind:'permanent',name:'Groceries',revision:2,items:[{id:item.id,version:1,name:item.name,purchased:true,
       quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}]}}
+  expect(await db.cacheAccountListOrigins(accountId,[origin])).toBe(true)
   const saved=await makeSavedListIntent(origin,operationId,'all_purchased')
   const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
   const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
   await expect(db.queueAccountCompletion(request,false,await makeSavedListIntent({...origin,snapshot:{...origin.snapshot,name:'Changed'}},operationId,'all_purchased'))).rejects.toThrow()
   await db.queueAccountCompletion(request,false,saved)
+  expect(await db.cacheAccountListOrigins(accountId,[{...origin,marker:crypto.randomUUID()}])).toBe(false)
   await db.close()
   const reopened=createStorage(name)
+  expect(await reopened.readAccountListOrigin(accountId,localListId)).toEqual(origin)
   expect((await reopened.readAccountCompletionRequests(accountId))[0].v2).toMatchObject({delivery:'unsent',generation:0,saved})
   expect(await reopened.readAccountCompletionRequests(crypto.randomUUID())).toEqual([])
   await expect(reopened.beginAccountCompletion({...request,expectedRevision:2,itemIds:[item.id]},true)).rejects.toThrow('legacy completion')

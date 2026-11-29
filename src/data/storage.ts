@@ -13,7 +13,7 @@ import type { CloudArchiveCompletion } from './cloud-archive'
 import type { CloudListChange } from './e4-cloud-list-operations'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { CompletionMode } from './cloud-completion-rpc'
-import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt } from './list-intent-origin'
+import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListOrigin } from './list-intent-origin'
 import { PendingOperationMissingError, type PendingItemOperation, type CloudPendingOperation } from './pending-operations'
 import type { ItemCancellation, ItemCancellationReceipt } from './item-cancellation'
 
@@ -153,7 +153,7 @@ function stableIntentJson(value:unknown):string {
 
 interface ScopedListMapping {
   key: string; accountId: string; localListId: string; remoteListId: string
-  symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge
+  symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin
 }
 
 function mergeTouches(merge: QueuedListMerge | undefined, id: string) {
@@ -1891,7 +1891,7 @@ export function createStorage(name = 'shopping-app') {
         if (request.mode === 'archive_purchased') checkConfirmedPurchases(items, request.confirmedItemIds)
         const projected = local && mapping ? projectListMetadata(
           await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId) : undefined
-        if(v2&&(!mapping||!intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,
+        if(v2&&(!mapping||mapping.origin?.marker!==v2.saved.identity.marker||!intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,
           await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),remoteListId)))
           throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
         await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}), key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
@@ -2662,6 +2662,60 @@ export function createStorage(name = 'shopping-app') {
     async acknowledgeAccountPending(accountId: string, operationId: string): Promise<void> {
       await (await database).delete('accountOperations', accountKey(accountId, operationId))
     },
+    /** Persist only an origin that agrees with the already confirmed local
+     * account snapshot. Pair capture commits both origins or neither.
+     * No capture/refresh is permitted for a scope with pending work. */
+    async cacheAccountListOrigins(accountId:string,origins:readonly ListOrigin[]):Promise<boolean>{
+      const copies=structuredClone(origins)
+      if(!copies.length||copies.some(o=>o.ownerId!==accountId)||
+        new Set(copies.map(o=>o.listId)).size!==copies.length||
+        new Set(copies.map(o=>o.marker)).size!==copies.length)throw new Error('Invalid origin scope')
+      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountItems','accountItemVersions',
+        'accountOperations','accountCompletionRequests','accountCompletions'],'readwrite')
+      try{
+        if(await tx.objectStore('accountDeletions').get(accountId))throw new Error('Account data was deleted')
+        const mappings=tx.objectStore('accountListMappings')
+        const [rows,items,versions,operations,requests,completions]=await Promise.all([
+          mappings.index('byAccount').getAll(accountId),
+          tx.objectStore('accountItems').index('byAccount').getAll(accountId),
+          tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),
+          tx.objectStore('accountOperations').index('byAccount').getAll(accountId),
+          tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),
+          tx.objectStore('accountCompletions').index('byAccount').getAll(accountId),
+        ])
+        const updates:ScopedListMapping[]=[]
+        for(const origin of copies){
+          const row=rows.find(r=>r.remoteListId===origin.listId)
+          if(!row||!row.metadata||row.cloudRevision!==origin.snapshot.revision||
+            row.metadata.name!==origin.snapshot.name||row.metadata.kind!==origin.snapshot.kind||
+            row.pendingMetadata?.length||rows.some(r=>mergeTouches(r.pendingMerge,row.localListId))||
+            requests.some(r=>r.remoteListId===origin.listId)||completions.some(r=>r.intent.remoteListId===origin.listId)){
+            await tx.done;return false
+          }
+          if(operations.some(({operation:op})=>op.kind==='upsert'?op.item.listId===row.localListId:
+            op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&v.remoteListId===origin.listId)):
+            op.remoteListId===origin.listId)){await tx.done;return false}
+          const local=items.filter(r=>r.item.listId===row.localListId)
+          const ids=new Set(origin.snapshot.items.map(i=>i.id))
+          if(ids.size!==origin.snapshot.items.length||local.length!==ids.size||local.some(({item})=>{
+            const remote=origin.snapshot.items.find(i=>i.id===item.id),version=versions.find(v=>v.itemId===item.id&&v.remoteListId===origin.listId)
+            return !remote||!version||remote.version!==version.version||remote.name!==item.name||
+              remote.purchased!==item.purchased||remote.quantity!==(item.quantity??null)||remote.unit!==(item.unit??null)||
+              Date.parse(remote.createdAt)!==item.createdAt
+          })){await tx.done;return false}
+          updates.push({...row,origin})
+        }
+        for(const row of updates)await mappings.put(row)
+        await tx.done;return true
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
+    },
+    async readAccountListOrigin(accountId:string,localListId:string):Promise<ListOrigin|undefined>{
+      const tx=(await database).transaction(['accountDeletions','accountListMappings'])
+      const deleted=await tx.objectStore('accountDeletions').get(accountId)
+      const row=deleted?undefined:await tx.objectStore('accountListMappings').get(accountKey(accountId,localListId))
+      await tx.done
+      return row?.origin?.ownerId===accountId&&row.origin.listId===row.remoteListId?row.origin:undefined
+    },
     async readAccountListMappings(accountId: string): Promise<ScopedListMapping[]> {
       accountKey(accountId, 'check')
       return (await database).getAllFromIndex('accountListMappings', 'byAccount', accountId)
@@ -2706,6 +2760,8 @@ export function createStorage(name = 'shopping-app') {
           const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
           const projected=projectListMetadata(mappings)
           if(source.remoteListId!==sourceScope?.list_id||target.remoteListId!==targetScope?.list_id||
+            source.origin?.marker!==v2.saved.identity.marker||
+            target.origin?.marker!==(v2.saved.payload.target as {marker:string}).marker||
             !intentSnapshotMatches(v2.saved,'source',projected.get(sourceId),current.items.filter(i=>i.listId===sourceId),versions,source.remoteListId)||
             !intentSnapshotMatches(v2.saved,'target',projected.get(targetId),current.items.filter(i=>i.listId===targetId),versions,target.remoteListId)||
             stableIntentJson(v2.saved.payload.merge_choices)!==stableIntentJson(wireMergeChoices(choices)))throw new ListMergeConflict()

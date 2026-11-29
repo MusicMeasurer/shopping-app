@@ -76,7 +76,11 @@ it('v2 merge reuses the pendingMerge row and its two-list lock; unsent cancel re
     issuedAt:new Date().toISOString(),snapshot:{name:row.name,kind:row.kind,revision:row.revision,
       items:row.id===source.id?[{id:item.id,version:1,name:item.name,purchased:item.purchased,quantity:null,unit:null,
         createdAt:new Date(item.createdAt).toISOString()}]:[]}})
-  const operationId=crypto.randomUUID(),saved=await makeSavedListIntent(origin(source),operationId,'merge',{target:origin(target),choices:{}})
+  const sourceOrigin=origin(source),targetOrigin=origin(target)
+  expect(await db.cacheAccountListOrigins(accountId,[sourceOrigin,{...targetOrigin,snapshot:{...targetOrigin.snapshot,revision:99}}])).toBe(false)
+  expect(await db.readAccountListOrigin(accountId,source.id)).toBeUndefined()
+  expect(await db.cacheAccountListOrigins(accountId,[sourceOrigin,targetOrigin])).toBe(true)
+  const operationId=crypto.randomUUID(),saved=await makeSavedListIntent(sourceOrigin,operationId,'merge',{target:targetOrigin,choices:{}})
   const expected=await db.readLocalListMerge(accountId,source.id,target.id)
   await db.queueLocalListMerge(accountId,expected,new Map(),operationId,saved)
   await db.close()
