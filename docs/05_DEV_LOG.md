@@ -4,7 +4,7 @@
 
 ## 30.11 · Основа 4.1
 
-На [2af758f](https://github.com/MusicMeasurer/shopping-app/commit/2af758f2a4809cb87e6ab1bd0361347997b519a5) isolated SQL success: точный expected, пять режимов завершения, merge choices, план без эффектов. 4.1 открыта: квитанции/конфликты, контракты. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-expected-plan). Полигон 047.
+4.1 принята как закрытая основа на [b521ba0](https://github.com/MusicMeasurer/shopping-app/commit/b521ba060932c68fe22302ffbcf5009171542c4f): квитанции, конфликты, witness, GC и preflight, SQL/CI success. Далее 4.2; 048 не применена. [Итог](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final).
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
