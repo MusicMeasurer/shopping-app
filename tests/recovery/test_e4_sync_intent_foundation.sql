@@ -77,8 +77,9 @@ begin
  values(actor,evidence_op,old_marker,'{}','done',1,now()-interval '99 days');
  insert into shoppingapp_sync.intent(owner_id,operation_id,marker,payload,state,effects)
  values(actor,active_op,active_marker,'{}','partial',1);
- insert into shoppingapp_sync.object_result(owner_id,operation_id,item_id,base_version,final_version,outcome)
- values(actor,evidence_op,item,1,2,'deleted');
+ insert into shoppingapp_sync.object_result(owner_id,operation_id,item_id,list_id,base_version,final_version,outcome,base_snapshot,final_snapshot,provenance)
+ select actor,evidence_op,item,list_id,1,2,'deleted','{"version":1}','{"version":2,"deleted":true}','applied'
+ from shoppingapp_sync.origin where owner_id=actor and marker=old_marker;
  insert into shoppingapp_sync.evidence_dependency values(actor,active_op,evidence_op,item);
  perform shoppingapp_sync.collect();
  if not exists(select from shoppingapp_sync.object_result where owner_id=actor and operation_id=evidence_op)
