@@ -115,3 +115,8 @@ Merge: merge_choices map нормализованное имя → {keep_id,rena
 ### Продолжение 4.3 — зависимости и review-only
 
 На [dfc86cc](https://github.com/MusicMeasurer/shopping-app/commit/dfc86ccff0c8a19f72cf150b848f80980ce33834) обычные receipt chains сохраняются при подтверждении в mapping original marker; pending projection immutable, first dispatch после actual dependency receipts и exact local projection, server independently proves item_effect. Missing-origin mapped list/merge сохраняется как reviewOnly без server key, read-only comparison и explicit unsent discard; claimed unknown не освобождается. UI новой confirmation/new nonce, draft route, late ordinary edit/delete/type, claimed unknown/expired, capture/active integration, old-client fence и end-to-end 048 остаются открытыми. [Испытания](TEST_RESULTS.md#sync-ui-43-dependency-review).
+
+
+### Продолжение 4.3 — поздние операции и claimed review
+
+На [7d15cd4](https://github.com/MusicMeasurer/shopping-app/commit/7d15cd4b8d0e5692c0c59b1eb33ad82fde99036d) candidate typed removal evidence, optional late item reject path and explicit independent purchase recovery, late metadata retained without resend, claimed unknown/expired comparison read-only. Unknown не ноль эффектов; absent expired marker rejects cancel, irreversible server fence + explicit local reconciliation before new ID remains open. Late list/add restore and unknown/moved resolution, active UI, capture, draft, old-client fence and actual 048 acceptance open. [Испытания](TEST_RESULTS.md#sync-ui-43-late-review).
