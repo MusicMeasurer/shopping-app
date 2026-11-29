@@ -4,7 +4,7 @@
 
 ## 30.11 · Основа 4.1
 
-На [87717dc](https://github.com/MusicMeasurer/shopping-app/commit/87717dcfddf0650583387dca6b665bca74fbde67) isolated SQL success: доказательства товарных изменений, зависимости/GC; прежние gate/снимки/ID сохранены. 4.1 открыта: scope/payload, результаты, контракты. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-item-evidence). Полигон 047.
+На [a88269f](https://github.com/MusicMeasurer/shopping-app/commit/a88269fa0bdfb1a5c8c0739b497591432239c1de) isolated SQL success: scope/mode, оба маркера, пакетная реконструкция и GC. 4.1 открыта: ожидаемые результаты, квитанции/конфликты, контракты. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-scoped-projection). Полигон 047.
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
