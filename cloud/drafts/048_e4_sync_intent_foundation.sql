@@ -89,6 +89,9 @@ declare
  policy shoppingapp_sync.retention;
  body jsonb;
 begin
+ if current_setting('transaction_isolation') <> 'read committed' then
+   raise exception 'Operation requires READ COMMITTED' using errcode='0A000';
+ end if;
  if actor is null then raise exception 'Account unavailable' using errcode='42501'; end if;
  perform pg_advisory_xact_lock_shared(shoppingapp_deletion.lock_key(actor));
  if not shoppingapp_deletion.account_is_active() or not exists(select from auth.users where id=actor) then
@@ -121,6 +124,19 @@ returns uuid language sql immutable strict parallel safe set search_path='' as $
    p_marker::text||':'||p_nonce::text,'UTF8')),'hex'),32)::uuid
 $$;
 
+-- Preserve both old and new expiration boundaries at a policy change, even
+-- between daily GC runs. Extending retention cannot revive an expired origin.
+create function shoppingapp_sync.enforce_boundary() returns trigger
+language plpgsql set search_path='' as $$
+begin
+ new.complete_since := greatest(old.complete_since,new.complete_since,
+   clock_timestamp()-make_interval(days=>least(old.days,new.days)));
+ return new;
+end;
+$$;
+create trigger sync_retention_monotonic before update on shoppingapp_sync.retention
+for each row execute function shoppingapp_sync.enforce_boundary();
+
 create function shoppingapp_sync.collect()
 returns void language plpgsql set search_path='' as $$
 declare boundary timestamptz;
@@ -147,6 +163,9 @@ declare
  source shoppingapp_sync.origin;
  prior shoppingapp_sync.intent;
 begin
+ if current_setting('transaction_isolation') <> 'read committed' then
+   raise exception 'Operation requires READ COMMITTED' using errcode='0A000';
+ end if;
  if actor is null or p_operation is null or p_marker is null or jsonb_typeof(p_payload) is distinct from 'object' then
    raise exception 'Invalid operation' using errcode='22023';
  end if;

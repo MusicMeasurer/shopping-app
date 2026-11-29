@@ -35,6 +35,10 @@ begin
    if sqlerrm <> 'Immutable operation mismatch' then raise; end if;
  end;
  update shoppingapp_sync.origin set issued_at=now()-interval '91 days' where marker=origin_id;
+ update shoppingapp_sync.retention set days=180 where singleton;
+ if not exists (select from shoppingapp_sync.retention where complete_since >= now()-interval '90 days') then
+   raise exception 'Retention extension moved the boundary backwards';
+ end if;
  update shoppingapp_sync.intent set terminal_at=now()-interval '91 days' where operation_id=op;
  perform shoppingapp_sync.collect();
  if exists(select from shoppingapp_sync.origin where marker=origin_id) then raise exception 'Expired origin retained'; end if;
