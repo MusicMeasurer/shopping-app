@@ -167,3 +167,61 @@ it('does not apply an earlier full snapshot over a newly confirmed unrelated lis
   expect(await db.readAccountFeedLists(account)).toHaveLength(2)
   await db.close()
 })
+
+it('uses deferred events already received before the terminal receipt, without a second full snapshot',async()=>{
+  const {db,key,item,envelope}=await fixture('none_purchased')
+  const account=key.accountId,list=key.remoteListId
+  await db.applyAccountFeed(account,undefined,'1',[],true,()=>true)
+  const metadata={id:list,ownerId:account,name:'Groceries',kind:'permanent' as const,position:0,revision:3}
+  const changes=[{entity:'item' as const,listId:list,itemId:item.id,item:null},
+    {entity:'list' as const,listId:list,metadata}]
+  await db.applyAccountFeed(account,'1','3',changes,false,()=>true)
+  expect(await db.readAccountItems(account)).toEqual([item])
+  const base={name:item.name,version:1,purchased:true,quantity:null,unit:null}
+  const result={...envelope('done',1),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'deleted',provenance:'applied',base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}],
+    lists:[{list_id:list,base_revision:2,final_revision:3,outcome:'preserved',provenance:'applied',target_list_id:null,
+      final_snapshot:{available:true,deleted:false,revision:3,name:'Groceries',kind:'permanent',items:{}}}]}
+  const rpc=vi.fn().mockResolvedValueOnce({data:result,error:null})
+    .mockResolvedValueOnce({data:{head:'3',through:'3',events:[]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  await worker.advance(key)
+  expect(await worker.reconcile(key)).toBe(true)
+  expect(rpc.mock.calls.map(([method])=>method)).toEqual(['apply_e4_list_intent_v2','pull_e4_account_changes_v2'])
+  expect(await db.readAccountCompletionRequests(account)).toEqual([])
+  expect(await db.readAccountItems(account)).toEqual([])
+  expect(await db.readAccountFeedLists(account)).toMatchObject([{revision:3}])
+  await db.close()
+})
+it('recovers a new list through snapshot fallback when delta lacks terminal evidence, preserving independent later items',async()=>{
+  const {db,key,item,envelope}=await fixture('none_purchased')
+  const account=key.accountId,list=key.remoteListId,newList=crypto.randomUUID(),newItem=crypto.randomUUID()
+  const originalMetadata={id:list,ownerId:account,name:'Groceries',kind:'permanent' as const,position:0,revision:2}
+  const originalChanges=[{entity:'list' as const,listId:list,metadata:originalMetadata},
+    {entity:'item' as const,listId:list,itemId:item.id,item:{...item,listId:list,version:1,createdAt:new Date(item.createdAt).toISOString()}}]
+  await db.applyAccountFeed(account,undefined,'10',originalChanges,true,()=>true)
+  const base={name:item.name,version:1,purchased:true,quantity:null,unit:null}
+  const result={...envelope('done',2),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'reconciled',provenance:'resolved',base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}],
+    lists:[{list_id:list,base_revision:2,final_revision:3,outcome:'reconciled',provenance:'resolved',target_list_id:null,
+      final_snapshot:{available:true,deleted:true,revision:3,name:'Groceries',kind:'permanent',items:{}}}],
+    decisions:[{decision_id:crypto.randomUUID(),conflict_id:crypto.randomUUID(),conflict_revision:1,
+      choice:'restore_list',details:{name:'Recovered'},new_list_id:newList,new_item_id:null,
+      result:{choice:'restore_list',new_list_id:newList}}]}
+  const rpc=vi.fn().mockResolvedValueOnce({data:result,error:null})
+    .mockResolvedValueOnce({data:{head:'10',through:'10',events:[]},error:null})
+    .mockResolvedValueOnce({data:{position:'20',lists:[{id:newList,owner_id:account,name:'Recovered later',kind:'oneoff',position:1,revision:2}],
+      items:[{id:newItem,list_id:newList,name:'New purchase',purchased:false,quantity:null,unit:null,version:1,created_at:new Date().toISOString()}]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  await worker.advance(key)
+  expect(await worker.reconcile(key)).toBe(true)
+  expect(rpc.mock.calls.map(([method])=>method)).toEqual(['apply_e4_list_intent_v2','pull_e4_account_changes_v2','snapshot_e4_account_changes'])
+  expect(await db.readAccountCompletionRequests(account)).toEqual([])
+  expect(await db.readAccountFeedPosition(account)).toBe('20')
+  expect(await db.readAccountFeedLists(account)).toMatchObject([{id:newList,name:'Recovered later'}])
+  expect(await db.readAccountItems(account)).toMatchObject([{id:newItem,listId:newList,name:'New purchase'}])
+  expect((await db.readAccountListMappings(account)).find(row=>row.remoteListId===list)?.metadata).toBeUndefined()
+  await db.close()
+})

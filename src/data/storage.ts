@@ -2435,22 +2435,31 @@ export function createStorage(name = 'shopping-app') {
             if(value.version===min&&final&&(value.name!==final.name||value.purchased!==final.purchased||
               (value.quantity??null)!==final.quantity||(value.unit??null)!==final.unit))invalid()
           }
+          const originalItems=new Set(receipt.objects.map(r=>String(r.item_id)))
+          for(const scope of Object.values(envelope))for(const id of Object.keys(scope.items))originalItems.add(id)
+          const newItems=new Set<string>(),newLists=new Set<string>()
+          const independentItem=async(id:string,listId:string)=>{
+            if(originalItems.has(id)||newItems.has(id))invalid()
+            newItems.add(id)
+            await assertItem(id,listId,0,false)
+          }
           for(const result of receipt.objects){
             const id=String(result.item_id),listId=String(result.list_id),final=result.final_snapshot as Record<string,unknown>
             if(final.version!==result.final_version||typeof final.deleted!=='boolean'||
               (result.outcome==='preserved')===final.deleted)invalid()
             await assertItem(id,listId,Number(result.final_version),final.deleted===true,final)
-            if(result.outcome==='moved')await assertItem(String(result.destination_item_id),String(result.destination_list_id),0,false)
+            if(result.outcome==='moved')await independentItem(String(result.destination_item_id),String(result.destination_list_id))
           }
           for(const decision of receipt.decisions){
             if(decision.new_list_id!==null){
               const id=String(decision.new_list_id)
-              if(busyLists.has(id)||editedLists.has(id))invalid()
+              if(terminalScopes.has(id)||newLists.has(id)||busyLists.has(id)||editedLists.has(id))invalid()
+              newLists.add(id)
               assertLiveList(id,0,false)
             }
             if(decision.new_item_id!==null){
               if(terminalScopes.size!==1)invalid()
-              await assertItem(String(decision.new_item_id),saved.identity.listId,0,false)
+              await independentItem(String(decision.new_item_id),saved.identity.listId)
             }
           }
         }
