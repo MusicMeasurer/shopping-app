@@ -275,17 +275,22 @@ it('applies exact partial tombstones atomically, retaining disputed items and th
     archive_id:crypto.randomUUID(),archive_ordinal:0,destination_list_id:null,destination_item_id:null}
   const receipt={operationId:saved.identity.operationId,state:'partial' as const,effects:1,terminalAt:null,
     objects:[result],lists:[],conflicts:[],decisions:[]}
-  await expect(db.transitionListIntent(key,1,{kind:'record',source:'apply',receipt:{...receipt,objects:[{
+  const archives=[{ownerId:accountId,snapshot:{id:result.archive_id,sourceListId:remoteListId,sourceListName:'Groceries',
+    operationId:saved.identity.operationId,completedAt:new Date().toISOString(),items:[{ordinal:0,name:'Milk',quantity:null,unit:null}]},
+    sources:[{ordinal:0,itemId:milk.id}]}]
+  await expect(db.transitionListIntent(key,1,{kind:'record',source:'apply',receipt})).rejects.toThrow('Архивная квитанция')
+  await expect(db.transitionListIntent(key,1,{kind:'record',source:'apply',archives,receipt:{...receipt,objects:[{
     ...result,final_snapshot:{...result.final_snapshot,deleted:false}}]}})).rejects.toThrow('Unconfirmed receipt tombstone')
   expect(await db.readAccountItems(accountId)).toHaveLength(2)
   expect((await db.readAccountCompletionRequests(accountId))[0].v2?.generation).toBe(1)
-  expect(await db.transitionListIntent(key,1,{kind:'record',source:'apply',receipt})).toMatchObject({kind:'saved',state:{generation:2}})
+  expect(await db.transitionListIntent(key,1,{kind:'record',source:'apply',receipt,archives})).toMatchObject({kind:'saved',state:{generation:2}})
   await db.close()
   const again=createStorage(name)
   expect(await again.readAccountItems(accountId)).toEqual([tea])
   expect((await again.readAccountItemVersions(accountId)).find(v=>v.itemId===milk.id)?.version).toBe(2)
-  expect((await again.readLocalCompletionView(accountId)).snapshots?.[0].items.map(i=>i.name)).toEqual(['Tea'])
-  expect(await again.transitionListIntent(key,2,{kind:'record',source:'inspect',receipt})).toMatchObject({kind:'saved',state:{generation:3}})
+  expect((await again.readLocalCompletionView(accountId)).snapshots?.filter(x=>x.pending).flatMap(x=>x.items.map(i=>i.name))).toEqual(['Tea'])
+  expect(await again.readAccountArchive(accountId)).toEqual([archives[0].snapshot])
+  expect(await again.transitionListIntent(key,2,{kind:'record',source:'inspect',receipt,archives})).toMatchObject({kind:'saved',state:{generation:3}})
   await expect(again.transitionListIntent(key,3,{kind:'record',source:'inspect',receipt:{...receipt,objects:[]}})).rejects.toThrow()
   expect(await again.readAccountItems(accountId)).toEqual([tea])
   expect(await again.hasAccountSyncWork(accountId)).toBe(true)

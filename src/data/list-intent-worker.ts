@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Storage,ListIntentQueueKey } from './storage'
+import { fetchReceiptArchives } from './cloud-archive'
 import { createListIntentTransport,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
 
 type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'>
@@ -10,7 +11,7 @@ type Action='apply'|'cancel'|'resolve'
  * existing durable rows, never creates a replacement origin or queue.
  * A done receipt is NOT local domain reconciliation. The parent stays
  * durable and locked until a separate atomic reconciliation succeeds. */
-export function createListIntentWorker(storage:QueueStorage,client:Pick<SupabaseClient,'rpc'>,ownerId:string,isActive:()=>boolean){
+export function createListIntentWorker(storage:QueueStorage,client:Pick<SupabaseClient,'rpc'|'from'>,ownerId:string,isActive:()=>boolean){
   const transport=createListIntentTransport(client,ownerId,isActive)
   function assertActive(key:ListIntentQueueKey){
     if(key.accountId!==ownerId||!isActive())throw new Error('Аккаунт изменился')
@@ -39,7 +40,9 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       command.action==='cancel'?await transport.cancel(queued.saved):
       await transport.apply(queued.saved)
     assertActive(key)
-    const result=await storage.transitionListIntent(key,queued.generation,{kind:'record',receipt,source:command.action})
+    const archives=await fetchReceiptArchives(client,receipt,ownerId,isActive)
+    assertActive(key)
+    const result=await storage.transitionListIntent(key,queued.generation,{kind:'record',receipt,source:command.action,archives})
     assertActive(key)
     return result
   }
@@ -51,7 +54,9 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
     if(state.receipt?.state==='done'||state.receipt?.state==='cancelled')return {kind:'saved',state}
     const receipt=await transport.inspect(state.saved)
     assertActive(key)
-    const result=await storage.transitionListIntent(key,state.generation,{kind:'record',receipt,source:'inspect'})
+    const archives=await fetchReceiptArchives(client,receipt,ownerId,isActive)
+    assertActive(key)
+    const result=await storage.transitionListIntent(key,state.generation,{kind:'record',receipt,source:'inspect',archives})
     assertActive(key)
     return result
   }

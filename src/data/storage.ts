@@ -9,7 +9,7 @@ import { hasItemName, itemNameKey, matchingNamePair, sameItemSnapshot } from '..
 import { ItemSaveError } from './item-save-error'
 import { lists as defaultLists, type Item } from '../domain/shopping'
 import { ListMergeConflict, planListMerge, sameMergeSnapshot, type ListMergeSnapshot, type MergeChoice } from '../domain/list-merge'
-import type { CloudArchiveCompletion } from './cloud-archive'
+import { verifyReceiptArchives,mergeVerifiedArchive,type CloudArchiveCompletion,type ReceiptArchiveProof } from './cloud-archive'
 import type { CloudListChange } from './e4-cloud-list-operations'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { CompletionMode } from './cloud-completion-rpc'
@@ -125,7 +125,7 @@ export type ListIntentQueueKey = Readonly<{
 }>
 export type ListIntentQueueTransition =
   | {kind:'stage';action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}
-  | {kind:'record';receipt:ListIntentReceipt;source:'inspect'|'apply'|'cancel'|'resolve'}
+  | {kind:'record';receipt:ListIntentReceipt;source:'inspect'|'apply'|'cancel'|'resolve';archives?:readonly ReceiptArchiveProof[]}
   | {kind:'cancel-unsent'}
 
 function intentSnapshotMatches(saved:SavedListIntent,scope:'source'|'target',metadata:ListMetadata|undefined,
@@ -277,7 +277,7 @@ interface ShoppingDB extends DBSchema {
   pendingOperations: { key: string; value: PendingItemOperation }
   accountOperations: { key: string; value: ScopedOperation; indexes: { byAccount: string } }
   accountDraftLists: { key: string; value: ScopedDraftList; indexes: { byAccount: string } }
-  accountArchiveCache: { key: string; value: { accountId: string; snapshots: CloudArchiveCompletion[]; awaitingRefresh?: string[] } }
+  accountArchiveCache: { key: string; value: { accountId: string; snapshots: CloudArchiveCompletion[]; awaitingRefresh?: string[]; verifiedReceiptIds?: string[] } }
   accountCompletionRequests: { key: string; value: ScopedCompletionRequest; indexes: { byAccount: string } }
   accountCompletions: { key: string; value: ScopedCompletionIntent; indexes: { byAccount: string } }
   accountListMappings: { key: string; value: ScopedListMapping; indexes: { byAccount: string } }
@@ -1032,7 +1032,7 @@ export function createStorage(name = 'shopping-app') {
             const cache = tx.objectStore('accountArchiveCache')
             const existing = await cache.get(batch.accountId)
             const ids = new Set(confirmedArchive.map(row => row.id))
-            await cache.put({ accountId: batch.accountId, awaitingRefresh: [...new Set([...(existing?.awaitingRefresh ?? []), ...ids])],
+            await cache.put({ ...existing,accountId: batch.accountId, awaitingRefresh: [...new Set([...(existing?.awaitingRefresh ?? []), ...ids])],
               snapshots: [...confirmedArchive, ...(existing?.snapshots.filter(row => !ids.has(row.id)) ?? [])] })
           }
           for (const { id, name, kind, position, symbol } of mappings) {
@@ -1649,9 +1649,12 @@ export function createStorage(name = 'shopping-app') {
         const existing = await store.get(accountId)
         const incoming = new Set(snapshots.map(row => row.id))
         const awaitingRefresh = existing?.awaitingRefresh?.filter(id => !incoming.has(id)) ?? []
-        const retained = new Set(awaitingRefresh)
-        saved = [...snapshots, ...(existing?.snapshots.filter(row => retained.has(row.id)) ?? [])]
-        await store.put({ accountId, awaitingRefresh, snapshots: saved })
+        const verified=new Set(existing?.verifiedReceiptIds??[])
+        const retained = new Set([...awaitingRefresh,...verified])
+        const oldById=new Map(existing?.snapshots.map(row=>[row.id,row])??[])
+        saved = [...snapshots.map(row=>verified.has(row.id)&&oldById.has(row.id)?mergeVerifiedArchive(oldById.get(row.id)!,row):row),
+          ...(existing?.snapshots.filter(row => retained.has(row.id)&&!incoming.has(row.id)) ?? [])]
+        await store.put({ accountId, awaitingRefresh, snapshots: saved,verifiedReceiptIds:[...verified] })
       }
       await tx.done
       return saved
@@ -1969,7 +1972,7 @@ export function createStorage(name = 'shopping-app') {
     async transitionListIntent(key:ListIntentQueueKey,generation:number,transition:ListIntentQueueTransition):
       Promise<{kind:'saved';state:ListIntentQueueState}|{kind:'cancelled'}|{kind:'stale'}>{
       const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountListMappings',
-        'accountItems','accountItemVersions','accountOperations','accountSyncEvents'],'readwrite')
+        'accountItems','accountItemVersions','accountOperations','accountSyncEvents','accountArchiveCache'],'readwrite')
       try{
         if(await tx.objectStore('accountDeletions').get(key.accountId))throw new Error('Account data was deleted')
         const requests=tx.objectStore('accountCompletionRequests'), mappings=tx.objectStore('accountListMappings')
@@ -1996,6 +1999,21 @@ export function createStorage(name = 'shopping-app') {
         // Partial results keep the parent locked. Never reconstruct active
         // purchases or archive rows from a historical operation snapshot.
         // Merge needs an atomic two-list snapshot and is reconciled separately.
+        if(transition.kind==='record'&&transition.receipt.state!=='unknown'&&next.receipt){
+          const confirmed=verifyReceiptArchives(next.receipt,key.accountId,transition.archives??[])
+          if(confirmed.length){
+            const cache=tx.objectStore('accountArchiveCache'),old=await cache.get(key.accountId)
+            const rows=new Map(old?.snapshots.map(row=>[row.id,row])??[])
+            const verified=new Set(old?.verifiedReceiptIds??[])
+            for(const row of confirmed){
+              const previous=rows.get(row.id)
+              rows.set(row.id,previous&&verified.has(row.id)?mergeVerifiedArchive(previous,row):row)
+              verified.add(row.id)
+            }
+            await cache.put({accountId:key.accountId,snapshots:[...rows.values()].sort((a,b)=>Date.parse(b.completedAt)-Date.parse(a.completedAt)),
+              awaitingRefresh:old?.awaitingRefresh?.filter(id=>!verified.has(id)),verifiedReceiptIds:[...verified]})
+          }
+        }
         if(request&&transition.kind==='record'&&transition.receipt.state!=='unknown'&&next.receipt){
           const bound=await mappings.get(accountKey(key.accountId,key.localListId))
           if(!bound||bound.remoteListId!==key.remoteListId)throw new Error('List mapping changed')
@@ -2108,7 +2126,7 @@ export function createStorage(name = 'shopping-app') {
             const snapshot = completionArchive(request, result.archiveId)
             const snapshots = cache?.snapshots ?? []
             if (snapshot && !snapshots.some(row => row.id === snapshot.id))
-              await archive.put({ accountId: intent.accountId, snapshots: [snapshot, ...snapshots],
+              await archive.put({ ...cache,accountId: intent.accountId, snapshots: [snapshot, ...snapshots],
                 awaitingRefresh: [...(cache?.awaitingRefresh ?? []), snapshot.id] })
           }
           await requests.delete(requestKey)

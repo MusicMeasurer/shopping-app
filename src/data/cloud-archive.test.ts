@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { fetchCloudArchive } from './cloud-archive'
+import { fetchCloudArchive, fetchReceiptArchives, mergeVerifiedArchive } from './cloud-archive'
+import type { ListIntentReceipt } from './list-intent-origin'
 
 function fakeClient(completions: unknown[] | null, items: unknown[] | null, errorAt?: 'completions' | 'items') {
   function builder(data: unknown[] | null, error: Error | null) {
-    const query = { select: vi.fn(), in: vi.fn(), order: vi.fn(), range: vi.fn().mockResolvedValue({ data, error }) }
+    const query = { select: vi.fn(), in: vi.fn(), eq:vi.fn(), order: vi.fn(), range: vi.fn().mockResolvedValue({ data, error }) }
     query.select.mockReturnValue(query)
     query.in.mockReturnValue(query)
+    query.eq.mockReturnValue(query)
     query.order.mockReturnValue(query)
     return query
   }
@@ -44,4 +46,28 @@ describe('cloud archive read adapter', () => {
     const { client } = fakeClient([{ id: 'a' }], null, 'items')
     await expect(fetchCloudArchive(client)).rejects.toThrow('Не удалось загрузить позиции')
   })
+})
+
+it('reads only receipt-referenced archive IDs and rejects missing or changed immutable positions',async()=>{
+  const uid=()=>crypto.randomUUID(),ownerId=uid(),list=uid(),archive=uid(),item=uid(),operationId=uid()
+  const completedAt='2026-11-29T22:00:00Z'
+  const completion={id:archive,owner_id:ownerId,source_list_id:list,source_list_name:'Groceries',completed_at:completedAt,operation_id:operationId}
+  const row={completion_id:archive,ordinal:0,source_item_id:item,name:'Milk',quantity:'2.000',unit:'l'}
+  const receipt:ListIntentReceipt={operationId,state:'partial',effects:1,terminalAt:null,
+    objects:[{outcome:'archived',archive_id:archive,archive_ordinal:0,item_id:item,list_id:list,
+      final_snapshot:{name:'Milk',quantity:2,unit:'l'}}],lists:[],conflicts:[],decisions:[]}
+  const {client,first,second}=fakeClient([completion],[row])
+  const [proof]=await fetchReceiptArchives(client,receipt,ownerId,()=>true)
+  expect(first.eq).toHaveBeenCalledWith('owner_id',ownerId)
+  expect(first.in).toHaveBeenCalledWith('id',[archive])
+  expect(second.in).toHaveBeenCalledWith('completion_id',[archive])
+  expect(proof.snapshot.items).toEqual([{ordinal:0,name:'Milk',quantity:2,unit:'l'}])
+  expect(mergeVerifiedArchive(proof.snapshot,{...proof.snapshot,items:[]})).toEqual(proof.snapshot)
+  expect(()=>mergeVerifiedArchive(proof.snapshot,{...proof.snapshot,items:[{...proof.snapshot.items[0],name:'Changed'}]})).toThrow()
+  for(const rows of [[],[{...row,source_item_id:uid()}],[{...row,name:'Changed'}],[row,row]]){
+    const c=fakeClient([completion],rows)
+    await expect(fetchReceiptArchives(c.client,receipt,ownerId,()=>true)).rejects.toThrow()
+  }
+  const foreign=fakeClient([{...completion,owner_id:uid()}],[row])
+  await expect(fetchReceiptArchives(foreign.client,receipt,ownerId,()=>true)).rejects.toThrow()
 })
