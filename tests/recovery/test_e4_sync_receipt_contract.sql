@@ -34,7 +34,7 @@ declare
 begin
  if has_function_privilege('authenticated','public.inspect_e4_list_receipt_v2(uuid,uuid,uuid)','execute')
  or has_function_privilege('anon','public.inspect_e4_list_receipt_v2(uuid,uuid,uuid)','execute')
- or has_function_privilege('service_role','shoppingapp_sync.begin_decision(uuid,uuid,uuid,uuid,bigint,uuid,text)','execute')
+ or has_function_privilege('service_role','shoppingapp_sync.begin_decision(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb)','execute')
  or has_table_privilege('authenticated','shoppingapp_sync.object_result','insert')
  then raise exception 'Receipt contract exposed before cutover'; end if;
  set local role authenticated;
@@ -47,7 +47,7 @@ begin
  expected:=jsonb_build_object('source',jsonb_build_object('name','Receipt source','kind','permanent','items',
  jsonb_build_object(i::text,jsonb_build_object('version',1,'name','Milk','purchased',true,'quantity',null,'unit',null),
  j::text,jsonb_build_object('version',1,'name','Bread','purchased',false,'quantity',null,'unit',null))));
- payload:=jsonb_build_object('nonce',n,'mode','archive_purchased','source',jsonb_build_object('list_id',l,'marker',marker),
+ payload:=jsonb_build_object('nonce',n,'mode','all_purchased','source',jsonb_build_object('list_id',l,'marker',marker),
  'expected',expected,'item_dependencies','{}'::jsonb);
  payload2:=payload||jsonb_build_object('nonce',n2);
  perform shoppingapp_sync.prepare_list_intent(marker,op,payload);
@@ -133,6 +133,12 @@ begin
  receipt:=public.inspect_e4_list_receipt_v2(marker,shoppingapp_sync.operation_key(auth.uid(),marker,n),n);
  if receipt->>'state'<>'unknown' or receipt ? 'objects' then raise exception 'Foreign receipt disclosed'; end if;
  perform set_config('request.jwt.claim.sub',actor::text,true);
+ -- An immutable choice also binds any explicit custom parameters.
+ begin
+   perform shoppingapp_sync.begin_decision(marker,op,n,newer.conflict_id,2,decision_nonce,'preserve','{"changed":true}');
+   raise exception 'Changed decision details accepted' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
  -- Explicit preserve is confirmed through a receipt before closing the
  -- conflict; terminal parent replay cannot acquire additional effects.
  perform shoppingapp_sync.record_object_result(marker,op,n,l,j,'preserved',null,null,null);
@@ -142,6 +148,13 @@ begin
  then raise exception 'Decision receipt replay failed'; end if;
  if (shoppingapp_sync.finish_list_intent(marker,op,n)).state is distinct from 'done'
  then raise exception 'Complete parent not finalized'; end if;
+ -- A prepared operation cannot leave its ephemeral pre-write witness at commit.
+ begin
+   set constraints shoppingapp_sync.sync_execution_release immediate;
+   raise exception 'Unreleased witness accepted' using errcode='XX000';
+ exception when object_not_in_prerequisite_state then null;
+ end;
+ perform shoppingapp_sync.release_execution(shoppingapp_sync.lock_existing_intent(marker,op2,n2));
 end;
 $$;
 rollback;
@@ -192,6 +205,7 @@ begin
  or (shoppingapp_sync.begin_decision(origin_id,op,n,c.conflict_id,c.revision,decision_nonce,'restore_list')).new_list_id is distinct from new_id
  or (select effects from shoppingapp_sync.intent where owner_id=actor and operation_id=op)<>1
  then raise exception 'Recovery receipt replay failed'; end if;
+ perform shoppingapp_sync.release_execution(shoppingapp_sync.lock_existing_intent(origin_id,op,n));
 end;
 $$;
 rollback;

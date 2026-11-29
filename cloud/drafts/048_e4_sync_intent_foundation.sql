@@ -126,6 +126,7 @@ create table shoppingapp_sync.list_result (
  outcome text not null check(outcome in ('preserved','deleted','merged')),
  target_list_id uuid,
  final_snapshot jsonb not null check(jsonb_typeof(final_snapshot)='object'),
+ provenance text not null default 'applied' check(provenance in ('applied','equivalent','resolved')),
  primary key(owner_id,operation_id,list_id),
  foreign key(owner_id,operation_id) references shoppingapp_sync.intent on delete cascade,
  check ((outcome='merged')=(target_list_id is not null)),
@@ -133,6 +134,30 @@ create table shoppingapp_sync.list_result (
 );
 -- One current version per disputed object; list-level disputes use the
 -- list ID itself with subject_kind=list. Conflict IDs remain stable.
+create table shoppingapp_sync.list_evidence_dependency (
+ owner_id uuid not null,
+ operation_id uuid not null,
+ evidence_operation_id uuid not null,
+ list_id uuid not null,
+ primary key(owner_id,operation_id,evidence_operation_id,list_id),
+ foreign key(owner_id,operation_id) references shoppingapp_sync.intent on delete cascade,
+ foreign key(owner_id,evidence_operation_id,list_id) references shoppingapp_sync.list_result deferrable initially deferred
+);
+create index sync_list_evidence_lookup on shoppingapp_sync.list_evidence_dependency(owner_id,evidence_operation_id,list_id);
+alter table shoppingapp_sync.list_evidence_dependency enable row level security;
+
+-- A private before-write witness exists only within an executing transaction.
+-- A deferred constraint prevents a caller from accidentally committing it.
+create table shoppingapp_sync.execution_context (
+ owner_id uuid not null,
+ operation_id uuid not null,
+ transaction_id bigint not null,
+ decision_id uuid,
+ observed jsonb not null check(jsonb_typeof(observed)='object'),
+ primary key(owner_id,operation_id),
+ foreign key(owner_id,operation_id) references shoppingapp_sync.intent on delete cascade
+);
+alter table shoppingapp_sync.execution_context enable row level security;
 create table shoppingapp_sync.conflict (
  owner_id uuid not null,
  operation_id uuid not null,
@@ -157,6 +182,7 @@ create table shoppingapp_sync.decision (
  conflict_id uuid not null,
  conflict_revision bigint not null check(conflict_revision>0),
  choice text not null,
+ details jsonb not null default '{}'::jsonb check(jsonb_typeof(details)='object'),
  new_list_id uuid,
  result jsonb,
  primary key(owner_id,operation_id,decision_id),
@@ -242,6 +268,8 @@ begin
  select * into locked_list from public.shopping_lists
  where owner_id=actor and id=p_list and deleted_at is null for update;
  if not found then raise exception 'List unavailable' using errcode='42501'; end if;
+ if exists(select from public.list_members where list_id=p_list and user_id<>actor)
+ then raise exception 'Personal lists required' using errcode='42501'; end if;
  select jsonb_build_object('kind',locked_list.kind,'name',locked_list.name,'revision',locked_list.revision,
   'items',coalesce(jsonb_agg(jsonb_build_object('id',i.id,'version',i.version,'name',i.name,
      'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit,'created_at',i.created_at) order by i.id),'[]'::jsonb))
@@ -289,7 +317,9 @@ begin
  and not exists(select from shoppingapp_sync.evidence_dependency d
    where (d.owner_id,d.evidence_operation_id)=(i.owner_id,i.operation_id))
  and not exists(select from shoppingapp_sync.conflict c
-   where (c.owner_id,c.operation_id)=(i.owner_id,i.operation_id));
+   where (c.owner_id,c.operation_id)=(i.owner_id,i.operation_id))
+ and not exists(select from shoppingapp_sync.list_evidence_dependency d
+   where (d.owner_id,d.evidence_operation_id)=(i.owner_id,i.operation_id));
  delete from shoppingapp_sync.origin o where o.issued_at<boundary and not exists
    (select from shoppingapp_sync.intent i where (i.owner_id,i.marker)=(o.owner_id,o.marker))
  and not exists(select from shoppingapp_sync.intent_target t where (t.owner_id,t.marker)=(o.owner_id,o.marker));
@@ -352,6 +382,8 @@ begin
    delete from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id;
    delete from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=prior.operation_id and result is null;
    delete from shoppingapp_sync.evidence_dependency where owner_id=prior.owner_id and operation_id=prior.operation_id;
+   delete from shoppingapp_sync.list_evidence_dependency where owner_id=prior.owner_id and operation_id=prior.operation_id;
+   delete from shoppingapp_sync.execution_context where owner_id=prior.owner_id and operation_id=prior.operation_id;
    delete from shoppingapp_sync.item_effect_dependency where owner_id=prior.owner_id and operation_id=prior.operation_id;
  end if;
  return prior;
@@ -900,6 +932,8 @@ begin
  else
    plan := shoppingapp_sync.plan_completion(p_payload->>'mode',prepared->'source');
  end if;
+ perform shoppingapp_sync.capture_execution(
+   shoppingapp_sync.lock_existing_intent(p_marker,p_operation,(p_payload->>'nonce')::uuid),null);
  return prepared||jsonb_build_object('plan',plan);
 end;
 $$;
@@ -983,6 +1017,61 @@ begin
 end;
 $$;
 
+-- Lock scope once and capture actual pre-write state. No refresh of an
+-- existing context in the same transaction for the same decision.
+create function shoppingapp_sync.capture_execution(prior shoppingapp_sync.intent,p_decision uuid)
+returns void language plpgsql set search_path='' as $$
+declare previous shoppingapp_sync.execution_context;
+begin
+ if prior.terminal_at is not null then raise exception 'Terminal intent cannot acquire effects' using errcode='55000'; end if;
+ select * into previous from shoppingapp_sync.execution_context where owner_id=prior.owner_id and operation_id=prior.operation_id;
+ if found and previous.transaction_id=txid_current() and previous.decision_id is not distinct from p_decision then return; end if;
+ insert into shoppingapp_sync.execution_context(owner_id,operation_id,transaction_id,decision_id,observed)
+ values(prior.owner_id,prior.operation_id,txid_current(),p_decision,shoppingapp_sync.observe_scope(prior))
+ on conflict(owner_id,operation_id) do update set transaction_id=excluded.transaction_id,
+ decision_id=excluded.decision_id,observed=excluded.observed;
+end;
+$$;
+
+create function shoppingapp_sync.require_execution(prior shoppingapp_sync.intent)
+returns shoppingapp_sync.execution_context language plpgsql set search_path='' as $$
+declare witness shoppingapp_sync.execution_context;
+begin
+ select * into witness from shoppingapp_sync.execution_context where owner_id=prior.owner_id and operation_id=prior.operation_id
+ and transaction_id=txid_current();
+ if not found then raise exception 'Current execution witness required' using errcode='55000'; end if;
+ return witness;
+end;
+$$;
+
+create function shoppingapp_sync.release_execution(prior shoppingapp_sync.intent)
+returns void language sql set search_path='' as $$
+ delete from shoppingapp_sync.execution_context where owner_id=prior.owner_id and operation_id=prior.operation_id
+ and transaction_id=txid_current()
+$$;
+
+create function shoppingapp_sync.ensure_execution_released() returns trigger
+language plpgsql set search_path='' as $$
+begin
+ if exists(select from shoppingapp_sync.execution_context where owner_id=new.owner_id and operation_id=new.operation_id)
+ then raise exception 'Execution context must be released before commit' using errcode='55000'; end if;
+ return null;
+end;
+$$;
+create constraint trigger sync_execution_release after insert or update on shoppingapp_sync.execution_context
+deferrable initially deferred for each row execute function shoppingapp_sync.ensure_execution_released();
+
+-- The list locks acquired by capture_execution remain held. Reading one
+-- item does not reconstruct the entire scope again for every batch item.
+create function shoppingapp_sync.read_locked_item(prior shoppingapp_sync.intent,p_list uuid,p_item uuid)
+returns jsonb language sql stable set search_path='' as $
+ select jsonb_build_object('version',i.version,'name',i.name,'purchased',i.purchased,
+ 'quantity',i.quantity,'unit',i.unit,'deleted',i.deleted_at is not null)
+ from public.shopping_items i join public.shopping_lists l on l.id=i.list_id
+ where i.id=p_item and i.list_id=p_list and l.owner_id=prior.owner_id
+$;
+
+
 -- Internal result insertion: caller is the trusted domain writer in the
 -- SAME transaction as archive/tombstone/feed. Values are checked against
 -- the immutable original expected snapshot and actual server rows. This
@@ -993,7 +1082,8 @@ returns shoppingapp_sync.object_result language plpgsql set search_path='' as $$
 declare
  prior shoppingapp_sync.intent;
  saved shoppingapp_sync.object_result;
- live jsonb;
+ witness shoppingapp_sync.execution_context;
+ before_item jsonb;
  base jsonb;
  actual jsonb;
  target_list uuid;
@@ -1014,16 +1104,20 @@ begin
                  when prior.payload->'target'->>'list_id'=p_list::text then 'target' end;
  base:=prior.payload->'expected'->scope_key->'items'->(p_item::text);
  if base is null then raise exception 'Object outside expected scope' using errcode='42501'; end if;
- live:=shoppingapp_sync.observe_scope(prior);
- actual:=live->(p_list::text)->'items'->(p_item::text);
- if actual is null or (actual->>'version')::bigint < (base->>'version')::bigint
+ witness:=shoppingapp_sync.require_execution(prior);
+ before_item:=witness.observed->(p_list::text)->'items'->(p_item::text);
+ actual:=shoppingapp_sync.read_locked_item(prior,p_list,p_item);
+ if actual is null or before_item is null or (actual->>'version')::bigint < (base->>'version')::bigint
  then raise exception 'Object result not confirmed' using errcode='55000'; end if;
  if p_outcome in ('archived','deleted','moved') then
-   if actual->>'deleted' is distinct from 'true'
-   or (actual->>'version')::bigint <= (base->>'version')::bigint
+   if actual->>'deleted' is distinct from 'true' or before_item->>'deleted' is distinct from 'false'
+   or (actual->>'version')::bigint is distinct from (before_item->>'version')::bigint+1
+   or (actual-array['deleted','version']) is distinct from (before_item-array['deleted','version'])
    then raise exception 'Object removal not confirmed' using errcode='55000'; end if;
  elsif p_outcome='preserved' then
-   if actual->>'deleted' is distinct from 'false' then raise exception 'Object preservation not confirmed' using errcode='55000'; end if;
+   if actual->>'deleted' is distinct from 'false' or before_item->>'deleted' is distinct from 'false'
+   or ((actual is distinct from before_item) and (actual->>'version')::bigint is distinct from (before_item->>'version')::bigint+1)
+   then raise exception 'Object preservation not confirmed' using errcode='55000'; end if;
  else raise exception 'Invalid object outcome' using errcode='22023'; end if;
  if p_outcome='archived' then
    if not exists(select from public.e4_archive_completions c join public.e4_archive_items i on i.completion_id=c.id
@@ -1035,17 +1129,18 @@ begin
  elsif p_archive is not null or p_ordinal is not null then raise exception 'Unexpected archive reference' using errcode='22023'; end if;
  if p_outcome='moved' then
    target_list:=(prior.payload->'target'->>'list_id')::uuid;
-   destination:=live->(target_list::text)->'items'->(p_destination::text);
+   destination:=shoppingapp_sync.read_locked_item(prior,target_list,p_destination);
    if scope_key<>'source' or destination is null or destination->>'deleted' is distinct from 'false'
+   or witness.observed->(target_list::text)->'items' ? p_destination::text
    or p_destination=p_item then raise exception 'Destination not confirmed' using errcode='55000'; end if;
  elsif p_destination is not null then raise exception 'Unexpected destination' using errcode='22023'; end if;
  insert into shoppingapp_sync.object_result(owner_id,operation_id,item_id,list_id,base_version,final_version,outcome,
   base_snapshot,final_snapshot,provenance,archive_id,archive_ordinal,destination_list_id,destination_item_id)
  values(prior.owner_id,p_operation,p_item,p_list,(base->>'version')::bigint,(actual->>'version')::bigint,p_outcome,
-   base,actual,'applied',p_archive,p_ordinal,target_list,p_destination) returning * into saved;
+   base,actual,case when witness.decision_id is null then 'applied' else 'resolved' end,p_archive,p_ordinal,target_list,p_destination) returning * into saved;
  -- Confirmed destructive outcomes count even if the remaining steps conflict.
- update shoppingapp_sync.intent set effects=effects+case when p_outcome='preserved' then 0 else 1 end,
- state=case when effects+case when p_outcome='preserved' then 0 else 1 end>0 then 'partial' else state end
+ update shoppingapp_sync.intent set effects=effects+case when p_outcome='preserved' and actual=before_item then 0 else 1 end,
+ state=case when effects+case when p_outcome='preserved' and actual=before_item then 0 else 1 end>0 then 'partial' else state end
  where owner_id=prior.owner_id and operation_id=p_operation;
  return saved;
 end;
@@ -1088,7 +1183,9 @@ begin
    join public.e4_archive_items i on i.completion_id=c.id where c.id=evidence.archive_id
    and c.owner_id=prior.owner_id and i.ordinal=evidence.archive_ordinal and i.source_item_id=p_item)
  then raise exception 'Archive provenance unavailable' using errcode='55000'; end if;
- perform shoppingapp_sync.observe_scope(prior);
+ perform shoppingapp_sync.require_execution(prior);
+ if (shoppingapp_sync.read_locked_item(prior,p_list,p_item))->>'deleted' is distinct from 'true'
+ then raise exception 'Equivalent removal not confirmed' using errcode='55000'; end if;
  insert into shoppingapp_sync.object_result(owner_id,operation_id,item_id,list_id,base_version,final_version,outcome,
     base_snapshot,final_snapshot,provenance,archive_id,archive_ordinal)
  values(prior.owner_id,p_operation,p_item,p_list,(base->>'version')::bigint,evidence.final_version,evidence.outcome,
@@ -1110,6 +1207,8 @@ declare
  source shoppingapp_sync.origin;
  actual jsonb;
  live jsonb;
+ witness shoppingapp_sync.execution_context;
+ before_list jsonb;
 begin
  prior:=shoppingapp_sync.lock_existing_intent(p_marker,p_operation,p_nonce);
  select * into saved from shoppingapp_sync.list_result where owner_id=prior.owner_id and operation_id=p_operation and list_id=p_list;
@@ -1123,6 +1222,8 @@ begin
  and (o.marker=prior.marker or exists(select from shoppingapp_sync.intent_target t where t.owner_id=prior.owner_id
    and t.operation_id=p_operation and t.marker=o.marker));
  if not found then raise exception 'List outside expected scope' using errcode='42501'; end if;
+ witness:=shoppingapp_sync.require_execution(prior);
+ before_list:=witness.observed->(p_list::text);
  live:=shoppingapp_sync.observe_scope(prior);
  actual:=live->(p_list::text);
  if actual->>'available' is distinct from 'true' or p_outcome is null or p_outcome not in ('preserved','deleted','merged')
@@ -1132,15 +1233,65 @@ begin
    or live->(p_target::text)->>'deleted' is distinct from 'false'))
  or (p_outcome<>'merged' and p_target is not null)
  then raise exception 'List result not confirmed' using errcode='55000'; end if;
- if p_outcome<>'preserved' and (exists(select from jsonb_each(actual->'items') where value->>'deleted'='false')
-   or exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation))
- then raise exception 'List deletion has unresolved objects' using errcode='55000'; end if;
- insert into shoppingapp_sync.list_result(owner_id,operation_id,list_id,base_revision,final_revision,outcome,target_list_id,final_snapshot)
- values(prior.owner_id,p_operation,p_list,(source.snapshot->>'revision')::bigint,(actual->>'revision')::bigint,p_outcome,p_target,actual)
+ if p_outcome<>'preserved' and (before_list->>'available' is distinct from 'true'
+   or before_list->>'deleted' is distinct from 'false'
+   or (actual->>'revision')::bigint <= (before_list->>'revision')::bigint
+   or exists(select from jsonb_each(actual->'items') where value->>'deleted'='false')
+   or exists(select from shoppingapp_sync.conflict c where c.owner_id=prior.owner_id and c.operation_id=p_operation
+       and not exists(select from shoppingapp_sync.decision d where d.owner_id=c.owner_id and d.operation_id=c.operation_id
+          and d.conflict_id=c.conflict_id and d.decision_id=witness.decision_id and d.result is null)))
+ then raise exception 'List deletion has unresolved objects or no new effect' using errcode='55000'; end if;
+ insert into shoppingapp_sync.list_result(owner_id,operation_id,list_id,base_revision,final_revision,outcome,target_list_id,final_snapshot,provenance)
+ values(prior.owner_id,p_operation,p_list,(source.snapshot->>'revision')::bigint,(actual->>'revision')::bigint,p_outcome,p_target,actual,
+ case when witness.decision_id is null then 'applied' else 'resolved' end)
  returning * into saved;
  update shoppingapp_sync.intent set effects=effects+case when p_outcome='preserved' then 0 else 1 end,
  state=case when effects+case when p_outcome='preserved' then 0 else 1 end>0 then 'partial' else state end
  where owner_id=prior.owner_id and operation_id=p_operation;
+ return saved;
+end;
+$$;
+
+-- Reuse an explicit list outcome rather than describing an existing
+-- tombstone as a new effect. The 4.2 classifier must first account for
+-- every planned item and independently check the expected final list fate.
+create function shoppingapp_sync.reuse_list_result(p_marker uuid,p_operation uuid,p_nonce uuid,
+ p_list uuid,p_evidence uuid,p_outcome text,p_target uuid)
+returns shoppingapp_sync.list_result language plpgsql set search_path='' as $$
+declare prior shoppingapp_sync.intent; evidence shoppingapp_sync.list_result; saved shoppingapp_sync.list_result;
+ source shoppingapp_sync.origin; live jsonb;
+begin
+ prior:=shoppingapp_sync.lock_existing_intent(p_marker,p_operation,p_nonce);
+ select * into saved from shoppingapp_sync.list_result where owner_id=prior.owner_id and operation_id=p_operation and list_id=p_list;
+ if found then
+   if saved.outcome is distinct from p_outcome or saved.target_list_id is distinct from p_target
+   or saved.provenance<>'equivalent' or not exists(select from shoppingapp_sync.list_evidence_dependency
+      where owner_id=prior.owner_id and operation_id=p_operation and evidence_operation_id=p_evidence and list_id=p_list)
+   then raise exception 'Immutable list receipt mismatch' using errcode='55000'; end if;
+   return saved;
+ end if;
+ if prior.terminal_at is not null or p_evidence=p_operation or p_outcome is null or p_outcome not in ('deleted','merged')
+ then raise exception 'Invalid list evidence reuse' using errcode='55000'; end if;
+ perform shoppingapp_sync.require_execution(prior);
+ select o.* into source from shoppingapp_sync.origin o where o.owner_id=prior.owner_id and o.list_id=p_list
+ and (o.marker=prior.marker or exists(select from shoppingapp_sync.intent_target t where t.owner_id=prior.owner_id
+   and t.operation_id=p_operation and t.marker=o.marker));
+ if not found then raise exception 'List outside expected scope' using errcode='42501'; end if;
+ select * into evidence from shoppingapp_sync.list_result where owner_id=prior.owner_id and operation_id=p_evidence and list_id=p_list;
+ if not found or evidence.outcome is distinct from p_outcome or evidence.target_list_id is distinct from p_target
+ or evidence.final_revision<(source.snapshot->>'revision')::bigint
+ then raise exception 'Equivalent list outcome not proven' using errcode='55000'; end if;
+ live:=shoppingapp_sync.observe_scope(prior);
+ if live->(p_list::text)->>'deleted' is distinct from 'true'
+ or (live->(p_list::text)->>'revision')::bigint is distinct from evidence.final_revision
+ or (p_outcome='merged' and (prior.payload->>'mode'<>'merge' or p_target::text is distinct from prior.payload->'target'->>'list_id'
+   or live->(p_target::text)->>'deleted' is distinct from 'false'))
+ then raise exception 'Equivalent list outcome not current' using errcode='55000'; end if;
+ insert into shoppingapp_sync.list_result(owner_id,operation_id,list_id,base_revision,final_revision,outcome,target_list_id,final_snapshot,provenance)
+ values(prior.owner_id,p_operation,p_list,(source.snapshot->>'revision')::bigint,evidence.final_revision,p_outcome,p_target,evidence.final_snapshot,'equivalent')
+ returning * into saved;
+ insert into shoppingapp_sync.list_evidence_dependency values(prior.owner_id,p_operation,p_evidence,p_list);
+ update shoppingapp_sync.intent set effects=effects+1,state='partial' where owner_id=prior.owner_id and operation_id=p_operation;
  return saved;
 end;
 $$;
@@ -1207,7 +1358,7 @@ $$;
 -- caller must publish an updated conflict before asking for another choice.
 -- Reservation is not success, and no new list is created here.
 create function shoppingapp_sync.begin_decision(p_marker uuid,p_operation uuid,p_nonce uuid,
- p_conflict uuid,p_revision bigint,p_decision_nonce uuid,p_choice text)
+ p_conflict uuid,p_revision bigint,p_decision_nonce uuid,p_choice text,p_details jsonb default '{}'::jsonb)
 returns shoppingapp_sync.decision language plpgsql set search_path='' as $$
 declare
  prior shoppingapp_sync.intent;
@@ -1218,10 +1369,12 @@ declare
 begin
  prior:=shoppingapp_sync.lock_existing_intent(p_marker,p_operation,p_nonce);
  id_now:=shoppingapp_sync.decision_key(prior.owner_id,p_operation,p_conflict,p_revision,p_decision_nonce);
- if id_now is null or p_choice is null then raise exception 'Invalid decision identity' using errcode='22023'; end if;
+ if id_now is null or p_choice is null or jsonb_typeof(p_details) is distinct from 'object'
+ then raise exception 'Invalid decision identity' using errcode='22023'; end if;
  select * into saved from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=p_operation and decision_id=id_now;
  if found then
-   if saved.choice is distinct from p_choice then raise exception 'Immutable decision mismatch' using errcode='55000'; end if;
+   if saved.choice is distinct from p_choice or saved.details is distinct from p_details
+   then raise exception 'Immutable decision mismatch' using errcode='55000'; end if;
    if saved.result is not null then return saved; end if;
  end if;
  if prior.terminal_at is not null then raise exception 'Terminal intent cannot be resolved' using errcode='55000'; end if;
@@ -1236,10 +1389,11 @@ begin
  or live->(current_row.list_id::text)->>'deleted' is distinct from 'true')
  then raise exception 'Restoration requires confirmed deleted list' using errcode='55000'; end if;
  if saved.decision_id is null then
-   insert into shoppingapp_sync.decision(owner_id,operation_id,decision_id,conflict_id,conflict_revision,choice,new_list_id)
-   values(prior.owner_id,p_operation,id_now,p_conflict,p_revision,p_choice,case when p_choice='restore_list' then gen_random_uuid() end)
+   insert into shoppingapp_sync.decision(owner_id,operation_id,decision_id,conflict_id,conflict_revision,choice,details,new_list_id)
+   values(prior.owner_id,p_operation,id_now,p_conflict,p_revision,p_choice,p_details,case when p_choice='restore_list' then gen_random_uuid() end)
    returning * into saved;
  end if;
+ perform shoppingapp_sync.capture_execution(prior,saved.decision_id);
  return saved;
 end;
 $$;
@@ -1269,6 +1423,7 @@ begin
         and r.operation_id=p_operation and r.list_id=list_id_now and r.item_id=x.key::uuid))
    then raise exception 'Incomplete list receipt' using errcode='55000'; end if;
  end loop;
+ perform shoppingapp_sync.release_execution(prior);
  update shoppingapp_sync.intent set state='done',terminal_at=clock_timestamp()
  where owner_id=prior.owner_id and operation_id=p_operation returning * into prior;
  return prior;
@@ -1291,6 +1446,8 @@ begin
  if not found then raise exception 'Decision reservation unavailable' using errcode='55000'; end if;
  if saved.result is not null then return saved; end if;
  if prior.terminal_at is not null then raise exception 'Terminal intent cannot be resolved' using errcode='55000'; end if;
+ if (shoppingapp_sync.require_execution(prior)).decision_id is distinct from p_decision
+ then raise exception 'Current decision execution required' using errcode='55000'; end if;
  select * into current_row from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation
    and conflict_id=saved.conflict_id for update;
  if not found or current_row.revision<>saved.conflict_revision then
@@ -1305,9 +1462,13 @@ begin
  else
    -- An ordinary decision must have a matching object/list receipt.
    if current_row.subject_kind='item' and not exists(select from shoppingapp_sync.object_result
-     where owner_id=prior.owner_id and operation_id=p_operation and item_id=current_row.subject_id and list_id=current_row.list_id)
+     where owner_id=prior.owner_id and operation_id=p_operation and item_id=current_row.subject_id and list_id=current_row.list_id
+      and (saved.choice not in ('preserve','delete','archive','move')
+           or outcome=case saved.choice when 'preserve' then 'preserved' when 'delete' then 'deleted' when 'archive' then 'archived' when 'move' then 'moved' end))
    or current_row.subject_kind='list' and not exists(select from shoppingapp_sync.list_result
-     where owner_id=prior.owner_id and operation_id=p_operation and list_id=current_row.list_id)
+     where owner_id=prior.owner_id and operation_id=p_operation and list_id=current_row.list_id
+      and (saved.choice not in ('preserve','delete','merge')
+           or outcome=case saved.choice when 'preserve' then 'preserved' when 'delete' then 'deleted' when 'merge' then 'merged' end))
    then raise exception 'Decision outcome not confirmed' using errcode='55000'; end if;
    update shoppingapp_sync.decision set result=jsonb_build_object('choice',saved.choice,'subject_id',current_row.subject_id)
    where owner_id=prior.owner_id and operation_id=p_operation and decision_id=p_decision returning * into saved;
@@ -1353,6 +1514,52 @@ begin
 end;
 $$;
 revoke all on function public.inspect_e4_list_receipt_v2(uuid,uuid,uuid) from public,anon,authenticated,service_role;
+
+-- Catalog-only preflight. This does not activate anything. Final release
+-- also needs behaviour tests, review of other writer paths and explicit
+-- permission to migrate the selected environment.
+create function shoppingapp_sync.assert_cutover_ready() returns void
+language plpgsql set search_path='' as $$
+declare role_name text; signature text; f oid; schema_owner oid;
+begin
+ select nspowner into strict schema_owner from pg_namespace where nspname='shoppingapp_sync';
+ foreach role_name in array array['anon','authenticated','service_role'] loop
+   if has_schema_privilege(role_name,'shoppingapp_sync','usage')
+   or exists(select from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+      where n.nspname='shoppingapp_sync' and has_function_privilege(role_name,p.oid,'execute'))
+   or exists(select from pg_class c join pg_namespace n on n.oid=c.relnamespace
+      where n.nspname='shoppingapp_sync' and c.relkind='r'
+      and (not c.relrowsecurity or has_table_privilege(role_name,c.oid,'select,insert,update,delete,truncate')
+      or has_any_column_privilege(role_name,c.oid,'select,insert,update')))
+   then raise exception 'Private sync ACL not closed' using errcode='42501'; end if;
+ end loop;
+ foreach role_name in array array['anon','authenticated'] loop
+   if has_table_privilege(role_name,'public.shopping_items','insert,update,delete,truncate')
+   or has_any_column_privilege(role_name,'public.shopping_items','insert,update')
+   or has_table_privilege(role_name,'public.shopping_lists','update,delete,truncate')
+   or has_any_column_privilege(role_name,'public.shopping_lists','update')
+   or has_table_privilege(role_name,'public.e4_archive_completions','insert,update,delete,truncate')
+   or has_any_column_privilege(role_name,'public.e4_archive_completions','insert,update')
+   or has_table_privilege(role_name,'public.e4_archive_items','insert,update,delete,truncate')
+   or has_any_column_privilege(role_name,'public.e4_archive_items','insert,update')
+   then raise exception 'Domain direct mutation ACL open' using errcode='42501'; end if;
+ end loop;
+ foreach signature in array array[
+  'public.capture_e4_list_origin_v2(uuid)','public.capture_e4_merge_origins_v2(uuid,uuid)',
+  'public.inspect_e4_list_intent_v2(uuid,uuid,uuid)','public.inspect_e4_list_receipt_v2(uuid,uuid,uuid)',
+  'public.apply_e4_list_intent_v2(uuid,uuid,jsonb)','public.cancel_e4_list_intent_v2(uuid,uuid,jsonb)',
+  'public.resolve_e4_list_conflict_v2(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb)'
+ ] loop
+   f:=to_regprocedure(signature);
+   if f is null then raise exception 'Required v2 endpoint missing: %',signature using errcode='55000'; end if;
+   if not exists(select from pg_proc p where p.oid=f and p.proowner=schema_owner and p.prosecdef
+       and p.proconfig=array['search_path=""']::text[])
+   or has_function_privilege('anon',f,'execute') or has_function_privilege('authenticated',f,'execute')
+   or has_function_privilege('service_role',f,'execute')
+   then raise exception 'Unreviewed v2 endpoint: %',signature using errcode='42501'; end if;
+ end loop;
+end;
+$$;
 
 -- The two old public entrypoints are replaced in place, not renamed. The
 -- legacy merge calls legacy completion as SECURITY DEFINER: both must check
