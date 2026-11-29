@@ -196,6 +196,11 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/047_e4_item_delete_cancellation.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_item_delete_cancellation.sql
 
+      - name: Verify private list intent foundation and retention after 047
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/048_e4_sync_intent_foundation.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_sync_intent_foundation.sql
+
       - name: Rehearse encrypted account recovery from an older isolated snapshot
         env:
           RECOVERY_PG_CONTAINER: ${{ job.services.postgres.id }}
