@@ -13,6 +13,7 @@ import type { CloudArchiveCompletion } from './cloud-archive'
 import type { CloudListChange } from './e4-cloud-list-operations'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { CompletionMode } from './cloud-completion-rpc'
+import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt } from './list-intent-origin'
 import { PendingOperationMissingError, type PendingItemOperation, type CloudPendingOperation } from './pending-operations'
 import type { ItemCancellation, ItemCancellationReceipt } from './item-cancellation'
 
@@ -66,6 +67,7 @@ export interface CloudCompletionRequest {
   fromLocalCopy?: boolean
   confirmedItemIds?: readonly string[]
   createdAt: number
+  v2?: ListIntentQueueState
 }
 interface ScopedCompletionRequest extends CloudCompletionRequest { key: string; items: string }
 
@@ -115,7 +117,40 @@ export interface QueuedListMerge {
   source: { localListId: string; remoteListId: string }
   target: { localListId: string; remoteListId: string }
   revisions?: { sourceRevision: number; targetRevision: number }
+  v2?: ListIntentQueueState
 }
+export type ListIntentQueueKey = Readonly<{
+  accountId:string; operationId:string; localListId:string; remoteListId:string; kind:'completion'|'merge'
+}>
+export type ListIntentQueueTransition =
+  | {kind:'stage';action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}
+  | {kind:'record';receipt:ListIntentReceipt;source:'inspect'|'apply'|'cancel'|'resolve'}
+  | {kind:'cancel-unsent'}
+
+function intentSnapshotMatches(saved:SavedListIntent,scope:'source'|'target',metadata:ListMetadata|undefined,
+  items:readonly Item[],versions:readonly ScopedVersion[],remoteListId:string):boolean {
+  const expected=(saved.payload.expected as Record<string,unknown>)[scope] as {name:unknown;kind:unknown;items:Record<string,Record<string,unknown>>}|undefined
+  if(!metadata||!expected||expected.name!==metadata.name||expected.kind!==metadata.kind||
+    !expected.items||Object.keys(expected.items).length!==items.length)return false
+  return items.every(item=>{
+    const row=expected.items[item.id], version=versions.find(v=>v.itemId===item.id&&v.remoteListId===remoteListId)
+    return !!row&&!!version&&Object.keys(row).length===5&&row.version===version.version&&row.name===item.name&&
+      row.purchased===item.purchased&&row.quantity===(item.quantity??null)&&row.unit===(item.unit??null)
+  })
+}
+
+function wireMergeChoices(choices:ReadonlyMap<string,MergeChoice>) {
+  return Object.fromEntries([...choices].sort(([a],[b])=>a.localeCompare(b)).map(([key,value])=>[key,{
+    keep_id:value.keepId,renamed:Object.fromEntries(Object.entries(value.renamed).sort(([a],[b])=>a.localeCompare(b))),
+    ...(value.custom?{custom:{quantity:value.custom.quantity??null,unit:value.custom.unit?.trim()||null,purchased:value.custom.purchased}}:{})
+  }]))
+}
+function stableIntentJson(value:unknown):string {
+  if(value!==null&&typeof value==='object'&&!Array.isArray(value))
+    return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+stableIntentJson((value as Record<string,unknown>)[key])).join(',')+'}'
+  return JSON.stringify(value)
+}
+
 interface ScopedListMapping {
   key: string; accountId: string; localListId: string; remoteListId: string
   symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge
@@ -545,7 +580,7 @@ export function createStorage(name = 'shopping-app') {
             .filter(([, , purchased]) => row.mode !== 'archive_purchased' || purchased)
             .map(([id,name,purchased]) => ({ id,name,archive:row.mode==='all_purchased' ||
               ((row.mode==='marked_only'||row.mode==='archive_purchased')&&purchased) }))
-          work.canCancelList = !completions.some(({intent})=>intent.operationId===row.operationId)
+          work.canCancelList = (!row.v2||row.v2.delivery==='unsent') && !completions.some(({intent})=>intent.operationId===row.operationId)
         }
       }
       for (const { intent } of completions) {
@@ -1827,13 +1862,15 @@ export function createStorage(name = 'shopping-app') {
         })))
       const snapshots = [...pending, ...transfers, ...confirmed]
         .sort((left, right) => Date.parse(right.completedAt) - Date.parse(left.completedAt))
-      const unsent = requests.filter(request => request.fromLocalCopy &&
+      const unsent = requests.filter(request => request.fromLocalCopy && (!request.v2||request.v2.delivery==='unsent') &&
         !intents.some(row => row.intent.operationId === request.operationId))
       return { operations, unsent, snapshots: archive || pending.length || transfers.length ? snapshots : null }
     },
-    async queueAccountCompletion(request: CloudCompletionRequest, local = false): Promise<void> {
+    async queueAccountCompletion(request: CloudCompletionRequest, local = false, saved?:SavedListIntent): Promise<void> {
       const { accountId, localListId, remoteListId } = request
-      const tx = (await database).transaction(['accountDeletions', 'accountCompletionRequests', 'accountCompletions', 'accountListMappings', 'accountItems', 'accountDraftLists'], 'readwrite')
+      if(request.v2)throw new Error('Already prepared list intent')
+      const v2=saved?await initialListIntentQueue(saved,accountId,request.operationId,remoteListId,request.mode):undefined
+      const tx = (await database).transaction(['accountDeletions', 'accountCompletionRequests', 'accountCompletions', 'accountListMappings', 'accountItems', 'accountDraftLists','accountItemVersions'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, localListId))
@@ -1854,7 +1891,10 @@ export function createStorage(name = 'shopping-app') {
         if (request.mode === 'archive_purchased') checkConfirmedPurchases(items, request.confirmedItemIds)
         const projected = local && mapping ? projectListMetadata(
           await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId) : undefined
-        await requests.add({ ...request, ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}), key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
+        if(v2&&(!mapping||!intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,
+          await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),remoteListId)))
+          throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
+        await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}), key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
     },
@@ -1864,7 +1904,7 @@ export function createStorage(name = 'shopping-app') {
       const key = accountKey(request.accountId, request.remoteListId)
       const saved = await requests.get(key)
       const intent = await tx.objectStore('accountCompletions').get(accountKey(request.accountId, request.operationId))
-      const cancelled = !intent && saved?.operationId === request.operationId
+      const cancelled = !intent && saved?.operationId === request.operationId && (!saved.v2||saved.v2.delivery==='unsent')
       if (cancelled) await requests.delete(key)
       await tx.done
       return cancelled
@@ -1898,7 +1938,9 @@ export function createStorage(name = 'shopping-app') {
           throw new Error('Объединение этих списков ожидает синхронизации.')
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, localListId))
         if (!mapping || mapping.remoteListId !== remoteListId) throw new Error('Unverified list mapping')
-        const request = queuedRequest ? await tx.objectStore('accountCompletionRequests').get(accountKey(accountId, remoteListId)) : undefined
+        const queuedListRequest = await tx.objectStore('accountCompletionRequests').get(accountKey(accountId, remoteListId))
+        if(queuedListRequest?.v2)throw new Error('V2 list intent cannot use legacy completion')
+        const request = queuedRequest ? queuedListRequest : undefined
         if (queuedRequest && request?.operationId !== operationId) throw new Error('Completion request changed')
         const existing = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
         if (existing.some(row => row.intent.remoteListId === remoteListId)) throw new Error('Completion already pending')
@@ -1917,6 +1959,40 @@ export function createStorage(name = 'shopping-app') {
         await tx.objectStore('accountCompletions').add({ key: accountKey(accountId, operationId), accountId, intent })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
+    },
+    /** Same durable rows, same account scope. CAS and transaction protect
+     * claim against an unsent cancellation, and late responses against
+     * replacement or account deletion. A done receipt keeps the lock until
+     * its domain effects are reconciled by the v2 worker. */
+    async transitionListIntent(key:ListIntentQueueKey,generation:number,transition:ListIntentQueueTransition):
+      Promise<{kind:'saved';state:ListIntentQueueState}|{kind:'cancelled'}|{kind:'stale'}>{
+      const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountListMappings'],'readwrite')
+      try{
+        if(await tx.objectStore('accountDeletions').get(key.accountId))throw new Error('Account data was deleted')
+        const requests=tx.objectStore('accountCompletionRequests'), mappings=tx.objectStore('accountListMappings')
+        const request=key.kind==='completion'?await requests.get(accountKey(key.accountId,key.remoteListId)):undefined
+        const mapping=key.kind==='merge'?await mappings.get(accountKey(key.accountId,key.localListId)):undefined
+        const merge=mapping?.pendingMerge, row=request??merge
+        const state=row?.v2
+        if(!state||row?.operationId!==key.operationId||state.saved.identity.ownerId!==key.accountId||
+          state.saved.identity.listId!==key.remoteListId||state.generation!==generation||
+          (request&&request.localListId!==key.localListId)||(merge&&merge.source.localListId!==key.localListId)){
+          await tx.done;return {kind:'stale'}
+        }
+        let next:ListIntentQueueState|undefined
+        if(transition.kind==='cancel-unsent'){
+          if(state.delivery!=='unsent'){await tx.done;return {kind:'stale'}}
+        }else if(transition.kind==='stage')next=stageListIntentCommand(state,transition.action,transition.decision)
+        else next=recordListIntentReceipt(state,transition.receipt,transition.source)
+        if(!next||next.receipt?.state==='cancelled'){
+          if(request)await requests.delete(request.key)
+          else if(mapping){const {pendingMerge:_pending,...rest}=mapping;await mappings.put(rest)}
+          await tx.done;return {kind:'cancelled'}
+        }
+        if(request)await requests.put({...request,v2:next})
+        else if(mapping&&merge)await mappings.put({...mapping,pendingMerge:{...merge,v2:next}})
+        await tx.done;return {kind:'saved',state:next}
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     async readAccountCompletions(accountId: string): Promise<CloudCompletionIntent[]> {
       accountKey(accountId, 'check')
@@ -2603,8 +2679,12 @@ export function createStorage(name = 'shopping-app') {
       const mappings = await (await database).getAllFromIndex('accountListMappings', 'byAccount', accountId)
       return mappings.flatMap(row => row.pendingMerge ? [row.pendingMerge] : [])
     },
-    async queueLocalListMerge(accountId: string, expected: ListMergeSnapshot, choices: ReadonlyMap<string, MergeChoice>, operationId: string) {
-      const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountItems', 'accountCompletions', 'accountCompletionRequests'], 'readwrite')
+    async queueLocalListMerge(accountId: string, expected: ListMergeSnapshot, choices: ReadonlyMap<string, MergeChoice>, operationId: string, saved?:SavedListIntent) {
+      // Crypto verification must finish before opening an IndexedDB transaction.
+      const sourceScope=saved?.payload.source as {list_id?:string}|undefined
+      const targetScope=saved?.payload.target as {list_id?:string}|undefined
+      const v2=saved?await initialListIntentQueue(saved,accountId,operationId,sourceScope?.list_id??'','merge',targetScope?.list_id):undefined
+      const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountItems', 'accountCompletions', 'accountCompletionRequests','accountItemVersions'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const store = tx.objectStore('accountListMappings')
@@ -2622,9 +2702,17 @@ export function createStorage(name = 'shopping-app') {
         const rows = await tx.objectStore('accountItems').index('byAccount').getAll(accountId)
         const current = mergeSnapshot(mappings, rows.map(row => row.item), sourceId, targetId)
         if (!sameMergeSnapshot(expected, current)) throw new ListMergeConflict()
+        if(v2){
+          const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
+          const projected=projectListMetadata(mappings)
+          if(source.remoteListId!==sourceScope?.list_id||target.remoteListId!==targetScope?.list_id||
+            !intentSnapshotMatches(v2.saved,'source',projected.get(sourceId),current.items.filter(i=>i.listId===sourceId),versions,source.remoteListId)||
+            !intentSnapshotMatches(v2.saved,'target',projected.get(targetId),current.items.filter(i=>i.listId===targetId),versions,target.remoteListId)||
+            stableIntentJson(v2.saved.payload.merge_choices)!==stableIntentJson(wireMergeChoices(choices)))throw new ListMergeConflict()
+        }
         const bind = ({ localListId, remoteListId }: ScopedListMapping) => ({ localListId, remoteListId })
         await store.put({ ...source, pendingMerge: {
-          operationId, expected: current, result: planListMerge(current, choices),
+          operationId, expected: current, result: planListMerge(current, choices),...(v2?{v2}:{}),
           source: bind(source), target: bind(target), choices: [...choices],
         } })
         await tx.done
@@ -2639,6 +2727,7 @@ export function createStorage(name = 'shopping-app') {
       const source = await tx.store.get(accountKey(accountId, merge.source.localListId))
       const pending = source?.pendingMerge
       if (!source || pending?.operationId !== merge.operationId) { await tx.done; return undefined }
+      if(pending.v2){await tx.done;throw new Error('V2 list intent cannot use legacy merge')}
       const prepared = pending.revisions ? pending : { ...pending, revisions }
       if (!pending.revisions) await tx.store.put({ ...source, pendingMerge: prepared })
       await tx.done
@@ -2651,6 +2740,7 @@ export function createStorage(name = 'shopping-app') {
         const mappings = tx.objectStore('accountListMappings')
         const source = await mappings.get(accountKey(accountId, merge.source.localListId))
         if (source?.pendingMerge?.operationId !== merge.operationId) { await tx.done; return }
+        if(source.pendingMerge.v2)throw new Error('V2 list intent cannot use legacy merge')
         if (!confirmed) {
           const { pendingMerge: _pending, ...rest } = source
           await mappings.put(rest)

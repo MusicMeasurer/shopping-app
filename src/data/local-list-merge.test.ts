@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto'
 import { expect, it } from 'vitest'
 import { createStorage } from './storage'
 import { createItem } from '../domain/shopping'
+import { makeSavedListIntent, type ListOrigin } from './list-intent-origin'
 
 const accountId = 'account-a'
 async function fixture() {
@@ -59,4 +60,35 @@ it('keeps originals when a stale merge is rejected', async () => {
   expect(await db.readAccountListMappings(accountId)).toHaveLength(2)
   expect(await db.readQueuedListMerges(accountId)).toEqual([])
   await db.close()
+})
+
+it('v2 merge reuses the pendingMerge row and its two-list lock; unsent cancel restores the original projection',async()=>{
+  const accountId=crypto.randomUUID(),name='v2-merge-'+crypto.randomUUID(),db=createStorage(name)
+  const source={id:crypto.randomUUID(),ownerId:accountId,name:'Source',kind:'oneoff' as const,position:0,revision:1}
+  const target={...source,id:crypto.randomUUID(),name:'Target',kind:'permanent' as const,position:1}
+  await db.bindAccountList(accountId,source.id,source.id)
+  await db.bindAccountList(accountId,target.id,target.id)
+  await db.cacheAccountListMetadata(accountId,[source,target])
+  const item=createItem(source.id,'Milk')
+  await db.saveAccountItem(accountId,item)
+  await db.recordAccountItemVersion(accountId,source.id,item.id,1)
+  const origin=(row:typeof source|typeof target):ListOrigin=>({ownerId:accountId,listId:row.id,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:row.name,kind:row.kind,revision:row.revision,
+      items:row.id===source.id?[{id:item.id,version:1,name:item.name,purchased:item.purchased,quantity:null,unit:null,
+        createdAt:new Date(item.createdAt).toISOString()}]:[]}})
+  const operationId=crypto.randomUUID(),saved=await makeSavedListIntent(origin(source),operationId,'merge',{target:origin(target),choices:{}})
+  const expected=await db.readLocalListMerge(accountId,source.id,target.id)
+  await db.queueLocalListMerge(accountId,expected,new Map(),operationId,saved)
+  await db.close()
+  const reopened=createStorage(name),[pending]=await reopened.readQueuedListMerges(accountId)
+  expect(pending.v2).toMatchObject({saved,generation:0,delivery:'unsent'})
+  await expect(reopened.saveAccountItemsToSync(accountId,[createItem(target.id,'Tea')])).rejects.toThrow(/Объединение/)
+  await expect(reopened.prepareQueuedListMerge(accountId,pending,{sourceRevision:1,targetRevision:1})).rejects.toThrow('legacy merge')
+  await expect(reopened.finishQueuedListMerge(accountId,pending)).rejects.toThrow('legacy merge')
+  const key={accountId,operationId,localListId:source.id,remoteListId:source.id,kind:'merge' as const}
+  expect(await reopened.transitionListIntent(key,0,{kind:'cancel-unsent'})).toEqual({kind:'cancelled'})
+  expect(await reopened.readQueuedListMerges(accountId)).toEqual([])
+  expect(await reopened.readAccountItems(accountId)).toEqual([item])
+  expect(await reopened.readAccountListMappings(accountId)).toHaveLength(2)
+  await reopened.close()
 })

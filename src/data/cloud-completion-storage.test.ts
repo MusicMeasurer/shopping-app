@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto'
 import { describe, expect, it } from 'vitest'
 import { createStorage, type CloudCompletionIntent } from './storage'
 import { createItem } from '../domain/shopping'
+import { makeSavedListIntent, type ListOrigin } from './list-intent-origin'
 
 const accountId = 'account-a'
 const remoteListId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -205,4 +206,43 @@ it('persists local metadata edits in order and keeps the replay revision when th
   await reopened.finishLocalListChange(accountId, recovered[0])
   expect((await reopened.readLocalListChanges(accountId)).map(row => row.change.action)).toEqual(['kind', 'reorder'])
   await reopened.close()
+})
+
+it('persists a v2 completion in the existing request, atomically fences cancellation/claim and rejects late replies',async()=>{
+  const name='completion-v2-'+crypto.randomUUID(), accountId=crypto.randomUUID()
+  const db=createStorage(name), localListId='groceries', remoteListId=crypto.randomUUID(), operationId=crypto.randomUUID()
+  const item={...createItem(localListId,'Milk'),purchased:true}
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:2}])
+  await db.saveAccountItem(accountId,item)
+  await db.recordAccountItemVersion(accountId,remoteListId,item.id,1)
+  const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+    snapshot:{kind:'permanent',name:'Groceries',revision:2,items:[{id:item.id,version:1,name:item.name,purchased:true,
+      quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}]}}
+  const saved=await makeSavedListIntent(origin,operationId,'all_purchased')
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
+  const key={accountId,operationId,localListId,remoteListId,kind:'completion' as const}
+  await expect(db.queueAccountCompletion(request,false,await makeSavedListIntent({...origin,snapshot:{...origin.snapshot,name:'Changed'}},operationId,'all_purchased'))).rejects.toThrow()
+  await db.queueAccountCompletion(request,false,saved)
+  await db.close()
+  const reopened=createStorage(name)
+  expect((await reopened.readAccountCompletionRequests(accountId))[0].v2).toMatchObject({delivery:'unsent',generation:0,saved})
+  expect(await reopened.readAccountCompletionRequests(crypto.randomUUID())).toEqual([])
+  await expect(reopened.beginAccountCompletion({...request,expectedRevision:2,itemIds:[item.id]},true)).rejects.toThrow('legacy completion')
+  const claimed=await reopened.transitionListIntent(key,0,{kind:'stage',action:'apply'})
+  expect(claimed).toMatchObject({kind:'saved',state:{delivery:'claimed',generation:1}})
+  expect(await reopened.cancelUnsentAccountCompletion(request)).toBe(false)
+  expect(await reopened.transitionListIntent(key,0,{kind:'cancel-unsent'})).toEqual({kind:'stale'})
+  await reopened.close()
+  const again=createStorage(name)
+  expect((await again.readAccountCompletionRequests(accountId))[0].v2?.command).toEqual({action:'apply'})
+  const cancelling=await again.transitionListIntent(key,1,{kind:'stage',action:'cancel'})
+  expect(cancelling).toMatchObject({kind:'saved',state:{generation:2,command:{action:'cancel'}}})
+  const terminalAt=new Date().toISOString(),receipt={operationId:saved.identity.operationId,state:'cancelled' as const,effects:0,
+    terminalAt,objects:[],lists:[],conflicts:[],decisions:[]}
+  expect(await again.transitionListIntent(key,1,{kind:'record',receipt,source:'apply'})).toEqual({kind:'stale'})
+  expect(await again.transitionListIntent(key,2,{kind:'record',receipt,source:'cancel'})).toEqual({kind:'cancelled'})
+  expect(await again.readAccountCompletionRequests(accountId)).toEqual([])
+  expect(await again.readAccountItems(accountId)).toEqual([item])
+  await again.close()
 })
