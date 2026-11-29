@@ -436,7 +436,7 @@ declare
 begin
  perform shoppingapp_sync.require_protocol('v2');
  if jsonb_typeof(p_payload) is distinct from 'object'
- or p_payload - array['nonce','mode','source','target','item_dependencies'] <> '{}'::jsonb
+ or p_payload - array['nonce','mode','source','target','item_dependencies','expected','merge_choices'] <> '{}'::jsonb
  or jsonb_typeof(p_payload->'nonce') is distinct from 'string'
  or jsonb_typeof(p_payload->'mode') is distinct from 'string'
  or jsonb_typeof(p_payload->'source') is distinct from 'object'
@@ -697,6 +697,157 @@ begin
    result := result||jsonb_build_object('target',target_projection);
  end if;
  return result;
+end;
+$$;
+
+-- User-visible expectation includes all active IDs and exact proven versions
+-- and values. Ordering timestamps remain server provenance, not a client
+-- assertion. JSONB equality rejects missing fields, extra IDs and changed
+-- values; numeric JSON representation differences do not change quantity.
+create function shoppingapp_sync.expected_scope(p_projection jsonb)
+returns jsonb language sql immutable strict set search_path='' as $$
+ select jsonb_build_object('name',p_projection->'name','kind',p_projection->'kind',
+  'items',coalesce((select jsonb_object_agg(value->>'id',
+     value - array['id','created_at','deleted']) from jsonb_array_elements(p_projection->'items')),'{}'::jsonb))
+$$;
+
+-- Derive the completion plan from the exact proven source, never from live
+-- contents by list ID. No domain mutation is performed by this function.
+create function shoppingapp_sync.plan_completion(p_mode text,p_source jsonb)
+returns jsonb language plpgsql set search_path='' as $$
+declare planned jsonb;
+begin
+ if p_mode is null or p_mode not in ('marked_only','all_purchased','none_purchased','archive_purchased','delete_list')
+ then raise exception 'Invalid completion mode' using errcode='22023'; end if;
+ select coalesce(jsonb_agg(jsonb_build_object('item_id',value->'id','base_version',value->'version',
+    'outcome',case when p_mode in ('all_purchased','archive_purchased')
+       or (p_mode='marked_only' and (value->>'purchased')::boolean) then 'archived' else 'deleted' end,
+    'snapshot',value) order by value->>'id'),'[]'::jsonb)
+ into planned from jsonb_array_elements(p_source->'items')
+ where p_mode<>'archive_purchased' or (value->>'purchased')::boolean;
+ if jsonb_array_length(planned)=0 and p_mode<>'delete_list' then
+   raise exception 'Nothing to complete in proven snapshot' using errcode='22023'; end if;
+ return jsonb_build_object('items',planned,'list_outcome',
+   case when p_mode='delete_list' or (p_source->>'kind'='oneoff' and p_mode<>'archive_purchased')
+      then 'delete' else 'preserve' end);
+end;
+$$;
+
+-- The existing domain merge policy: unique names are transferred unchanged,
+-- duplicate groups require a chosen surviving ID; custom amount/unit/mark
+-- is explicit, and only non-kept source items may be renamed to unused names.
+-- Final destination IDs are intentionally not allocated by this planner.
+create function shoppingapp_sync.plan_merge(p_source jsonb,p_target jsonb,p_choices jsonb)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ all_items jsonb;
+ group_row record;
+ choice jsonb;
+ kept jsonb;
+ rename_row record;
+ renamed_item jsonb;
+ custom jsonb;
+ used_keys text[];
+ chosen_keys text[] := array[]::text[];
+ new_key text;
+ new_name text;
+ amount numeric;
+ result jsonb := '[]'::jsonb;
+begin
+ if jsonb_typeof(p_choices) is distinct from 'object' then
+   raise exception 'Explicit merge choices required' using errcode='22023'; end if;
+ select coalesce(jsonb_agg(value||jsonb_build_object('source_list_id',p_source->'list_id')),'[]'::jsonb)
+ into all_items from jsonb_array_elements(p_source->'items');
+ all_items := all_items||coalesce((select jsonb_agg(value||jsonb_build_object('source_list_id',p_target->'list_id'))
+   from jsonb_array_elements(p_target->'items')),'[]'::jsonb);
+ select coalesce(array_agg(distinct public.e4_item_name_key(value->>'name')),array[]::text[])
+ into used_keys from jsonb_array_elements(all_items);
+ if ''=any(used_keys) or array_position(used_keys,null) is not null then
+   raise exception 'Invalid proven item name' using errcode='22023'; end if;
+ for group_row in select public.e4_item_name_key(value->>'name') as name_key,
+   jsonb_agg(value order by value->>'id') as members,count(*) as n
+   from jsonb_array_elements(all_items) group by 1 order by 1
+ loop
+   if group_row.n=1 then
+     result := result||group_row.members;
+     continue;
+   end if;
+   chosen_keys := array_append(chosen_keys,group_row.name_key);
+   choice := p_choices->group_row.name_key;
+   if jsonb_typeof(choice) is distinct from 'object'
+   or choice - array['keep_id','custom','renamed'] <> '{}'::jsonb
+   or jsonb_typeof(choice->'keep_id') is distinct from 'string'
+   or jsonb_typeof(choice->'renamed') is distinct from 'object'
+   then raise exception 'Invalid or missing merge choice' using errcode='22023'; end if;
+   select value into kept from jsonb_array_elements(group_row.members) where value->>'id'=choice->>'keep_id';
+   if not found then raise exception 'Merge choice outside duplicate group' using errcode='22023'; end if;
+   if choice ? 'custom' then
+     custom := choice->'custom';
+     if jsonb_typeof(custom) is distinct from 'object'
+     or custom - array['quantity','unit','purchased'] <> '{}'::jsonb
+     or not (custom ?& array['quantity','unit','purchased'])
+     or jsonb_typeof(custom->'purchased') is distinct from 'boolean'
+     or jsonb_typeof(custom->'quantity') not in ('number','null')
+     or jsonb_typeof(custom->'unit') not in ('string','null')
+     then raise exception 'Invalid custom merge attributes' using errcode='22023'; end if;
+     amount := (custom->>'quantity')::numeric;
+     if (amount is not null and (amount<=0 or amount>=1000000000 or amount<>round(amount,3)))
+     or (custom->>'unit' is not null and (length(custom->>'unit') not between 1 and 30
+         or btrim(custom->>'unit')<>custom->>'unit'))
+     then raise exception 'Invalid custom merge attributes' using errcode='22023'; end if;
+     kept := kept||custom;
+   end if;
+   result := result||jsonb_build_array(kept);
+   for rename_row in select key,value from jsonb_each(choice->'renamed') order by key loop
+     select value into renamed_item from jsonb_array_elements(group_row.members) where value->>'id'=rename_row.key;
+     if not found or rename_row.key=choice->>'keep_id'
+     or renamed_item->>'source_list_id' is distinct from p_source->>'list_id'
+     or jsonb_typeof(rename_row.value) is distinct from 'string'
+     then raise exception 'Invalid source rename choice' using errcode='22023'; end if;
+     new_name := rename_row.value#>>'{}';
+     new_key := public.e4_item_name_key(new_name);
+     if length(new_name) not between 1 and 120 or new_name<>btrim(new_name)
+     or new_key is null or new_key='' or new_key=any(used_keys)
+     then raise exception 'Merge rename is not unique' using errcode='22023'; end if;
+     used_keys := array_append(used_keys,new_key);
+     result := result||jsonb_build_array(renamed_item||jsonb_build_object('name',new_name));
+   end loop;
+ end loop;
+ if exists(select from jsonb_object_keys(p_choices) as k(key) where not (k.key=any(chosen_keys)))
+ then raise exception 'Unexpected merge choice' using errcode='22023'; end if;
+ return jsonb_build_object('items',result,'source_outcome','delete','target_outcome','preserve',
+    'target_kind',p_target->'kind');
+end;
+$$;
+
+-- Mandatory validated preparation for the future destructive writers.
+-- The earlier scoped helpers are internal building blocks, not alternative
+-- mutation entrypoints. A failed expectation rolls back this entire call.
+create function shoppingapp_sync.prepare_list_intent(p_marker uuid,p_operation uuid,p_payload jsonb)
+returns jsonb language plpgsql set search_path='' as $$
+declare
+ prepared jsonb;
+ expected jsonb;
+ plan jsonb;
+begin
+ if jsonb_typeof(p_payload->'expected') is distinct from 'object'
+ or (p_payload->>'mode'='merge' and jsonb_typeof(p_payload->'merge_choices') is distinct from 'object')
+ or (p_payload->>'mode'<>'merge' and p_payload ? 'merge_choices')
+ then raise exception 'Invalid expected intent envelope' using errcode='22023'; end if;
+ prepared := shoppingapp_sync.prepare_scoped_intent(p_marker,p_operation,p_payload);
+ if prepared->>'state' in ('done','cancelled') then return prepared; end if;
+ expected := jsonb_build_object('source',shoppingapp_sync.expected_scope(prepared->'source'));
+ if p_payload->>'mode'='merge' then
+   expected := expected||jsonb_build_object('target',shoppingapp_sync.expected_scope(prepared->'target'));
+ end if;
+ if p_payload->'expected' is distinct from expected then
+   raise exception 'Expected snapshot not proven; reconciliation required' using errcode='55000'; end if;
+ if p_payload->>'mode'='merge' then
+   plan := shoppingapp_sync.plan_merge(prepared->'source',prepared->'target',p_payload->'merge_choices');
+ else
+   plan := shoppingapp_sync.plan_completion(p_payload->>'mode',prepared->'source');
+ end if;
+ return prepared||jsonb_build_object('plan',plan);
 end;
 $$;
 
