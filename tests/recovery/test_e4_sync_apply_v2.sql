@@ -432,5 +432,37 @@ begin
 end;
 $$;
 
+
+-- Explicit resolution after origin expiry cannot renew a dependent list
+-- deletion: the current list fate needs its own confirmed decision.
+do $$
+declare
+ actor uuid:=auth.uid();
+ l uuid:=gen_random_uuid(); i uuid:=gen_random_uuid();
+ m uuid; n uuid:=gen_random_uuid(); op uuid;
+ body jsonb; r jsonb; c jsonb;
+begin
+ insert into public.shopping_lists(id,owner_id,name,kind) values(l,actor,'Expired dependent deletion','oneoff');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Before',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ perform public.apply_item_change(gen_random_uuid(),l,'update',i,'After',true,1);
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'conflict' then raise exception 'Initial item conflict missing'; end if;
+ c:=r->'conflicts'->0;
+ update shoppingapp_sync.origin set issued_at=now()-interval '100 days' where owner_id=actor and marker=m;
+ r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'archive','{}');
+ if r->>'state'<>'partial' or not exists(select from public.shopping_lists where id=l and deleted_at is null)
+ or not exists(select from public.e4_archive_items where source_item_id=i and name='After')
+ or r->'conflicts'->0->>'subject_kind'<>'list'
+ then raise exception 'Expired intention implicitly deleted list'; end if;
+ c:=r->'conflicts'->0;
+ r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'delete','{}');
+ if r->>'state'<>'done' or not exists(select from public.shopping_lists where id=l and deleted_at is not null)
+ or (select count(*) from public.e4_archive_items where source_item_id=i)<>1
+ then raise exception 'Explicit current list deletion failed'; end if;
+end;
+$$;
+
 set constraints all immediate;
 rollback;

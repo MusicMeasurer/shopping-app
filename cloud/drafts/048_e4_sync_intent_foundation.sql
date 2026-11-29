@@ -1925,6 +1925,12 @@ begin
  -- All active positions now have a resolved fate or are explicit recoveries.
  if exists(select from jsonb_each(actual->'items') where value->>'deleted'='false') then choices:='["preserve"]';
  elsif mode_now<>'delete_list' and actual->>'kind'<>'oneoff' then choices:='["preserve","delete"]';
+ -- An explicit decision on an expired known item may settle that item,
+ -- but must not silently renew the original dependent deletion of a list.
+ elsif exists(select from shoppingapp_sync.origin o cross join shoppingapp_sync.retention p
+      where o.owner_id=prior.owner_id and o.marker=prior.marker and p.singleton
+      and o.issued_at<greatest(p.complete_since,clock_timestamp()-make_interval(days=>p.days)))
+ then choices:='["preserve","delete"]';
  elsif exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='list') then choices:='["preserve","delete"]';
  else
    perform shoppingapp_sync.remove_v2_list(prior,l);
