@@ -316,7 +316,7 @@ begin
  reset role;
  perform set_config('request.jwt.claim.sub',actor::text,true);
 end;
-$;
+$$;
 
 
 -- Late ordinary writers must not modify confirmed archive or resurrect a
