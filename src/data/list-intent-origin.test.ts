@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { captureListOrigin, captureMergeOrigins, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
+import { createListIntentTransport, parseListIntentReceipt, captureListOrigin, captureMergeOrigins, inspectListIntent, listIntentIdentity, parseListIntentStatus, parseListOrigin } from './list-intent-origin'
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const marker = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -108,5 +108,57 @@ describe('048 atomic merge origin adapter', () => {
     const c = mock({ source: envelope, target })
     await expect(captureMergeOrigins(c as never, ownerId, listId, listId, () => true)).rejects.toThrow()
     expect(c.rpc).not.toHaveBeenCalled()
+  })
+})
+
+describe('048 full receipt transport',()=>{
+  const identity={ownerId,listId,marker,nonce,operationId}
+  const payload={nonce,mode:'all_purchased',source:{list_id:listId,marker},item_dependencies:{},expected:{source:{}}}
+  const saved={identity,payload}
+  const empty={operation_id:operationId,state:'cancelled',effects:0,terminal_at:time,objects:[],lists:[],conflicts:[],decisions:[]}
+  const partial={...empty,state:'partial',effects:1,terminal_at:null,objects:[{
+    item_id:itemId,list_id:listId,base_version:3,final_version:4,outcome:'archived',provenance:'applied',
+    base_snapshot:{name:'Молоко'},final_snapshot:{name:'Молоко'},archive_id:marker,archive_ordinal:0,
+    destination_list_id:null,destination_item_id:null,
+  }]}
+  it('distinguishes unknown, cancellation and partial; rejects malformed or foreign receipts',()=>{
+    expect(parseListIntentReceipt({operation_id:operationId,state:'unknown'},saved)).toEqual({operationId,state:'unknown'})
+    expect(parseListIntentReceipt(empty,saved)).toMatchObject({state:'cancelled',effects:0,objects:[]})
+    expect(parseListIntentReceipt(partial,saved)).toMatchObject({state:'partial',effects:1})
+    for(const bad of [{...empty,state:'unknown'},{...empty,objects:undefined},
+      {...partial,objects:[{...partial.objects[0],list_id:ownerId}]},
+      {...partial,objects:[{...partial.objects[0],archive_id:null}]},
+      {...partial,objects:[{...partial.objects[0],final_version:2}]},
+      {...partial,objects:[partial.objects[0],partial.objects[0]]}])
+      expect(()=>parseListIntentReceipt(bad,saved)).toThrow()
+  })
+  it('uses the original payload and key for apply/cancel; partial is not cancellation',async()=>{
+    const c=mock(partial), transport=createListIntentTransport(c as never,ownerId,()=>true)
+    expect(await transport.apply(saved)).toMatchObject({state:'partial'})
+    expect(await transport.cancel(saved)).toMatchObject({state:'partial'})
+    expect(c.rpc.mock.calls).toEqual([
+      ['apply_e4_list_intent_v2',{p_marker:marker,p_operation:operationId,p_payload:payload}],
+      ['cancel_e4_list_intent_v2',{p_marker:marker,p_operation:operationId,p_payload:payload}],
+    ])
+    await expect(transport.apply({...saved,identity:{...identity,ownerId:listId}})).rejects.toThrow()
+    await expect(transport.cancel({...saved,payload:{...payload,nonce:marker}})).rejects.toThrow()
+    expect(c.rpc).toHaveBeenCalledTimes(2)
+  })
+  it('does not renew unknown evidence and fences late replies',async()=>{
+    const c=mock({operation_id:operationId,state:'unknown'})
+    let active=true
+    const t=createListIntentTransport(c as never,ownerId,()=>active)
+    expect(await t.inspect(saved)).toEqual({operationId,state:'unknown'})
+    await expect(t.cancel(saved)).rejects.toThrow()
+    c.rpc.mockImplementation(async()=>{active=false;return {data:empty,error:null}})
+    await expect(t.cancel(saved)).rejects.toThrow('Аккаунт изменился')
+  })
+  it('sends an explicit versioned decision with its original nonce',async()=>{
+    const c=mock(partial),t=createListIntentTransport(c as never,ownerId,()=>true)
+    await t.resolve(saved,{conflictId:itemId,revision:2,nonce:listId,choice:'preserve',details:{}})
+    expect(c.rpc).toHaveBeenCalledExactlyOnceWith('resolve_e4_list_conflict_v2',{
+      p_marker:marker,p_operation:operationId,p_nonce:nonce,p_conflict:itemId,p_revision:2,
+      p_decision_nonce:listId,p_choice:'preserve',p_details:{},
+    })
   })
 })

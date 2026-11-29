@@ -152,3 +152,125 @@ export async function inspectListIntent(client: Pick<SupabaseClient, 'rpc'>, ide
   if (serverError) throw serverError
   return parseListIntentStatus(data, expected.operationId)
 }
+
+/** Saved immutable payload; a retry must not rebuild it from current rows. */
+export type SavedListIntent = Readonly<{identity:ListIntentIdentity;payload:Readonly<Record<string,unknown>>}>
+type ReceiptRow=Readonly<Record<string,unknown>>
+export type ListIntentReceipt=Extract<ListIntentStatus,{state:'unknown'}> |
+  (Exclude<ListIntentStatus,{state:'unknown'}>&{objects:readonly ReceiptRow[];lists:readonly ReceiptRow[];
+    conflicts:readonly ReceiptRow[];decisions:readonly ReceiptRow[]})
+
+function receiptScopes(saved:SavedListIntent):string[] {
+  const {identity,payload}=saved
+  const source=obj(payload.source)
+  if(source.list_id!==entityId(identity.listId)||source.marker!==entityId(identity.marker)||payload.nonce!==entityId(identity.nonce))
+    throw error()
+  if(!['marked_only','all_purchased','none_purchased','archive_purchased','delete_list','merge'].includes(String(payload.mode))) throw error()
+  obj(payload.expected); obj(payload.item_dependencies)
+  if(payload.mode!=='merge'){
+    if('target' in payload||'merge_choices' in payload) throw error()
+    return [identity.listId]
+  }
+  const target=obj(payload.target), targetId=entityId(target.list_id)
+  if(targetId===identity.listId||entityId(target.marker)===identity.marker) throw error()
+  obj(payload.merge_choices)
+  return [identity.listId,targetId]
+}
+
+/** No receipt projection may affect a different list or account. The
+ * snapshots are retained for subsequent domain-specific reconciliation. */
+export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIntentReceipt {
+  const scopes=receiptScopes(saved), row=obj(raw)
+  const status=parseListIntentStatus(raw,saved.identity.operationId)
+  if(status.state==='unknown'){
+    if(['objects','lists','conflicts','decisions'].some(key=>key in row)) throw error()
+    return status
+  }
+  const rows=(key:string,id:string,scope:boolean):readonly ReceiptRow[]=>{
+    const array=row[key]
+    if(!Array.isArray(array)) throw error()
+    const seen=new Set<string>()
+    return Object.freeze(array.map(value=>{
+      const r=obj(value), keyId=r[id]
+      if(typeof keyId!=='string'||!(id==='decision_id'?hashUuid:entityUuid).test(keyId)||seen.has(keyId)) throw error()
+      if(scope&&!scopes.includes(entityId(r.list_id))) throw error()
+      if('owner_id' in r||'operation_id' in r) throw error()
+      seen.add(keyId)
+      return Object.freeze(structuredClone(r))
+    }))
+  }
+  const objects=rows('objects','item_id',true), lists=rows('lists','list_id',true)
+  const conflicts=rows('conflicts','conflict_id',true), decisions=rows('decisions','decision_id',false)
+  for(const r of objects){
+    if(integer(r.final_version)<integer(r.base_version)||!['archived','deleted','preserved','moved','reconciled'].includes(String(r.outcome))||
+       !['applied','equivalent','archive_priority','resolved'].includes(String(r.provenance))) throw error()
+    obj(r.base_snapshot);obj(r.final_snapshot)
+    if(r.archive_id!==null)entityId(r.archive_id)
+    if((r.outcome==='archived')!==(r.archive_id!==null)||(r.archive_id===null)!==(r.archive_ordinal===null))throw error()
+    if(r.archive_ordinal!==null)integer(r.archive_ordinal)
+    if((r.outcome==='moved')!==(r.destination_item_id!==null)||(r.destination_item_id===null)!==(r.destination_list_id===null))throw error()
+    if(r.destination_item_id!==null&&(entityId(r.destination_item_id)===r.item_id||!scopes.includes(entityId(r.destination_list_id))))throw error()
+  }
+  for(const r of lists){
+    if(integer(r.final_revision)<integer(r.base_revision)||!['preserved','deleted','merged','reconciled'].includes(String(r.outcome))||
+       !['applied','equivalent','resolved'].includes(String(r.provenance)))throw error()
+    obj(r.final_snapshot)
+    if((r.outcome==='merged')!==(r.target_list_id!==null)||
+       (r.target_list_id!==null&&(!scopes.includes(entityId(r.target_list_id))||r.target_list_id===r.list_id)))throw error()
+  }
+  for(const r of conflicts){
+    if(integer(r.revision)===0||!['item','list'].includes(String(r.subject_kind))||
+       (r.subject_kind==='list'&&r.subject_id!==r.list_id)||!Array.isArray(r.choices)||!r.choices.length||
+       r.choices.some(v=>typeof v!=='string'||!v)||new Set(r.choices).size!==r.choices.length)throw error()
+    entityId(r.subject_id);obj(r.observed)
+  }
+  for(const r of decisions){
+    if(integer(r.conflict_revision)===0||typeof r.choice!=='string'||!r.choice)throw error()
+    entityId(r.conflict_id);obj(r.details)
+    if((r.choice==='restore_list')!==(r.new_list_id!==null)||(r.choice==='restore_purchase')!==(r.new_item_id!==null))throw error()
+    if(r.new_list_id!==null&&scopes.includes(entityId(r.new_list_id)))throw error()
+    if(r.new_item_id!==null)entityId(r.new_item_id)
+    if(r.result!==null){
+      const result=obj(r.result)
+      if(result.choice!==r.choice||(r.new_list_id!==null&&result.new_list_id!==r.new_list_id)||
+         (r.new_item_id!==null&&result.new_item_id!==r.new_item_id))throw error()
+    }
+  }
+  if((status.state==='done'||status.state==='cancelled')&&(conflicts.length||decisions.some(r=>r.result===null)))throw error()
+  return {...status,objects,lists,conflicts,decisions}
+}
+
+export type ListIntentDecision=Readonly<{conflictId:string;revision:number;nonce:string;choice:string;details:Readonly<Record<string,unknown>>}>
+/** Transport only. Successful HTTP is not terminal success; the existing
+ * durable worker must decide the next action from the validated receipt. */
+export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,ownerId:string,isActive:()=>boolean){
+  async function send(saved:SavedListIntent,action:'inspect'|'apply'|'cancel'|'resolve',decision?:ListIntentDecision):Promise<ListIntentReceipt>{
+    assertActive(isActive)
+    if(saved.identity.ownerId!==entityId(ownerId))throw error()
+    const request=structuredClone(saved), choice=decision===undefined?undefined:structuredClone(decision)
+    receiptScopes(request)
+    const identity=await listIntentIdentity(request.identity,request.identity.nonce)
+    if(identity.operationId!==request.identity.operationId)throw error()
+    assertActive(isActive)
+    const base={p_marker:identity.marker,p_operation:identity.operationId}
+    let rpc:string, args:Record<string,unknown>
+    if(action==='inspect'){rpc='inspect_e4_list_receipt_v2';args={...base,p_nonce:identity.nonce}}
+    else if(action==='resolve'){
+      if(!choice||integer(choice.revision)===0)throw error()
+      rpc='resolve_e4_list_conflict_v2'
+      args={...base,p_nonce:identity.nonce,p_conflict:entityId(choice.conflictId),p_revision:choice.revision,
+        p_decision_nonce:entityId(choice.nonce),p_choice:name(choice.choice),p_details:obj(choice.details)}
+    }else{
+      rpc=action==='apply'?'apply_e4_list_intent_v2':'cancel_e4_list_intent_v2'
+      args={...base,p_payload:request.payload}
+    }
+    const {data,error:serverError}=await client.rpc(rpc,args)
+    assertActive(isActive)
+    if(serverError)throw serverError
+    const receipt=parseListIntentReceipt(data,request)
+    if(action!=='inspect'&&receipt.state==='unknown')throw error()
+    return receipt
+  }
+  return {inspect:(saved:SavedListIntent)=>send(saved,'inspect'),apply:(saved:SavedListIntent)=>send(saved,'apply'),
+    cancel:(saved:SavedListIntent)=>send(saved,'cancel'),resolve:(saved:SavedListIntent,d:ListIntentDecision)=>send(saved,'resolve',d)}
+}
