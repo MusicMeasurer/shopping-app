@@ -100,3 +100,8 @@ Merge: merge_choices map нормализованное имя → {keep_id,rena
 ### Продолжение 4.3 — durable queue, восстановление и worker
 
 На [db36e48](https://github.com/MusicMeasurer/shopping-app/commit/db36e4866184d57e9b14ce5951dc2c66e278a1d5) проверенный в isolated SQL restore_list и candidate durable worker/queue/origin storage; локальный nonce сохраняется как ID строки существующей очереди, серверный hash используется в RPC/receipt. Не добавлены отдельные таблицы IndexedDB. Origin сохраняется только при доказанном совпадении local metadata/versions/contents; queue проверяет marker. Пока поддержана точная подтверждённая проекция без pending dependency chains. Локальный done не снимает барьер, пока не реализован атомарный commit; stale CAS и account scope проверены. Перед активным подключением обязательны полная reconciliation и защита версии IndexedDB, без изменения persistent 047. [Подробности и остаток](TEST_RESULTS.md#sync-ui-43-restore-durable-worker).
+
+
+### Продолжение 4.3 — частичные квитанции и архив
+
+На [69f5856](https://github.com/MusicMeasurer/shopping-app/commit/69f585679fe9f5f399b5121b86e398cbd855d017) candidate worker проверяет архивные ссылки по существующим read-only таблицам и атомарно сохраняет подтверждённые позиции, точные item tombstones и receipt. Незавершённый parent сохраняет барьер, immutable результаты не регрессируют; hash key совместим с semantic feed. Dependency-free enqueue и прежние storage paths защищены. Terminal list/merge/recovery reconciliation, действующий worker и UI, item_dependencies, late/expired/unknown остаются открытыми. [Испытания](TEST_RESULTS.md#sync-ui-43-partial-receipts).
