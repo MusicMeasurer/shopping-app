@@ -95,3 +95,8 @@ Merge: merge_choices map нормализованное имя → {keep_id,rena
 ### Промежуточная контрольная точка 4.3
 
 [49242d5](https://github.com/MusicMeasurer/shopping-app/commit/49242d546006c4a1c00fb68e887aca772519d50c): закрытый RPC отмены и транспорт квитанций реализованы, SQL и интеграционный CI успешны. Каталожный preflight в disposable проходит, но активация запрещена до закрытия всего контракта и отдельного разрешения. Durable queue, restore_list, reconciliation и UI ещё не подключены. [Подробности](TEST_RESULTS.md#sync-ui-43-cancel-transport).
+
+
+### Продолжение 4.3 — durable queue, восстановление и worker
+
+На [db36e48](https://github.com/MusicMeasurer/shopping-app/commit/db36e4866184d57e9b14ce5951dc2c66e278a1d5) проверенный в isolated SQL restore_list и candidate durable worker/queue/origin storage; локальный nonce сохраняется как ID строки существующей очереди, серверный hash используется в RPC/receipt. Не добавлены отдельные таблицы IndexedDB. Origin сохраняется только при доказанном совпадении local metadata/versions/contents; queue проверяет marker. Пока поддержана точная подтверждённая проекция без pending dependency chains. Локальный done не снимает барьер, пока не реализован атомарный commit; stale CAS и account scope проверены. Перед активным подключением обязательны полная reconciliation и защита версии IndexedDB, без изменения persistent 047. [Подробности и остаток](TEST_RESULTS.md#sync-ui-43-restore-durable-worker).
