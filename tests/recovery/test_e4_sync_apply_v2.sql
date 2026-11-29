@@ -84,18 +84,15 @@ begin
  perform public.apply_e4_item_change(gen_random_uuid(),l,'update',i,'Changed',true,1,3,'l');
  perform public.apply_item_change(gen_random_uuid(),l,'add',fresh,'New',false,null);
  r:=public.apply_e4_list_intent_v2(marker,op,body);
- if r->>'state'<>'partial' or jsonb_array_length(r->'objects')<>1 or not exists(select from public.shopping_items where id=i and deleted_at is null)
+ if r->>'state'<>'partial' or jsonb_array_length(r->'objects')<>1 or jsonb_array_length(r->'conflicts')<>2 or not exists(select from public.shopping_items where id=i and deleted_at is null)
  or not exists(select from public.shopping_items where id=fresh and deleted_at is null) then raise exception 'Partial independent result failed'; end if;
  select value into c from jsonb_array_elements(r->'conflicts') where value->>'subject_id'=i::text;
  perform public.apply_e4_item_change(gen_random_uuid(),l,'update',i,'Changed',true,2,4,'l');
- begin
-   perform public.resolve_e4_list_conflict_v2(marker,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'archive','{}');
-   raise exception 'Stale choice accepted' using errcode='XX000';
- exception when serialization_failure then null;
- end;
- r:=public.apply_e4_list_intent_v2(marker,op,body);
+ r:=public.resolve_e4_list_conflict_v2(marker,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'archive','{}');
  select value into c from jsonb_array_elements(r->'conflicts') where value->>'subject_id'=i::text;
- if (c->>'revision')::int<>2 then raise exception 'Conflict did not refresh'; end if;
+ if (c->>'revision')::int<>2 or not exists(select from public.shopping_items where id=i and deleted_at is null)
+ or jsonb_array_length(r->'objects')<>1 then raise exception 'Stale choice mutated or did not refresh'; end if;
+ r:=public.apply_e4_list_intent_v2(marker,op,body);
  d:=gen_random_uuid();
  r:=public.resolve_e4_list_conflict_v2(marker,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,d,'archive','{}');
  select value into c from jsonb_array_elements(r->'conflicts') where value->>'subject_id'=fresh::text;
@@ -141,5 +138,157 @@ begin
  then raise exception 'Explicit independent purchase recovery failed'; end if;
 end;
 $$;
+
+-- Both orders of competing completion/delete, type changes, name choices,
+-- merge dependencies, cancellation, and immutable archive.
+do $$
+declare
+ actor uuid:=auth.uid();
+ l uuid; t uuid; i uuid; j uuid; k uuid; fresh uuid;
+ m uuid; mt uuid; n uuid; n2 uuid; op uuid; op2 uuid;
+ body jsonb; body2 jsonb; r jsonb; replay jsonb; c jsonb;
+ d uuid; rev bigint; old_kind text; new_kind text;
+ first_mode text; second_mode text; first_result jsonb;
+ archive_before jsonb; archive_after jsonb; choices jsonb;
+ original_target jsonb; moved_id uuid; dependent uuid;
+ begin_cancel boolean;
+begin
+ -- Scenario 3/4: both delivery orders, including equivalent no-archive
+ -- outcomes on oneoff and differing archive outcomes.
+ for first_mode,second_mode in select * from (values
+   ('none_purchased','delete_list'),('delete_list','none_purchased'),
+   ('all_purchased','all_purchased'),('all_purchased','delete_list'),
+   ('delete_list','all_purchased')) v(a,b) loop
+   l:=gen_random_uuid(); i:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name,kind) values(l,actor,'Pair '||l::text,'oneoff');
+   perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null);
+   m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();n2:=gen_random_uuid();
+   op:=shoppingapp_sync.operation_key(actor,m,n);op2:=shoppingapp_sync.operation_key(actor,m,n2);
+   body:=shoppingapp_sync.test_payload(l,m,first_mode,n);body2:=shoppingapp_sync.test_payload(l,m,second_mode,n2);
+   first_result:=public.apply_e4_list_intent_v2(m,op,body);
+   if first_result->>'state'<>'done' then raise exception 'First completion not done'; end if;
+   select coalesce(jsonb_agg(to_jsonb(x) order by x.completion_id,x.ordinal),'[]') into archive_before from public.e4_archive_items x where x.source_item_id=i;
+   r:=public.apply_e4_list_intent_v2(m,op2,body2);
+   if first_mode='delete_list' and second_mode='all_purchased' then
+     if r->>'state'<>'conflict' then raise exception 'Archive after deletion did not conflict'; end if;
+     c:=r->'conflicts'->0;
+     r:=public.resolve_e4_list_conflict_v2(m,op2,n2,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'accept_current','{}');
+     if r->>'state'<>'done' or r->'objects'->0->>'outcome'<>'reconciled' then raise exception 'Explicit deletion acknowledgement failed'; end if;
+   else
+     if r->>'state'<>'done' then raise exception 'Equivalent/prioritized completion failed: % % %',first_mode,second_mode,r; end if;
+   end if;
+   select coalesce(jsonb_agg(to_jsonb(x) order by x.completion_id,x.ordinal),'[]') into archive_after from public.e4_archive_items x where x.source_item_id=i;
+   if archive_after is distinct from archive_before then raise exception 'Confirmed archive changed'; end if;
+ end loop;
+ -- Scenario 5: both original kinds and both orders of metadata delivery.
+ foreach old_kind in array array['permanent','oneoff'] loop
+   new_kind:=case when old_kind='permanent' then 'oneoff' else 'permanent' end;
+   l:=gen_random_uuid(); i:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name,kind) values(l,actor,'Type before '||l::text,old_kind);
+   perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Tea',true,null);
+   m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+   body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+   select revision into rev from public.shopping_lists where id=l;
+   perform public.apply_e4_list_metadata(gen_random_uuid(),l,rev,null,new_kind,null);
+   r:=public.apply_e4_list_intent_v2(m,op,body);
+   if old_kind='permanent' then
+     if r->>'state'<>'done' or not exists(select from public.shopping_lists where id=l and kind='oneoff' and deleted_at is null)
+     then raise exception 'Permanent completion wrongly removed converted list'; end if;
+   else
+     if r->>'state'<>'partial' or jsonb_array_length(r->'objects')<>1 or r->'conflicts'->0->>'subject_kind'<>'list'
+     then raise exception 'Oneoff kind change did not isolate list conflict'; end if;
+     c:=r->'conflicts'->0;
+     r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'preserve','{}');
+     if r->>'state'<>'done' or not exists(select from public.shopping_lists where id=l and kind='permanent' and deleted_at is null)
+     then raise exception 'Preserved converted oneoff failed'; end if;
+   end if;
+ end loop;
+ -- Original permanent completes first, then metadata still changes type.
+ l:=gen_random_uuid(); i:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Type after');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Tea',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ perform public.apply_e4_list_intent_v2(m,op,body);
+ select revision into rev from public.shopping_lists where id=l;
+ perform public.apply_e4_list_metadata(gen_random_uuid(),l,rev,null,'oneoff',null);
+ if not exists(select from public.shopping_lists where id=l and kind='oneoff' and deleted_at is null)
+ then raise exception 'Type after completion failed'; end if;
+ -- Scenario 8 and manual merge choice: exact source/target, custom quantity,
+ -- rename source duplicate, new destination ID, preserved target type.
+ l:=gen_random_uuid();t:=gen_random_uuid();i:=gen_random_uuid();j:=gen_random_uuid();k:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name,kind) values(l,actor,'Merge source','oneoff'),(t,actor,'Merge target','permanent');
+ perform public.apply_e4_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null,2,'l');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',k,'Bread',false,null);
+ perform public.apply_e4_item_change(gen_random_uuid(),t,'add',j,'MILK',false,null,1,'l');
+ m:=(shoppingapp_sync.capture_list(l)).marker;mt:=(shoppingapp_sync.capture_list(t)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'merge',n);
+ body:=body||jsonb_build_object('target',jsonb_build_object('list_id',t,'marker',mt),
+   'expected',(body->'expected')||jsonb_build_object('target',shoppingapp_sync.test_payload(t,mt,'merge',n)->'expected'->'source'),
+   'merge_choices',jsonb_build_object(public.e4_item_name_key('Milk'),jsonb_build_object('keep_id',j,
+   'custom',jsonb_build_object('quantity',4,'unit','l','purchased',true),'renamed',jsonb_build_object(i::text,'Extra milk'))));
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ replay:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'done' or replay is distinct from r or jsonb_array_length(r->'objects')<>3
+ or not exists(select from public.shopping_lists where id=l and deleted_at is not null)
+ or not exists(select from public.shopping_lists where id=t and deleted_at is null and kind='permanent')
+ or (select count(*) from public.shopping_items where list_id=t and deleted_at is null)<>3
+ or not exists(select from public.shopping_items where id=j and quantity=4 and purchased)
+ or not exists(select from public.shopping_items where list_id=t and id<>i and name='Extra milk' and quantity=2 and deleted_at is null)
+ or not exists(select from shoppingapp_internal.account_feed_events where account_id=actor and entity_id=l and semantics->>'event_reason'='merged' and semantics->>'target_list_id'=t::text)
+ then raise exception 'Real merge/replay incorrect: %',r; end if;
+ -- Merge with a changed target cannot apply the old decision, even if the
+ -- source is unchanged. Explicit replan creates no new effects.
+ l:=gen_random_uuid();t:=gen_random_uuid();i:=gen_random_uuid();j:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Changed merge source'),(t,actor,'Changed merge target');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'One',false,null);
+ perform public.apply_item_change(gen_random_uuid(),t,'add',j,'Two',false,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;mt:=(shoppingapp_sync.capture_list(t)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'merge',n);
+ body:=body||jsonb_build_object('target',jsonb_build_object('list_id',t,'marker',mt),
+   'expected',(body->'expected')||jsonb_build_object('target',shoppingapp_sync.test_payload(t,mt,'merge',n)->'expected'->'source'),'merge_choices','{}'::jsonb);
+ perform public.apply_item_change(gen_random_uuid(),t,'update',j,'Changed two',false,1);
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'conflict' or r->>'effects'<>'0' or jsonb_array_length(r->'objects')<>0
+ or not exists(select from public.shopping_items where id=i and deleted_at is null) then raise exception 'Changed merge had effects'; end if;
+ c:=r->'conflicts'->0;d:=gen_random_uuid();
+ r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,d,'replan_merge','{}');
+ replay:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'cancelled' or replay is distinct from r then raise exception 'Old merge revived after replan'; end if;
+ -- Scenario 6: actual cancel-first and effect-first, using the same parent
+ -- and full immutable payload, without exposing a public cancel before 4.3.
+ foreach begin_cancel in array array[true,false] loop
+   l:=gen_random_uuid();i:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Fence '||l::text);
+   perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null);
+   m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+   body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+   if begin_cancel then perform shoppingapp_sync.cancel_scoped_intent(m,op,body); end if;
+   r:=public.apply_e4_list_intent_v2(m,op,body);
+   if not begin_cancel then perform shoppingapp_sync.cancel_scoped_intent(m,op,body); end if;
+   replay:=public.inspect_e4_list_receipt_v2(m,op,n);
+   if replay->>'state' is distinct from (case when begin_cancel then 'cancelled' else 'done' end)
+   or (select deleted_at is not null from public.shopping_items where id=i) is distinct from not begin_cancel
+   or (select count(*) from public.e4_archive_items where source_item_id=i)<>case when begin_cancel then 0 else 1 end
+   then raise exception 'Real cancellation fence failed'; end if;
+ end loop;
+ -- Empty explicit deletion and foreign-scope rejection.
+ l:=gen_random_uuid();insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Empty deletion');
+ m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+ body:=shoppingapp_sync.test_payload(l,m,'delete_list',n);
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'done' or jsonb_array_length(r->'objects')<>0 or not exists(select from public.shopping_lists where id=l and deleted_at is not null)
+ then raise exception 'Empty deletion failed'; end if;
+ perform set_config('request.jwt.claim.sub','49000000-0000-4000-8000-000000000002',true);
+ begin
+   perform public.apply_e4_list_intent_v2(m,op,body);
+   raise exception 'Foreign operation applied' using errcode='XX000';
+ exception when raise_exception then
+   if sqlerrm<>'Invalid origin binding' then raise; end if;
+ end;
+ perform set_config('request.jwt.claim.sub',actor::text,true);
+end;
+$$;
+
 set constraints all immediate;
 rollback;

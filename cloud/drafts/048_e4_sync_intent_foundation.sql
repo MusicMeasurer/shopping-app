@@ -1214,9 +1214,11 @@ begin
  base:=prior.payload->'expected'->scope_key->'items'->(p_item::text);
  select * into evidence from shoppingapp_sync.object_result where owner_id=prior.owner_id and operation_id=p_evidence
    and item_id=p_item and list_id=p_list;
- if not found or base is null or (not p_priority and evidence.base_snapshot is distinct from base)
+ if not found or base is null
+ or (not p_priority and evidence.outcome='archived'
+     and (evidence.final_snapshot-array['version','deleted','purchased']) is distinct from (base-array['version','purchased']))
  or (p_priority and evidence.outcome<>'archived')
- or evidence.final_version<(base->>'version')::bigint
+ or evidence.final_version<=(base->>'version')::bigint
  or evidence.outcome not in ('archived','deleted')
  then raise exception 'Equivalent outcome not proven' using errcode='55000'; end if;
  if evidence.outcome='archived' and not exists(select from public.e4_archive_completions c
@@ -1224,7 +1226,8 @@ begin
    and c.owner_id=prior.owner_id and i.ordinal=evidence.archive_ordinal and i.source_item_id=p_item)
  then raise exception 'Archive provenance unavailable' using errcode='55000'; end if;
  perform shoppingapp_sync.require_execution(prior);
- if (shoppingapp_sync.read_locked_item(prior,p_list,p_item))->>'deleted' is distinct from 'true'
+ if shoppingapp_sync.read_locked_item(prior,p_list,p_item) is distinct from evidence.final_snapshot
+ or evidence.final_snapshot->>'deleted' is distinct from 'true'
  then raise exception 'Equivalent removal not confirmed' using errcode='55000'; end if;
  insert into shoppingapp_sync.object_result(owner_id,operation_id,item_id,list_id,base_version,final_version,outcome,
     base_snapshot,final_snapshot,provenance,archive_id,archive_ordinal)
@@ -1346,8 +1349,18 @@ $$;
 create function shoppingapp_sync.conflict_observation(prior shoppingapp_sync.intent,
  p_list uuid,p_kind text,p_subject uuid)
 returns jsonb language plpgsql set search_path='' as $$
-declare live jsonb; current_list jsonb;
+declare live jsonb; current_list jsonb; actual public.shopping_lists;
 begin
+ -- In a prepared batch the whole scope is already locked. Avoid a full
+ -- scan of every item for each disputed item.
+ if p_kind='item' and prior.payload->>'mode'<>'merge'
+ and exists(select from shoppingapp_sync.execution_context where owner_id=prior.owner_id and operation_id=prior.operation_id and transaction_id=txid_current()) then
+   if p_list::text is distinct from prior.payload->'source'->>'list_id' then raise exception 'Conflict scope unavailable' using errcode='42501'; end if;
+   select * into actual from public.shopping_lists where id=p_list and owner_id=prior.owner_id;
+   return jsonb_build_object('list_available',actual.id is not null,
+      'list_deleted',case when actual.id is not null then to_jsonb(actual.deleted_at is not null) end,
+      'item',shoppingapp_sync.read_locked_item(prior,p_list,p_subject));
+ end if;
  live:=shoppingapp_sync.observe_scope(prior);
  if p_kind='list' or prior.payload->>'mode'='merge' then return live; end if;
  current_list:=live->(p_list::text);
@@ -1372,14 +1385,17 @@ begin
  if jsonb_array_length(p_choices)=0 or exists(select from jsonb_array_elements(p_choices) where jsonb_typeof(value)<>'string')
  or (select count(distinct value) from jsonb_array_elements(p_choices))<>jsonb_array_length(p_choices)
  then raise exception 'Invalid conflict choices' using errcode='22023'; end if;
- live:=shoppingapp_sync.observe_scope(prior);
- if not live ? p_list::text or (p_kind='list' and p_subject<>p_list)
- or (p_kind='item' and not (coalesce(live->(p_list::text)->'items','{}') ? p_subject::text)
-    and not (coalesce(prior.payload->'expected'->(case when prior.payload->'source'->>'list_id'=p_list::text then 'source' else 'target' end)->'items','{}') ? p_subject::text))
+ if p_list is null or (p_list::text is distinct from prior.payload->'source'->>'list_id'
+      and p_list::text is distinct from prior.payload->'target'->>'list_id')
+ or (p_kind='list' and p_subject<>p_list)
+ then raise exception 'Conflict subject outside scope' using errcode='42501'; end if;
+ live:=shoppingapp_sync.conflict_observation(prior,p_list,p_kind,p_subject);
+ if p_kind='item' and
+   coalesce((case when prior.payload->>'mode'='merge' then live->(p_list::text)->'items'->(p_subject::text) else live->'item' end),'null'::jsonb)='null'::jsonb
+   and not (coalesce(prior.payload->'expected'->(case when prior.payload->'source'->>'list_id'=p_list::text then 'source' else 'target' end)->'items','{}') ? p_subject::text)
  then raise exception 'Conflict subject outside scope' using errcode='42501'; end if;
  insert into shoppingapp_sync.conflict(owner_id,operation_id,list_id,subject_kind,subject_id,observed,choices)
- values(prior.owner_id,p_operation,p_list,p_kind,p_subject,
-   shoppingapp_sync.conflict_observation(prior,p_list,p_kind,p_subject),p_choices)
+ values(prior.owner_id,p_operation,p_list,p_kind,p_subject,live,p_choices)
  on conflict(owner_id,operation_id,list_id,subject_kind,subject_id) do update
  set revision=shoppingapp_sync.conflict.revision+
      case when (shoppingapp_sync.conflict.observed,shoppingapp_sync.conflict.choices) is distinct from (excluded.observed,excluded.choices) then 1 else 0 end,
@@ -1817,7 +1833,7 @@ begin
      and final_version=(actual->>'version')::bigint
    order by recorded_at,operation_id limit 1;
    if found then
-     priority_now:=desired<>'archived' or e.base_snapshot is distinct from base;
+     priority_now:=desired<>'archived' or (e.final_snapshot-array['version','deleted','purchased']) is distinct from (base-array['version','purchased']);
      perform shoppingapp_sync.reuse_object_result(prior.marker,prior.operation_id,nonce_now,l,item,e.operation_id,priority_now);
      perform shoppingapp_sync.clear_v2_conflict(prior,l,'item',item);
      if priority_now then perform shoppingapp_sync.notify_archive_priority(prior,l,item,e.archive_id); end if;
@@ -1826,7 +1842,7 @@ begin
    if desired='deleted' then
      select * into e from shoppingapp_sync.object_result
      where owner_id=prior.owner_id and list_id=l and item_id=item and operation_id<>prior.operation_id
-       and outcome='deleted' and base_snapshot=base and final_version=(actual->>'version')::bigint
+       and outcome='deleted' and final_snapshot=actual and final_version>(base->>'version')::bigint
      order by recorded_at,operation_id limit 1;
      if found then
        perform shoppingapp_sync.reuse_object_result(prior.marker,prior.operation_id,nonce_now,l,item,e.operation_id,false);
@@ -1864,13 +1880,28 @@ declare
  choices jsonb;
 begin
  select ip.plan into strict plan from shoppingapp_sync.intent_plan ip where ip.owner_id=prior.owner_id and ip.operation_id=prior.operation_id;
- if exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='item') then return; end if;
  if exists(select from shoppingapp_sync.list_result where owner_id=prior.owner_id and operation_id=prior.operation_id and list_id=l) then
    if not exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id)
    then perform shoppingapp_sync.finish_list_intent(prior.marker,prior.operation_id,nonce_now); end if;
    return;
  end if;
  actual:=shoppingapp_sync.observe_scope(prior)->(l::text);
+ -- Discover new independent positions even while other planned items
+ -- conflict. If one disappears independently, do not claim a new effect.
+ if plan->>'list_outcome'='delete' and actual->>'deleted'='false' then
+   for item in select key,value from jsonb_each(actual->'items') where value->>'deleted'='false' order by key loop
+     if not (prior.payload->'expected'->'source'->'items' ? item.key)
+     and not exists(select from shoppingapp_sync.object_result where owner_id=prior.owner_id and operation_id=prior.operation_id and item_id=item.key::uuid)
+     and not exists(select from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=prior.operation_id and new_item_id=item.key::uuid and result is not null)
+     then perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,nonce_now,l,'item',item.key::uuid,'["preserve","delete","archive"]'); end if;
+   end loop;
+   for item in select subject_id from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='item'
+      and not (prior.payload->'expected'->'source'->'items' ? subject_id::text)
+      and actual->'items'->(subject_id::text)->>'deleted'='true' loop
+     perform shoppingapp_sync.clear_v2_conflict(prior,l,'item',item.subject_id);
+   end loop;
+ end if;
+ if exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='item') then return; end if;
  if actual->>'deleted'='true' then
    if plan->>'list_outcome'='delete' then
      select * into evidence from shoppingapp_sync.list_result where owner_id=prior.owner_id and operation_id<>prior.operation_id and list_id=l
@@ -1890,14 +1921,7 @@ begin
    perform shoppingapp_sync.clear_v2_conflict(prior,l,'list',l);
    perform shoppingapp_sync.finish_list_intent(prior.marker,prior.operation_id,nonce_now); return;
  end if;
- -- New independent items in a list due for deletion are not covered by
- -- the original expectation. Only explicit item choices may affect them.
- for item in select key,value from jsonb_each(actual->'items') where value->>'deleted'='false' order by key loop
-   if not exists(select from shoppingapp_sync.object_result where owner_id=prior.owner_id and operation_id=prior.operation_id and item_id=item.key::uuid)
-   and not exists(select from shoppingapp_sync.decision where owner_id=prior.owner_id and operation_id=prior.operation_id and new_item_id=item.key::uuid and result is not null)
-   then perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,nonce_now,l,'item',item.key::uuid,'["preserve","delete","archive"]'); end if;
- end loop;
- if exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='item') then return; end if;
+ -- All active positions now have a resolved fate or are explicit recoveries.
  if exists(select from jsonb_each(actual->'items') where value->>'deleted'='false') then choices:='["preserve"]';
  elsif mode_now<>'delete_list' and actual->>'kind'<>'oneoff' then choices:='["preserve","delete"]';
  elsif exists(select from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=prior.operation_id and subject_kind='list') then choices:='["preserve","delete"]';
@@ -1927,6 +1951,14 @@ declare
  new_id uuid;
 begin
  live:=shoppingapp_sync.observe_scope(prior);
+ -- A dependent merge may not overtake another unresolved destructive
+ -- operation on either of its lists. Its own zero-effect replan remains
+ -- possible, and unrelated lists are never blocked.
+ if exists(select from shoppingapp_sync.intent i where i.owner_id=prior.owner_id and i.operation_id<>prior.operation_id
+      and i.terminal_at is null and i.payload->>'mode'<>'merge'
+      and i.payload->'source'->>'list_id' in (s::text,t::text)) then
+   perform shoppingapp_sync.publish_conflict(prior.marker,prior.operation_id,n,s,'list',s,'["replan_merge"]'); return;
+ end if;
  foreach scope_name in array array['source','target'] loop
    lid:=(prior.payload->scope_name->>'list_id')::uuid;
    current_expected:=jsonb_build_object('name',live->(lid::text)->'name','kind',live->(lid::text)->'kind',
@@ -2009,7 +2041,25 @@ begin
       or (p_details ? 'name' and jsonb_typeof(p_details->'name') is distinct from 'string')
    then raise exception 'Invalid purchase recovery details' using errcode='22023'; end if;
  elsif p_details is distinct from '{}'::jsonb then raise exception 'Unexpected decision details' using errcode='22023'; end if;
- d:=shoppingapp_sync.begin_decision(p_marker,p_operation,p_nonce,p_conflict,p_revision,p_decision_nonce,p_choice,p_details);
+ begin
+   d:=shoppingapp_sync.begin_decision(p_marker,p_operation,p_nonce,p_conflict,p_revision,p_decision_nonce,p_choice,p_details);
+ exception when serialization_failure then
+   select * into strict c from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation and conflict_id=p_conflict;
+   if prior.payload->>'mode'='merge' then
+     perform shoppingapp_sync.publish_conflict(p_marker,p_operation,p_nonce,c.list_id,c.subject_kind,c.subject_id,'["replan_merge"]');
+   elsif c.subject_kind='item' then
+     perform shoppingapp_sync.publish_conflict(p_marker,p_operation,p_nonce,c.list_id,c.subject_kind,c.subject_id,
+       shoppingapp_sync.completion_item_choices(prior,c.list_id,c.subject_id));
+   else
+     actual:=shoppingapp_sync.observe_scope(prior)->(c.list_id::text);
+     perform shoppingapp_sync.publish_conflict(p_marker,p_operation,p_nonce,c.list_id,c.subject_kind,c.subject_id,
+       case when actual->>'deleted'='true' then '["accept_current"]'::jsonb
+            when actual->>'available' is distinct from 'true' then '["reconcile"]'::jsonb
+            when exists(select from jsonb_each(actual->'items') where value->>'deleted'='false') then '["preserve"]'::jsonb
+            else '["preserve","delete"]'::jsonb end);
+   end if;
+   return public.inspect_e4_list_receipt_v2(p_marker,p_operation,p_nonce);
+ end;
  if d.result is not null then return public.inspect_e4_list_receipt_v2(p_marker,p_operation,p_nonce); end if;
  select * into strict c from shoppingapp_sync.conflict where owner_id=prior.owner_id and operation_id=p_operation and conflict_id=p_conflict;
  if p_choice='replan_merge' and prior.payload->>'mode'='merge' and prior.effects=0 then
