@@ -12,6 +12,8 @@
 - [История START_HERE.md · START_HERE_HISTORY.md](START_HERE_HISTORY.md)
 - [Результаты испытаний · TEST_RESULTS.md](TEST_RESULTS.md)
 
+- [Реорганизация документации · автоматическая приёмка](TEST_RESULTS.md#documentation-reorganization-acceptance)
+
 ## Записи журнала в исходном порядке
 
 - [2026-11-23 · Тест 1 на iPhone, полигон dd9ffd6](TEST_RESULTS.md#log-160)
