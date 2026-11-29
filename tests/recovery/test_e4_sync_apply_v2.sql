@@ -464,5 +464,121 @@ begin
 end;
 $$;
 
+-- Final 4.2 coverage audit: explicit delete vs new purchase, distinct
+-- archive snapshots in both arrival orders, changed purchase marks and
+-- completion after a real merge. All use the actual v2 entrypoints.
+do $$
+declare
+ actor uuid:=auth.uid();
+ l uuid; t uuid; i uuid; j uuid;
+ m uuid; m2 uuid; n uuid; n2 uuid; op uuid; op2 uuid;
+ body jsonb; body2 jsonb; r jsonb; c jsonb;
+ archive_before jsonb; newer_first boolean; keep_new boolean;
+ moved_id uuid; choice_now text;
+begin
+ -- Scenario 1: a delete-list operation must not erase a later independent
+ -- purchase without explicit consent. Both user choices are tested.
+ foreach keep_new in array array[true,false] loop
+   l:=gen_random_uuid();i:=gen_random_uuid();j:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Delete vs new '||l::text);
+   perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Original',false,null);
+   m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+   body:=shoppingapp_sync.test_payload(l,m,'delete_list',n);
+   perform public.apply_item_change(gen_random_uuid(),l,'add',j,'New purchase',false,null);
+   r:=public.apply_e4_list_intent_v2(m,op,body);
+   if r->>'state'<>'partial' or r->'objects'->0->>'item_id' is distinct from i::text
+   or not exists(select from public.shopping_items where id=j and deleted_at is null)
+   or not exists(select from public.shopping_lists where id=l and deleted_at is null)
+   then raise exception 'Delete list erased an unaccounted purchase'; end if;
+   select value into strict c from jsonb_array_elements(r->'conflicts') where value->>'subject_id'=j::text;
+   choice_now:=case when keep_new then 'preserve' else 'delete' end;
+   r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),choice_now,'{}');
+   if keep_new then
+     select value into strict c from jsonb_array_elements(r->'conflicts') where value->>'subject_kind'='list';
+     r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'preserve','{}');
+   end if;
+   if r->>'state'<>'done' or (select deleted_at is null from public.shopping_items where id=j) is distinct from keep_new
+   or (select deleted_at is null from public.shopping_lists where id=l) is distinct from keep_new
+   or exists(select from public.e4_archive_items where source_item_id in(i,j))
+   then raise exception 'Explicit delete-list decision failed'; end if;
+ end loop;
+ -- Scenario 3/9/10: different versions of the same purchase, both orders.
+ -- An old request arriving first cannot silently archive a newer quantity;
+ -- once a version is confirmed, later competing requests cannot change it.
+ foreach newer_first in array array[true,false] loop
+   l:=gen_random_uuid();i:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Archive versions '||l::text);
+   perform public.apply_e4_item_change(gen_random_uuid(),l,'add',i,'Milk',true,null,2,'l');
+   m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+   body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+   perform public.apply_e4_item_change(gen_random_uuid(),l,'update',i,'Milk',true,1,3,'l');
+   m2:=(shoppingapp_sync.capture_list(l)).marker;n2:=gen_random_uuid();op2:=shoppingapp_sync.operation_key(actor,m2,n2);
+   body2:=shoppingapp_sync.test_payload(l,m2,'all_purchased',n2);
+   if newer_first then
+     r:=public.apply_e4_list_intent_v2(m2,op2,body2);
+     if r->>'state'<>'done' then raise exception 'New snapshot not archived'; end if;
+     select to_jsonb(x) into strict archive_before from public.e4_archive_items x where x.source_item_id=i;
+     r:=public.apply_e4_list_intent_v2(m,op,body);
+     if r->>'state'<>'done' or r->'objects'->0->>'provenance'<>'archive_priority'
+     or not exists(select from shoppingapp_internal.account_feed_events where account_id=actor and entity_id=i
+       and semantics->>'operation_id'=op::text and semantics->>'event_reason'='archived')
+     then raise exception 'Older archive did not yield with notice'; end if;
+   else
+     r:=public.apply_e4_list_intent_v2(m,op,body);
+     if r->>'state'<>'conflict' or exists(select from public.e4_archive_items where source_item_id=i)
+     then raise exception 'Stale archive applied without decision'; end if;
+     c:=r->'conflicts'->0;
+     r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'archive','{}');
+     if r->>'state'<>'done' then raise exception 'Explicit current archive failed'; end if;
+     select to_jsonb(x) into strict archive_before from public.e4_archive_items x where x.source_item_id=i;
+     r:=public.apply_e4_list_intent_v2(m2,op2,body2);
+     if r->>'state'<>'done' or r->'objects'->0->>'provenance'<>'equivalent'
+     then raise exception 'Equivalent newer archive not recognized'; end if;
+   end if;
+   if (select count(*) from public.e4_archive_items where source_item_id=i)<>1
+   or (select to_jsonb(x) from public.e4_archive_items x where x.source_item_id=i) is distinct from archive_before
+   or (archive_before->>'quantity')::numeric is distinct from 3::numeric
+   then raise exception 'Different archive versions changed confirmed archive'; end if;
+ end loop;
+ -- Scenario 2: a changed mark changes marked_only outcome, but not the
+ -- result of all_purchased. The latter must not invent a conflict.
+ foreach newer_first in array array[true,false] loop
+   l:=gen_random_uuid();i:=gen_random_uuid();
+   insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Mark change '||l::text);
+   perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Milk',false,null);
+   m:=(shoppingapp_sync.capture_list(l)).marker;n:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);
+   body:=shoppingapp_sync.test_payload(l,m,case when newer_first then 'marked_only' else 'all_purchased' end,n);
+   perform public.apply_item_change(gen_random_uuid(),l,'update',i,'Milk',true,1);
+   r:=public.apply_e4_list_intent_v2(m,op,body);
+   if newer_first then
+     if r->>'state'<>'conflict' or not exists(select from public.shopping_items where id=i and purchased and deleted_at is null)
+     then raise exception 'Changed mark silently discarded'; end if;
+     c:=r->'conflicts'->0;
+     r:=public.resolve_e4_list_conflict_v2(m,op,n,(c->>'conflict_id')::uuid,(c->>'revision')::bigint,gen_random_uuid(),'archive','{}');
+   end if;
+   if r->>'state'<>'done' or (select count(*) from public.e4_archive_items where source_item_id=i)<>1
+   then raise exception 'Mark equivalence or resolution failed'; end if;
+ end loop;
+ -- Scenario 8, reverse order: a confirmed merge cannot be undone by an
+ -- older completion request for its source. Its new destination survives.
+ l:=gen_random_uuid();t:=gen_random_uuid();i:=gen_random_uuid();
+ insert into public.shopping_lists(id,owner_id,name) values(l,actor,'Reverse source'),(t,actor,'Reverse target');
+ perform public.apply_item_change(gen_random_uuid(),l,'add',i,'Moved purchase',true,null);
+ m:=(shoppingapp_sync.capture_list(l)).marker;m2:=(shoppingapp_sync.capture_list(t)).marker;
+ n:=gen_random_uuid();n2:=gen_random_uuid();op:=shoppingapp_sync.operation_key(actor,m,n);op2:=shoppingapp_sync.operation_key(actor,m,n2);
+ body:=shoppingapp_sync.test_payload(l,m,'all_purchased',n);
+ body2:=shoppingapp_sync.test_payload(l,m,'merge',n2);
+ body2:=body2||jsonb_build_object('target',jsonb_build_object('list_id',t,'marker',m2),
+ 'expected',(body2->'expected')||jsonb_build_object('target',shoppingapp_sync.test_payload(t,m2,'merge',n2)->'expected'->'source'),'merge_choices','{}'::jsonb);
+ r:=public.apply_e4_list_intent_v2(m,op2,body2);
+ moved_id:=(r->'objects'->0->>'destination_item_id')::uuid;
+ if r->>'state'<>'done' or moved_id is null or moved_id=i then raise exception 'Reverse merge failed'; end if;
+ r:=public.apply_e4_list_intent_v2(m,op,body);
+ if r->>'state'<>'conflict' or not exists(select from public.shopping_items where id=moved_id and list_id=t and deleted_at is null)
+ or exists(select from public.e4_archive_items where source_item_id=i)
+ then raise exception 'Late completion changed merged data'; end if;
+end;
+$$;
+
 set constraints all immediate;
 rollback;
