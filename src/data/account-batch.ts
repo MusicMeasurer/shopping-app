@@ -62,7 +62,7 @@ export function flushAccountBatch(
         const outcome = data[index]
         if (outcome?.receipt !== undefined) {
           const receipt = await traceSync('receipt-validate', async () => parseRemoteMutationReceipt(outcome.receipt, mutation.operationId))
-          await traceSync('receipt-store', () => storage.commitAccountReceipt(accountId, receipt.operationId, mutation.listId, mutation.itemId, receipt.itemVersion))
+          await traceSync('receipt-store', () => storage.commitAccountReceipt(accountId, receipt.operationId, mutation.listId, mutation.itemId, receipt.itemVersion,receipt.listRevision))
           unresolved.delete(mutation.operationId)
           continue
         }

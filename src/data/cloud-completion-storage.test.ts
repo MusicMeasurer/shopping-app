@@ -310,3 +310,43 @@ it('applies exact partial tombstones atomically, retaining disputed items and th
   expect(await again.cancelUnsentAccountCompletion(request)).toBe(false)
   await again.close()
 })
+
+it('retains the original marker and confirmed add/update/delete dependencies across restart',async()=>{
+  const name='origin-chain-'+crypto.randomUUID(),accountId=crypto.randomUUID(),db=createStorage(name)
+  const localListId='groceries',remoteListId=crypto.randomUUID(),operationId=crypto.randomUUID()
+  const milk=createItem(localListId,'Milk'),tea=createItem(localListId,'Tea'),bread=createItem(localListId,'Bread')
+  await db.bindAccountList(accountId,localListId,remoteListId)
+  await db.cacheAccountListMetadata(accountId,[{id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent',position:0,revision:2}])
+  for(const item of [milk,tea]){
+    await db.saveAccountItem(accountId,item)
+    await db.recordAccountItemVersion(accountId,remoteListId,item.id,1)
+  }
+  const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+    snapshot:{kind:'permanent',name:'Groceries',revision:2,items:[milk,tea].map(item=>({id:item.id,version:1,
+      name:item.name,purchased:false,quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString()}))}}
+  expect(await db.cacheAccountListOrigins(accountId,[origin])).toBe(true)
+  const mark=crypto.randomUUID(),add=crypto.randomUUID(),remove=crypto.randomUUID()
+  await db.saveAccountEdit(accountId,{kind:'cloud-update',operationId:mark,localListId,remoteListId,itemId:milk.id,
+    expectedVersion:1,item:{...milk,purchased:true}})
+  await db.claimAccountPending(accountId,mark)
+  await db.commitAccountReceipt(accountId,mark,remoteListId,milk.id,2,3)
+  await db.saveAccountEdit(accountId,{kind:'cloud-add',operationId:add,localListId,remoteListId,itemId:bread.id,item:bread})
+  await db.claimAccountPending(accountId,add)
+  await db.commitAccountReceipt(accountId,add,remoteListId,bread.id,1,4)
+  await db.saveAccountEdit(accountId,{kind:'cloud-delete',operationId:remove,localListId,remoteListId,itemId:tea.id,expectedVersion:1})
+  await db.claimAccountPending(accountId,remove)
+  await db.commitAccountReceipt(accountId,remove,remoteListId,tea.id,2,5)
+  await db.close()
+  const reopened=createStorage(name)
+  const saved=await reopened.prepareSavedListIntent(accountId,localListId,operationId,'all_purchased')
+  expect(saved.identity.marker).toBe(origin.marker)
+  expect(saved.payload.item_dependencies).toEqual({[remoteListId]:{[milk.id]:[mark],[bread.id]:[add],[tea.id]:[remove]}})
+  expect(saved.payload.expected).toEqual({source:{name:'Groceries',kind:'permanent',items:{
+    [milk.id]:{version:2,name:'Milk',purchased:true,quantity:null,unit:null},
+    [bread.id]:{version:1,name:'Bread',purchased:false,quantity:null,unit:null}}}})
+  const request={accountId,operationId,localListId,remoteListId,name:'Groceries',mode:'all_purchased' as const,createdAt:100}
+  await expect(reopened.queueAccountCompletion(request,false,{...saved,payload:{...saved.payload,item_dependencies:{}}})).rejects.toThrow()
+  await reopened.queueAccountCompletion(request,false,saved)
+  expect((await reopened.readAccountCompletionRequests(accountId))[0].v2?.saved).toEqual(saved)
+  await reopened.close()
+})

@@ -389,7 +389,7 @@ export function createAccountSync(
     commitReceipt: async (mutation, receipt) => {
       assertActive()
       try {
-        await traceSync('receipt-store', () => storage.commitAccountReceipt(accountId, mutation.operationId, mutation.listId, mutation.itemId, receipt.itemVersion))
+        await traceSync('receipt-store', () => storage.commitAccountReceipt(accountId, mutation.operationId, mutation.listId, mutation.itemId, receipt.itemVersion,receipt.listRevision))
         activeOperations.delete(mutation.operationId)
       } catch (error) { if (isActive()) {
         if (storage.markAccountItemSyncFailed) await storage.markAccountItemSyncFailed(accountId,mutation.operationId).catch(() => ledger?.fail(accountId,mutation.operationId))

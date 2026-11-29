@@ -13,7 +13,7 @@ import { verifyReceiptArchives,mergeVerifiedArchive,type CloudArchiveCompletion,
 import type { CloudListChange } from './e4-cloud-list-operations'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { CompletionMode } from './cloud-completion-rpc'
-import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListOrigin } from './list-intent-origin'
+import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListOrigin, type OriginItemStep, projectOriginItems, makeSavedListIntent, type ListIntentMode } from './list-intent-origin'
 import { PendingOperationMissingError, type PendingItemOperation, type CloudPendingOperation } from './pending-operations'
 import type { ItemCancellation, ItemCancellationReceipt } from './item-cancellation'
 
@@ -144,6 +144,17 @@ function intentSnapshotMatches(saved:SavedListIntent,scope:'source'|'target',met
   })
 }
 
+function matchesOriginProjection(saved:SavedListIntent,scope:'source'|'target',mapping:ScopedListMapping):boolean{
+  if(!mapping.origin)return false
+  const projected=projectOriginItems(mapping.origin,mapping.originSteps)
+  const expected=(saved.payload.expected as Record<string,unknown>)[scope]
+  const deps=saved.payload.item_dependencies as Record<string,unknown>
+  return stableIntentJson(expected)===stableIntentJson(projected.expected)&&
+    stableIntentJson(deps[mapping.remoteListId]??{})===stableIntentJson(projected.dependencies)
+}
+function exactDependencyScopes(saved:SavedListIntent,scopes:readonly string[]):boolean{
+  return Object.keys(saved.payload.item_dependencies as Record<string,unknown>).every(id=>scopes.includes(id))
+}
 function wireMergeChoices(choices:ReadonlyMap<string,MergeChoice>) {
   return Object.fromEntries([...choices].sort(([a],[b])=>a.localeCompare(b)).map(([key,value])=>[key,{
     keep_id:value.keepId,renamed:Object.fromEntries(Object.entries(value.renamed).sort(([a],[b])=>a.localeCompare(b))),
@@ -158,7 +169,7 @@ function stableIntentJson(value:unknown):string {
 
 interface ScopedListMapping {
   key: string; accountId: string; localListId: string; remoteListId: string
-  symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin
+  symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin; originSteps?: OriginItemStep[]
 }
 
 function mergeTouches(merge: QueuedListMerge | undefined, id: string) {
@@ -1932,6 +1943,7 @@ export function createStorage(name = 'shopping-app') {
           op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&(id=>id===remoteListId)(v.remoteListId))):
           (id=>id===remoteListId)(op.remoteListId)))throw new Error('Требуется сверка несинхронизированных изменений.')
           if(!mapping||mapping.pendingMetadata?.length||mapping.origin?.marker!==v2.saved.identity.marker||
+            !exactDependencyScopes(v2.saved,[remoteListId])||!matchesOriginProjection(v2.saved,'source',mapping)||
             !intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,versions,remoteListId))
             throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
         }
@@ -2534,7 +2546,7 @@ export function createStorage(name = 'shopping-app') {
           for(const id of terminalScopes){
             const row=byRemote.get(id)
             if(!row)throw new Error('Terminal list mapping missing')
-            const {origin:_origin,pendingMerge:_merge,...rest}=row
+            const {origin:_origin,originSteps:_steps,pendingMerge:_merge,...rest}=row
             // Clear only the matched merge parent; other scopes were fenced.
             const result=terminalState.receipt.lists.find(r=>r.list_id===id)
             const confirmed={...rest,cloudRevision:Math.max(rest.cloudRevision??0,Number(result?.final_revision??0))}
@@ -2962,7 +2974,7 @@ export function createStorage(name = 'shopping-app') {
               remote.purchased!==item.purchased||remote.quantity!==(item.quantity??null)||remote.unit!==(item.unit??null)||
               Date.parse(remote.createdAt)!==item.createdAt
           })){await tx.done;return false}
-          updates.push({...row,origin})
+          updates.push({...row,origin,originSteps:[]})
         }
         for(const row of updates)await mappings.put(row)
         await tx.done;return true
@@ -2974,6 +2986,23 @@ export function createStorage(name = 'shopping-app') {
       const row=deleted?undefined:await tx.objectStore('accountListMappings').get(accountKey(accountId,localListId))
       await tx.done
       return row?.origin?.ownerId===accountId&&row.origin.listId===row.remoteListId?row.origin:undefined
+    },
+    /** Read the original marker and its confirmed ordinary receipt chain.
+     * Enqueue rechecks the exact projection in its own transaction. */
+    async prepareSavedListIntent(accountId:string,localListId:string,nonce:string,mode:ListIntentMode,
+      pair?:{targetLocalListId:string;choices:ReadonlyMap<string,MergeChoice>}):Promise<SavedListIntent>{
+      const tx=(await database).transaction(['accountDeletions','accountListMappings'])
+      const deleted=await tx.objectStore('accountDeletions').get(accountId)
+      const store=tx.objectStore('accountListMappings')
+      const source=deleted?undefined:await store.get(accountKey(accountId,localListId))
+      const target=deleted||!pair?undefined:await store.get(accountKey(accountId,pair.targetLocalListId))
+      await tx.done
+      if(!source?.origin||source.origin.ownerId!==accountId||source.origin.listId!==source.remoteListId||
+        (pair&&(!target?.origin||target.origin.ownerId!==accountId||target.origin.listId!==target.remoteListId)))
+        throw new Error('Требуется сверка исходного снимка.')
+      return makeSavedListIntent(source.origin,nonce,mode,pair&&target?.origin?
+        {target:target.origin,choices:wireMergeChoices(pair.choices)}:undefined,
+        {source:source.originSteps??[],target:target?.originSteps})
     },
     async readAccountListMappings(accountId: string): Promise<ScopedListMapping[]> {
       accountKey(accountId, 'check')
@@ -3027,6 +3056,8 @@ export function createStorage(name = 'shopping-app') {
           if(source.remoteListId!==sourceScope?.list_id||target.remoteListId!==targetScope?.list_id||
             source.origin?.marker!==v2.saved.identity.marker||
             target.origin?.marker!==(v2.saved.payload.target as {marker:string}).marker||
+            !exactDependencyScopes(v2.saved,[source.remoteListId,target.remoteListId])||
+            !matchesOriginProjection(v2.saved,'source',source)||!matchesOriginProjection(v2.saved,'target',target)||
             !intentSnapshotMatches(v2.saved,'source',projected.get(sourceId),current.items.filter(i=>i.listId===sourceId),versions,source.remoteListId)||
             !intentSnapshotMatches(v2.saved,'target',projected.get(targetId),current.items.filter(i=>i.listId===targetId),versions,target.remoteListId)||
             stableIntentJson(v2.saved.payload.merge_choices)!==stableIntentJson(wireMergeChoices(choices)))throw new ListMergeConflict()
@@ -3309,13 +3340,13 @@ export function createStorage(name = 'shopping-app') {
       }, true)
     },
     /** Atomically record an acknowledged RPC receipt and remove its exact queued operation. */
-    async commitAccountReceipt(accountId: string, operationId: string, remoteListId: string, itemId: string, version: number): Promise<void> {
+    async commitAccountReceipt(accountId: string, operationId: string, remoteListId: string, itemId: string, version: number,listRevision?:number): Promise<void> {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(remoteListId) ||
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(itemId) ||
           !Number.isSafeInteger(version) || version < 0) throw new Error('Invalid server receipt')
       const key = accountKey(accountId, operationId)
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountSyncEvents', 'accountOperations', 'accountItemVersions'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountSyncEvents', 'accountOperations', 'accountItemVersions','accountListMappings'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       const pending = await tx.objectStore('accountOperations').get(key)
       if (!pending || pending.operation.kind === 'upsert' || pending.operation.kind === 'delete' ||
@@ -3337,6 +3368,29 @@ export function createStorage(name = 'shopping-app') {
         await tx.done
         listSyncLedger.queued(accountId, operationId, [pending.operation.localListId], 'items', [itemId])
         return
+      }
+      // Record the ordinary receipt before the queue head disappears.
+      // An absent/inconsistent receipt or discontinuous chain invalidates
+      // the unused origin rather than inventing evidence or rebasing it.
+      const mappings=tx.objectStore('accountListMappings')
+      const mapping=await mappings.get(accountKey(accountId,pending.operation.localListId))
+      if(mapping?.origin&&mapping.remoteListId===remoteListId){
+        const op=pending.operation
+        const after=op.kind==='cloud-delete'?null:{version,name:op.item.name,purchased:op.item.purchased,
+          quantity:op.item.quantity??null,unit:op.item.unit??null}
+        const step:OriginItemStep={operationId,itemId,action:op.kind==='cloud-add'?'add':op.kind==='cloud-delete'?'delete':'update',
+          beforeVersion:op.kind==='cloud-add'?null:op.expectedVersion,afterVersion:version,listRevision:listRevision??-1,after}
+        try{
+          if(pending.conflict||pending.deferred||pending.neverDispatched||
+            mapping.origin.ownerId!==accountId||mapping.origin.listId!==remoteListId||
+            (op.kind==='cloud-add'?previous!==undefined:previous?.version!==op.expectedVersion))throw new Error('Unconfirmed dependency')
+          const steps=[...(mapping.originSteps??[]),step]
+          projectOriginItems(mapping.origin,steps)
+          await mappings.put({...mapping,originSteps:steps})
+        }catch{
+          const {origin:_origin,originSteps:_steps,...rest}=mapping
+          await mappings.put(rest)
+        }
       }
       if (pending.following) {
         const head = pending.operation

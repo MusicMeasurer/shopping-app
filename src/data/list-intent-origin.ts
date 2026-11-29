@@ -294,15 +294,48 @@ export type ListIntentMode='marked_only'|'all_purchased'|'none_purchased'|'archi
 /** Prepare exclusively from the persisted, previously confirmed origin.
  * A caller with pending dependencies must reconcile/prove its projection
  * before enqueueing; this helper does not refresh or infer a marker. */
+export type OriginItemFields=Readonly<{version:number;name:string;purchased:boolean;quantity:number|null;unit:string|null}>
+/** A candidate chain from actual ordinary mutation receipts, not proof of
+ * a retained server effect. 048 independently verifies every operation ID
+ * and the exact projected snapshot before executing a list intention. */
+export type OriginItemStep=Readonly<{operationId:string;itemId:string;action:'add'|'update'|'delete';
+  beforeVersion:number|null;afterVersion:number;listRevision:number;after:OriginItemFields|null}>
+export function projectOriginItems(origin:ListOrigin,steps:readonly OriginItemStep[]=[]){
+  const fields=(i:OriginItemFields):OriginItemFields=>({version:integer(i.version),name:name(i.name),
+    purchased:i.purchased,quantity:i.quantity,unit:i.unit})
+  const items=new Map(origin.snapshot.items.map(i=>[entityId(i.id),fields(i)]))
+  const dependencies:Record<string,string[]>={}
+  const revisions=new Map<string,number>(),seen=new Set<string>(),removed=new Set<string>()
+  for(const step of steps){
+    const id=entityId(step.itemId),op=entityId(step.operationId),before=items.get(id)
+    if(seen.has(op)||removed.has(id)||integer(step.listRevision)<=(revisions.get(id)??origin.snapshot.revision)||
+      step.beforeVersion!==(before?.version??null)||integer(step.afterVersion)!==(before?before.version+1:1)||
+      !['add','update','delete'].includes(step.action)||(step.action==='add')!==!before||
+      (step.action==='delete')!==(step.after===null))throw error()
+    if(step.after){
+      const after=fields(step.after)
+      if(after.version!==step.afterVersion||typeof after.purchased!=='boolean'||
+        (after.quantity!==null&&(!Number.isFinite(after.quantity)||after.quantity<=0))||
+        (after.unit!==null&&(typeof after.unit!=='string'||!after.unit.trim())))throw error()
+      items.set(id,after)
+    }else{items.delete(id);removed.add(id)}
+    seen.add(op);revisions.set(id,step.listRevision);(dependencies[id]??=[]).push(op)
+  }
+  return {expected:{name:origin.snapshot.name,kind:origin.snapshot.kind,items:Object.fromEntries(items)},dependencies}
+}
 export async function makeSavedListIntent(source:ListOrigin,nonce:string,mode:ListIntentMode,
-  pair?:{target:ListOrigin;choices:Readonly<Record<string,unknown>>}):Promise<SavedListIntent>{
-  const expected=(origin:ListOrigin)=>({name:origin.snapshot.name,kind:origin.snapshot.kind,
-    items:Object.fromEntries(origin.snapshot.items.map(i=>[i.id,{version:i.version,name:i.name,purchased:i.purchased,
-      quantity:i.quantity,unit:i.unit}]))})
+  pair?:{target:ListOrigin;choices:Readonly<Record<string,unknown>>},
+  steps?:{source:readonly OriginItemStep[];target?:readonly OriginItemStep[]}):Promise<SavedListIntent>{
+  const sourceProjection=projectOriginItems(source,steps?.source)
+  const targetProjection=pair?projectOriginItems(pair.target,steps?.target):undefined
+  if(!pair&&steps?.target?.length)throw error()
+  const dependencies:Record<string,Record<string,string[]>>={}
+  if(Object.keys(sourceProjection.dependencies).length)dependencies[source.listId]=sourceProjection.dependencies
+  if(pair&&targetProjection&&Object.keys(targetProjection.dependencies).length)dependencies[pair.target.listId]=targetProjection.dependencies
   const identity=await listIntentIdentity(source,nonce)
   if((mode==='merge')!==(pair!==undefined)||pair&&pair.target.ownerId!==source.ownerId)throw error()
   const payload:Record<string,unknown>={nonce,mode,source:{list_id:source.listId,marker:source.marker},
-    item_dependencies:{},expected:{source:expected(source),...(pair?{target:expected(pair.target)}:{})}}
+    item_dependencies:dependencies,expected:{source:sourceProjection.expected,...(targetProjection?{target:targetProjection.expected}:{})}}
   if(pair){payload.target={list_id:pair.target.listId,marker:pair.target.marker};payload.merge_choices=structuredClone(pair.choices)}
   const saved={identity,payload}
   receiptScopes(saved)

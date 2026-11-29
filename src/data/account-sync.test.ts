@@ -218,7 +218,7 @@ describe('account-scoped sync binding', () => {
     ])
     await test.sync.flush()
     expect(test.rpc).toHaveBeenCalledTimes(1)
-    expect(test.commitAccountReceipt).toHaveBeenCalledExactlyOnceWith(accountId, operationId, listId, itemId, 1)
+    expect(test.commitAccountReceipt).toHaveBeenCalledExactlyOnceWith(accountId, operationId, listId, itemId, 1,2)
     expect(test.acknowledgeAccountPending).not.toHaveBeenCalled()
   })
   it('rejects unscoped pending deletes until durable list mapping exists', async () => {
