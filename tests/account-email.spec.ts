@@ -1020,3 +1020,60 @@ test('item indicators: hidden unsent deletion is accessible and can be shown and
   await expect(page.getByText('Осталось: 2',{exact:true})).toBeVisible()
   expect(calls.filter(call=>call.path.endsWith('/push_e4_account_changes') || call.path.endsWith('/cancel_e4_item_edit'))).toHaveLength(0)
 })
+
+
+test('SYNC-UI: new durable work interrupts confirmed success and remains accessible in both styles', async ({page}) => {
+  await openItemSyncFixture(page)
+  const profile = page.locator('.profile-menu-trigger')
+  const dialog = page.getByRole('dialog',{name:'Синхронизация',exact:true})
+  const settings = page.getByRole('dialog',{name:'Настройки приложения'})
+  const changeStyle = async (size: 'Стандартный' | 'Крупный') => {
+    await page.getByRole('button',{name:'Настройки',exact:true}).click()
+    await settings.getByRole('radio',{name:size+' (горизонтальная лента)',exact:true}).check()
+    await settings.getByRole('radio',{name:size,exact:true}).check()
+    await settings.getByRole('button',{name:'Сохранить',exact:true}).click()
+  }
+  await changeStyle('Стандартный')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const writes: Record<string,unknown>[] = []
+  const rpc = `**${fixturePath}/rest/v1/rpc/push_e4_account_changes**`
+  await page.route(rpc,async route => {
+    writes.push(...route.request().postDataJSON().p_operations)
+    await gate
+    await route.fulfill({status:503,json:{message:'Held test write'}})
+  })
+  try {
+    const input = page.getByLabel('Что нужно купить?',{exact:false})
+    await input.fill('Новая операция во время успеха')
+    await profile.click()
+    await page.getByRole('button',{name:'Синхронизация',exact:true}).click()
+    await expect(dialog.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    // Inject a late submission callback, not a physical tap through the modal.
+    // The real React handler, durable queue and ledger must publish the new work.
+    await page.evaluate(() => {
+      const field = document.getElementById('item-name') as HTMLTextAreaElement | null
+      if (!field?.form) throw new Error('Item form unavailable')
+      field.form.requestSubmit()
+    })
+    await expect(dialog.getByRole('group',{name:'Ожидающие операции'})).toContainText('Новая операция во время успеха')
+    await expect.poll(()=>writes.length).toBeGreaterThan(0)
+    await expect(dialog.getByText('Все данные синхронизированы',{exact:true})).toHaveCount(0)
+    // Observe beyond the original 3 s success deadline while the write is held.
+    await page.waitForTimeout(3200)
+    await expect(dialog).toBeVisible()
+    await expect(dialog.locator('.sync-workspace-row').filter({hasText:'Новая операция во время успеха'})).toBeVisible()
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+    await dialog.getByRole('button',{name:'Назад',exact:true}).click()
+    await expect(input).toHaveValue('')
+    await expect(page.getByRole('heading',{name:'Проверка товаров',exact:true})).toBeVisible()
+    await changeStyle('Крупный')
+    await profile.click()
+    await page.getByRole('button',{name:'Синхронизация (1)',exact:true}).click()
+    await expect(dialog.locator('.sync-workspace-row').filter({hasText:'Новая операция во время успеха'})).toBeVisible()
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+    await expect(dialog.getByText('Все данные синхронизированы',{exact:true})).toHaveCount(0)
+    await dialog.getByRole('button',{name:'Назад',exact:true}).click()
+  } finally { release() }
+})
