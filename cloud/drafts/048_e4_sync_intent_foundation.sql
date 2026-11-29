@@ -210,5 +210,57 @@ begin
  return prior;
 end;
 $$;
-revoke all on all functions in schema shoppingapp_sync from public,anon,authenticated;
+-- Read-only inspection is deliberately separate from claiming an operation.
+-- Missing evidence means unknown, never proof that zero effects occurred.
+create function shoppingapp_sync.inspect_intent(p_marker uuid,p_operation uuid,p_nonce uuid)
+returns jsonb language plpgsql set search_path='' as $
+declare
+ actor uuid := auth.uid();
+ policy shoppingapp_sync.retention;
+ prior shoppingapp_sync.intent;
+begin
+ if current_setting('transaction_isolation') <> 'read committed' then
+   raise exception 'Operation requires READ COMMITTED' using errcode='0A000';
+ end if;
+ if actor is null or p_marker is null or p_operation is null or p_nonce is null
+    or p_operation is distinct from shoppingapp_sync.operation_key(actor,p_marker,p_nonce) then
+   raise exception 'Invalid operation' using errcode='22023';
+ end if;
+ perform pg_advisory_xact_lock_shared(shoppingapp_deletion.lock_key(actor));
+ if not shoppingapp_deletion.account_is_active() or not exists(select from auth.users where id=actor) then
+   raise exception 'Account unavailable' using errcode='42501';
+ end if;
+ select * into strict policy from shoppingapp_sync.retention where singleton for share;
+ -- Use the same lock as apply/cancel; never observe a provisional claim as
+ -- a durable receipt, and never reserve or create the missing operation.
+ perform pg_advisory_xact_lock(hashtextextended(actor::text || ':' || p_operation::text,48));
+ select * into prior from shoppingapp_sync.intent
+ where owner_id=actor and operation_id=p_operation and marker=p_marker;
+ if not found then return jsonb_build_object('operation_id',p_operation,'state','unknown'); end if;
+ return jsonb_build_object('operation_id',prior.operation_id,'state',prior.state,
+   'effects',prior.effects,'terminal_at',prior.terminal_at);
+end;
+$;
+
+-- Candidate API contracts; keep execute revoked until the atomic protocol
+-- cutover. No public claim/apply/cancel endpoint before payload validation and
+-- real effect writers are implemented. The private relation is not exposed.
+create function public.capture_e4_list_origin_v2(p_list uuid)
+returns jsonb language plpgsql security definer set search_path='' as $
+declare source shoppingapp_sync.origin;
+begin
+ source := shoppingapp_sync.capture_list(p_list);
+ return jsonb_build_object('marker',source.marker,'owner_id',source.owner_id,
+   'list_id',source.list_id,'issued_at',source.issued_at,'snapshot',source.snapshot);
+end;
+$;
+create function public.inspect_e4_list_intent_v2(p_marker uuid,p_operation uuid,p_nonce uuid)
+returns jsonb language sql security definer set search_path='' as $
+ select shoppingapp_sync.inspect_intent(p_marker,p_operation,p_nonce)
+$;
+revoke all on function public.capture_e4_list_origin_v2(uuid),
+ public.inspect_e4_list_intent_v2(uuid,uuid,uuid) from public,anon,authenticated,service_role;
+revoke all on schema shoppingapp_sync from service_role;
+revoke all on all tables in schema shoppingapp_sync from service_role;
+revoke all on all functions in schema shoppingapp_sync from public,anon,authenticated,service_role;
 commit;

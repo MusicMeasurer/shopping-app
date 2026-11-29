@@ -93,3 +93,103 @@ begin
 end;
 $$;
 rollback;
+
+-- Rehearse the two candidate read contracts without activating the protocol.
+-- Temporary grants are rolled back; actual application roles cannot call them yet.
+begin;
+do $$
+begin
+ if has_function_privilege('authenticated','public.capture_e4_list_origin_v2(uuid)','execute')
+ or has_function_privilege('anon','public.capture_e4_list_origin_v2(uuid)','execute')
+ or has_function_privilege('service_role','public.inspect_e4_list_intent_v2(uuid,uuid,uuid)','execute')
+ or has_function_privilege('authenticated','public.inspect_e4_list_intent_v2(uuid,uuid,uuid)','execute')
+ or has_schema_privilege('service_role','shoppingapp_sync','usage') then
+   raise exception 'Candidate RPC or private schema exposed before cutover';
+ end if;
+end;
+$$;
+insert into auth.users(id) values ('48000000-0000-4000-8000-000000000011'),
+ ('48000000-0000-4000-8000-000000000012');
+insert into public.shopping_lists(id,owner_id,name) values
+ ('48000000-0000-4000-8000-000000000021','48000000-0000-4000-8000-000000000011','Origin API A'),
+ ('48000000-0000-4000-8000-000000000022','48000000-0000-4000-8000-000000000012','Origin API B');
+select set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000011',true);
+grant execute on function public.capture_e4_list_origin_v2(uuid),
+ public.inspect_e4_list_intent_v2(uuid,uuid,uuid) to authenticated;
+set local role authenticated;
+do $$
+declare
+ own_list uuid := '48000000-0000-4000-8000-000000000021';
+ foreign_list uuid := '48000000-0000-4000-8000-000000000022';
+ snap jsonb;
+ marker uuid;
+ nonce uuid := gen_random_uuid();
+ op uuid;
+ receipt jsonb;
+begin
+ snap := public.capture_e4_list_origin_v2(own_list);
+ marker := (snap->>'marker')::uuid;
+ op := left(encode(sha256(convert_to('shoppingapp-list-v2:'||auth.uid()::text||':'||
+    marker::text||':'||nonce::text,'UTF8')),'hex'),32)::uuid;
+ if snap->>'owner_id' is distinct from auth.uid()::text
+ or snap->>'list_id' is distinct from own_list::text
+ or snap->'snapshot'->>'name' is distinct from 'Origin API A'
+ or public.capture_e4_list_origin_v2(own_list) is distinct from snap then
+   raise exception 'Incoherent capture envelope';
+ end if;
+ receipt := public.inspect_e4_list_intent_v2(marker,op,nonce);
+ if receipt->>'state' is distinct from 'unknown' or receipt ? 'effects' then
+   raise exception 'Absent receipt falsely reports zero effects';
+ end if;
+ perform set_config('test.sync_marker',marker::text,true);
+ perform set_config('test.sync_nonce',nonce::text,true);
+ perform set_config('test.sync_op',op::text,true);
+ begin
+   perform public.capture_e4_list_origin_v2(foreign_list);
+   raise exception 'Foreign list capture accepted' using errcode='XX000';
+ exception when insufficient_privilege then null;
+ end;
+end;
+$$;
+reset role;
+do $$
+declare
+ marker uuid := current_setting('test.sync_marker')::uuid;
+ nonce uuid := current_setting('test.sync_nonce')::uuid;
+ op uuid := current_setting('test.sync_op')::uuid;
+begin
+ if exists(select from shoppingapp_sync.intent where operation_id=op) then
+   raise exception 'Inspection created an intent';
+ end if;
+ perform shoppingapp_sync.cancel_zero_effect(marker,op,jsonb_build_object('nonce',nonce));
+end;
+$$;
+set local role authenticated;
+do $$
+declare
+ marker uuid := current_setting('test.sync_marker')::uuid;
+ nonce uuid := current_setting('test.sync_nonce')::uuid;
+ op uuid := current_setting('test.sync_op')::uuid;
+ receipt jsonb;
+begin
+ receipt := public.inspect_e4_list_intent_v2(marker,op,nonce);
+ if receipt->>'state' is distinct from 'cancelled' or receipt->>'effects' is distinct from '0' then
+   raise exception 'Cancellation receipt missing';
+ end if;
+ perform set_config('request.jwt.claim.sub','48000000-0000-4000-8000-000000000012',true);
+ begin
+   perform public.inspect_e4_list_intent_v2(marker,op,nonce);
+   raise exception 'Foreign operation accepted' using errcode='XX000';
+ exception when invalid_parameter_value then null;
+ end;
+ -- Even a correctly computed key for this other account reveals no A data.
+ op := left(encode(sha256(convert_to('shoppingapp-list-v2:'||auth.uid()::text||':'||
+    marker::text||':'||nonce::text,'UTF8')),'hex'),32)::uuid;
+ receipt := public.inspect_e4_list_intent_v2(marker,op,nonce);
+ if receipt->>'state' is distinct from 'unknown' or receipt ? 'effects' then
+   raise exception 'Cross-account evidence disclosed';
+ end if;
+end;
+$$;
+reset role;
+rollback;
