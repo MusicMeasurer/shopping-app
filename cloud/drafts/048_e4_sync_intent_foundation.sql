@@ -213,7 +213,7 @@ $$;
 -- Read-only inspection is deliberately separate from claiming an operation.
 -- Missing evidence means unknown, never proof that zero effects occurred.
 create function shoppingapp_sync.inspect_intent(p_marker uuid,p_operation uuid,p_nonce uuid)
-returns jsonb language plpgsql set search_path='' as $
+returns jsonb language plpgsql set search_path='' as $$
 declare
  actor uuid := auth.uid();
  policy shoppingapp_sync.retention;
@@ -240,24 +240,24 @@ begin
  return jsonb_build_object('operation_id',prior.operation_id,'state',prior.state,
    'effects',prior.effects,'terminal_at',prior.terminal_at);
 end;
-$;
+$$;
 
 -- Candidate API contracts; keep execute revoked until the atomic protocol
 -- cutover. No public claim/apply/cancel endpoint before payload validation and
 -- real effect writers are implemented. The private relation is not exposed.
 create function public.capture_e4_list_origin_v2(p_list uuid)
-returns jsonb language plpgsql security definer set search_path='' as $
+returns jsonb language plpgsql security definer set search_path='' as $$
 declare source shoppingapp_sync.origin;
 begin
  source := shoppingapp_sync.capture_list(p_list);
  return jsonb_build_object('marker',source.marker,'owner_id',source.owner_id,
    'list_id',source.list_id,'issued_at',source.issued_at,'snapshot',source.snapshot);
 end;
-$;
+$$;
 create function public.inspect_e4_list_intent_v2(p_marker uuid,p_operation uuid,p_nonce uuid)
-returns jsonb language sql security definer set search_path='' as $
+returns jsonb language sql security definer set search_path='' as $$
  select shoppingapp_sync.inspect_intent(p_marker,p_operation,p_nonce)
-$;
+$$;
 revoke all on function public.capture_e4_list_origin_v2(uuid),
  public.inspect_e4_list_intent_v2(uuid,uuid,uuid) from public,anon,authenticated,service_role;
 revoke all on schema shoppingapp_sync from service_role;
