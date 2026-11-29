@@ -238,7 +238,9 @@ export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIn
   }
   if((status.state==='done'||status.state==='cancelled')&&(conflicts.length||decisions.some(r=>r.result===null)))throw error()
   if(status.effects===0&&(objects.some(r=>r.outcome!=='preserved')||
-    lists.some(r=>r.outcome!=='preserved')||decisions.some(r=>r.result!==null&&r.choice!=='replan_merge')))throw error()
+    lists.some(r=>r.outcome!=='preserved')))throw error()
+  if(status.effects===0&&decisions.some(r=>r.result!==null&&
+    (r.choice==='restore_list'||r.choice==='restore_purchase')))throw error()
   return {...status,objects,lists,conflicts,decisions}
 }
 

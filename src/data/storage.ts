@@ -2023,8 +2023,9 @@ export function createStorage(name = 'shopping-app') {
             if(!known||known.version<version)await versions.put({key:rowKey,accountId:key.accountId,
               itemId:id,remoteListId:key.remoteListId,version})
           }
-          // The hashed server key, not the local nonce, identifies the
-          // operation in semantic feed. Keep its ownership across restart.
+        }
+        if(transition.kind==='record'&&transition.receipt.state!=='unknown'){
+          // Both completion and merge use the derived server key in feed.
           const semantic=tx.objectStore('accountSyncEvents')
           await semantic.put(rememberOwnOperation(await semantic.get(key.accountId)??newSemanticState(key.accountId),
             next.saved.identity.operationId))
@@ -2341,8 +2342,10 @@ export function createStorage(name = 'shopping-app') {
             for (const row of accountMappings) for (const change of row.pendingMetadata ?? []) if (change.queuedAt !== undefined)
               localTimes.set(row.remoteListId, Math.max(localTimes.get(row.remoteListId) ?? -Infinity, change.queuedAt))
             const ownPending = [...operations.map(row => row.operation.operationId),
-              ...completions.map(row => row.intent.operationId), ...requests.map(row => row.operationId),
-              ...accountMappings.flatMap(row => row.pendingMerge ? [row.pendingMerge.operationId] : [])]
+              ...completions.map(row => row.intent.operationId),
+              ...requests.flatMap(row => [row.operationId,...(row.v2?[row.v2.saved.identity.operationId]:[])]),
+              ...accountMappings.flatMap(row => row.pendingMerge ? [row.pendingMerge.operationId,
+                ...(row.pendingMerge.v2?[row.pendingMerge.v2.saved.identity.operationId]:[])] : [])]
             const current: ReconciledSyncContext = {
               accountId, ready: semanticReady(state, deferred),
               lists: [...[...byRemote.values()].flatMap(row => row.metadata ? [{

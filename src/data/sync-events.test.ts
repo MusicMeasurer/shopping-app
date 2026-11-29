@@ -80,6 +80,16 @@ describe('bounded semantic feed', () => {
       await expect(readSyncEventBatch(client(rpc), account, '0', active)).rejects.toThrow()
     }
   })
+  it('accepts a SHA-derived operation key while keeping entity UUID validation strict',async()=>{
+    const hash='3082b2de-bc66-e161-e506-5b3f1658a783'
+    const rpc=vi.fn().mockResolvedValueOnce(page(1,1,[removed(1,a,merged(b,hash))]))
+      .mockResolvedValueOnce(page(1,1,[removed(1,hash,merged(b,hash))]))
+      .mockResolvedValueOnce(page(1,1,[removed(1,a,merged(hash,hash))]))
+      .mockResolvedValueOnce(page(1,1,[removed(1,a,merged(b,'invalid'))]))
+    expect(await readSyncEventBatch(client(rpc),account,'0',active)).toMatchObject({
+      kind:'delta',events:[{semantics:{operationId:hash,targetListId:b}}]})
+    for(let i=0;i<3;i++)await expect(readSyncEventBatch(client(rpc),account,'0',active)).rejects.toThrow()
+  })
   it('rejects interrupted and account-switched batches rather than returning partial evidence', async () => {
     const first = page(201, 201, Array.from({ length: 200 }, (_, i) => live(i + 1)))
     const rpc = vi.fn().mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('Network lost'))

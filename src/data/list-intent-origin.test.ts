@@ -132,6 +132,15 @@ describe('048 full receipt transport',()=>{
       {...partial,objects:[partial.objects[0],partial.objects[0]]}])
       expect(()=>parseListIntentReceipt(bad,saved)).toThrow()
   })
+  it('permits a confirmed preservation decision with zero mutations but rejects destructive zero-effect receipts',()=>{
+    const preserve={...partial.objects[0],outcome:'preserved',archive_id:null,archive_ordinal:null,
+      final_version:3,provenance:'resolved'}
+    const decision={decision_id:operationId,conflict_id:itemId,conflict_revision:1,choice:'preserve',details:{},
+      new_list_id:null,new_item_id:null,result:{choice:'preserve',subject_id:itemId}}
+    expect(parseListIntentReceipt({...empty,state:'done',objects:[preserve],decisions:[decision]},saved))
+      .toMatchObject({state:'done',effects:0})
+    expect(()=>parseListIntentReceipt({...empty,objects:partial.objects},saved)).toThrow()
+  })
   it('uses the original payload and key for apply/cancel; partial is not cancellation',async()=>{
     const c=mock(partial), transport=createListIntentTransport(c as never,ownerId,()=>true)
     expect(await transport.apply(saved)).toMatchObject({state:'partial'})

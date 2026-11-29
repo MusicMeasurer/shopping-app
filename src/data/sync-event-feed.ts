@@ -33,7 +33,13 @@ function parseSemantics(raw: unknown, change: AccountFeedChange): SyncSemantics 
   if (reason !== 'deleted' && reason !== 'merged' && reason !== 'completed' && reason !== 'archived')
     throw new Error('Unknown semantic reason')
   if (change.entity === 'list' && reason === 'archived') throw new Error('Invalid list archive reason')
-  const common: SyncSemantics = { operationId: id(row.operation_id), reason, sourceName: name(row.source_name) }
+  // v2 list intentions use the first 128 SHA-256 bits as a PostgreSQL
+  // uuid, not an RFC-versioned entity UUID. Keep strict entity-ID checks
+  // for list/item IDs; only the semantic operation key has this contract.
+  const operationId=row.operation_id
+  if(typeof operationId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(operationId))
+    throw new Error('Invalid semantic operation key')
+  const common: SyncSemantics = { operationId, reason, sourceName: name(row.source_name) }
   if (reason === 'merged') {
     const targetListId = id(row.target_list_id)
     if (change.entity === 'list' && targetListId === change.listId) throw new Error('Self merge')
