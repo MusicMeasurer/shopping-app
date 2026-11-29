@@ -110,3 +110,8 @@ Merge: merge_choices map нормализованное имя → {keep_id,rena
 ### Продолжение 4.3 — terminal reconciliation
 
 На [4c665c0](https://github.com/MusicMeasurer/shopping-app/commit/4c665c094ef097aeaa8ceea46b607d7426ddd1dd) candidate worker.reconcile использует существующий bounded semantic feed и deferred; при недостатке доказательств — fresh snapshot. Cursor/generation CAS, local snapshot fence, receipt completeness and independent IDs, atomic data/cursor/parent commit. Done без локального подтверждения по-прежнему не снимает барьер. Подключение active worker/UI, dependencies, late/unknown/expired, old-client fence и end-to-end 048 acceptance открыты. [Испытания](TEST_RESULTS.md#sync-ui-43-terminal-reconciliation).
+
+
+### Продолжение 4.3 — зависимости и review-only
+
+На [dfc86cc](https://github.com/MusicMeasurer/shopping-app/commit/dfc86ccff0c8a19f72cf150b848f80980ce33834) обычные receipt chains сохраняются при подтверждении в mapping original marker; pending projection immutable, first dispatch после actual dependency receipts и exact local projection, server independently proves item_effect. Missing-origin mapped list/merge сохраняется как reviewOnly без server key, read-only comparison и explicit unsent discard; claimed unknown не освобождается. UI новой confirmation/new nonce, draft route, late ordinary edit/delete/type, claimed unknown/expired, capture/active integration, old-client fence и end-to-end 048 остаются открытыми. [Испытания](TEST_RESULTS.md#sync-ui-43-dependency-review).
