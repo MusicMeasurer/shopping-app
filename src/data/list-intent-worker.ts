@@ -4,7 +4,7 @@ import { readSyncEventBatch } from './sync-event-feed'
 import { fetchReceiptArchives } from './cloud-archive'
 import { createListIntentTransport,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
 
-type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readAccountFeedPosition'|'applyAccountFeed'>
+type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readTerminalFeedBoundary'|'applyAccountFeed'>
 type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
 type Action='apply'|'cancel'|'resolve'
 
@@ -68,7 +68,7 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
   async function reconcile(key:ListIntentQueueKey):Promise<boolean>{
     const state=await current(key)
     if(!state||state.receipt?.state!=='done')return false
-    const expected=await storage.readAccountFeedPosition(ownerId)
+    const boundary=await storage.readTerminalFeedBoundary(ownerId),expected=boundary.position
     assertActive(key)
     const apply=async(cursor:string|undefined)=>{
       // Read after the durable terminal receipt. Both the cursor and the
@@ -79,7 +79,7 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       const next=batch.kind==='snapshot'?batch.position:batch.through
       const changes=batch.kind==='snapshot'?batch.changes:batch.events.map(event=>event.change)
       const committed=await storage.applyAccountFeed(ownerId,expected,next,changes,batch.kind==='snapshot',isActive,batch,
-        {key,generation:state.generation})
+        {key,generation:state.generation,snapshotFence:boundary.snapshotFence})
       assertActive(key)
       return committed
     }

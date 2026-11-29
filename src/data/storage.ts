@@ -123,7 +123,7 @@ export interface QueuedListMerge {
 export type ListIntentQueueKey = Readonly<{
   accountId:string; operationId:string; localListId:string; remoteListId:string; kind:'completion'|'merge'
 }>
-export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number}>
+export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string}>
 export class TerminalFeedEvidenceMissing extends Error {
   constructor(){super('Недостаточно подтверждённых данных для завершения синхронизации')}
 }
@@ -229,6 +229,17 @@ function mergePendingUpdate(row: ScopedOperation & { operation: Extract<CloudPen
 }
 interface ScopedVersion { key: string; accountId: string; itemId: string; remoteListId: string; version: number }
 interface ScopedItem { key: string; accountId: string; item: Item }
+// Only a full account snapshot needs this local fence. A server write
+// confirmed during the network read could otherwise look absent in the
+// earlier snapshot. The value is not a new persistent store or queue.
+function terminalSnapshotFence(mappings:ScopedListMapping[],versions:ScopedVersion[],items:ScopedItem[]):string{
+  return stableIntentJson([
+    mappings.map(({key,remoteListId,localListId,metadata,cloudRevision})=>({key,remoteListId,localListId,
+      metadata:metadata??null,cloudRevision:cloudRevision??null})),
+    versions.map(({key,remoteListId,version})=>({key,remoteListId,version})),
+    items.map(({key,item})=>({key,item})),
+  ])
+}
 export interface ShoppingListRecord {
   id: string; name: string; symbol: string; kind: 'permanent' | 'oneoff'; createdAt: number; position?: number
 }
@@ -2234,6 +2245,18 @@ export function createStorage(name = 'shopping-app') {
     async readAccountFeedPosition(accountId: string): Promise<string | undefined> {
       return (await (await database).get('accountFeed', accountId))?.position
     },
+    async readTerminalFeedBoundary(accountId:string){
+      const tx=(await database).transaction(['accountDeletions','accountFeed','accountListMappings','accountItemVersions','accountItems'])
+      if(await tx.objectStore('accountDeletions').get(accountId)){await tx.done;throw new Error('Account data was deleted')}
+      const [feed,mappings,versions,items]=await Promise.all([
+        tx.objectStore('accountFeed').get(accountId),
+        tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
+        tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),
+        tx.objectStore('accountItems').index('byAccount').getAll(accountId),
+      ])
+      await tx.done
+      return {position:feed?.position,snapshotFence:terminalSnapshotFence(mappings,versions,items)}
+    },
     async applyAccountFeed(accountId: string, expected: string | undefined, position: string,
       changes: readonly AccountFeedChange[], snapshot: boolean, isActive: () => boolean, semanticBatch?: SemanticBatch,
       terminal?:TerminalListIntent): Promise<boolean> {
@@ -2281,6 +2304,10 @@ export function createStorage(name = 'shopping-app') {
           tx.objectStore('accountCompletions').index('byAccount').getAll(accountId),
           tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),
         ])
+        if(terminal&&snapshot&&terminalSnapshotFence(accountMappings,
+          await versions.index('byAccount').getAll(accountId),await items.index('byAccount').getAll(accountId))!==terminal.snapshotFence){
+          await done;return false
+        }
         const byRemote = new Map(accountMappings.map(mapping => [mapping.remoteListId, mapping]))
         // The parent is removed only at the end of this very transaction.
         // Exclude exactly the matched terminal row from the feed mask.
@@ -2439,7 +2466,7 @@ export function createStorage(name = 'shopping-app') {
           if (change.metadata) {
             const { name, kind, position, revision, updatedAt } = change.metadata
             if (change.metadata.ownerId !== accountId) throw new Error('Foreign feed list')
-            if (!snapshot && current?.cloudRevision !== undefined && current.cloudRevision > revision) continue
+            if ((!snapshot||terminal) && current?.cloudRevision !== undefined && current.cloudRevision > revision) continue
             const mapping = { ...(current ?? { key: accountKey(accountId, change.listId), accountId,
               localListId: change.listId, remoteListId: change.listId }), metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : current?.metadata?.updatedAt !== undefined ? { updatedAt: current.metadata.updatedAt } : {}) }, cloudRevision: revision }
             if (!current?.metadata || current.metadata.name !== name || current.metadata.kind !== kind ||
@@ -2500,8 +2527,10 @@ export function createStorage(name = 'shopping-app') {
             if(!row)throw new Error('Terminal list mapping missing')
             const {origin:_origin,pendingMerge:_merge,...rest}=row
             // Clear only the matched merge parent; other scopes were fenced.
-            await mappings.put(rest)
-            byRemote.set(id,rest)
+            const result=terminalState.receipt.lists.find(r=>r.list_id===id)
+            const confirmed={...rest,cloudRevision:Math.max(rest.cloudRevision??0,Number(result?.final_revision??0))}
+            await mappings.put(confirmed)
+            byRemote.set(id,confirmed)
           }
           if(terminalRequest)await tx.objectStore('accountCompletionRequests').delete(terminalRequest.key)
         }

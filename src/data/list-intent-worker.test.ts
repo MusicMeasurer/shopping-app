@@ -90,7 +90,12 @@ it('cancels unsent locally without any network request',async()=>{
 it('reconciles terminal completion through a fresh bounded feed, atomically releasing the original lock',async()=>{
   const {db,name,key,saved,item,envelope}=await fixture('none_purchased')
   const list=key.remoteListId,account=key.accountId
-  await db.applyAccountFeed(account,undefined,'10',[],false,()=>true)
+  // Establish a real durable feed cursor; an empty legacy delta is a no-op.
+  await db.applyAccountFeed(account,undefined,'10',[
+    {entity:'list',listId:list,metadata:{id:list,ownerId:account,name:'Groceries',kind:'permanent',position:0,revision:2}},
+    {entity:'item',listId:list,itemId:item.id,item:{...item,listId:list,version:1,createdAt:new Date(item.createdAt).toISOString()}},
+  ],true,()=>true,{kind:'snapshot',accountId:account,position:'10',changes:[]})
+  expect(await db.readAccountFeedPosition(account)).toBe('10')
   const object={item_id:item.id,list_id:list,base_version:1,final_version:2,outcome:'deleted',provenance:'applied',
     base_snapshot:{name:item.name,version:1,purchased:true,quantity:null,unit:null},
     final_snapshot:{name:item.name,version:2,purchased:true,quantity:null,unit:null,deleted:true},
@@ -130,5 +135,35 @@ it('refuses incomplete terminal evidence and leaves the durable parent locked on
   await expect(worker.reconcile(key)).rejects.toThrow('итоговая квитанция')
   expect((await db.readAccountCompletionRequests(key.accountId))[0].v2?.receipt?.state).toBe('done')
   expect(await db.readAccountFeedPosition(key.accountId)).toBeUndefined()
+  await db.close()
+})
+
+it('does not apply an earlier full snapshot over a newly confirmed unrelated list',async()=>{
+  const {db,key,saved,item,envelope}=await fixture('none_purchased')
+  const account=key.accountId,list=key.remoteListId,other=crypto.randomUUID()
+  const object={item_id:item.id,list_id:list,base_version:1,final_version:2,outcome:'deleted',provenance:'applied',
+    base_snapshot:{name:item.name,version:1,purchased:true,quantity:null,unit:null},
+    final_snapshot:{name:item.name,version:2,purchased:true,quantity:null,unit:null,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}
+  const final={...envelope('done',1),objects:[object],lists:[{list_id:list,base_revision:2,final_revision:3,
+    outcome:'preserved',provenance:'applied',target_list_id:null,final_snapshot:{available:true,deleted:false,revision:3,
+      name:'Groceries',kind:'permanent',items:{}}}]}
+  const metadata={id:list,owner_id:account,name:'Groceries',kind:'permanent',position:0,revision:3}
+  const unrelated={id:other,owner_id:account,name:'Independent',kind:'permanent',position:1,revision:1}
+  const rpc=vi.fn().mockResolvedValueOnce({data:final,error:null}).mockImplementationOnce(async()=>{
+    // This write becomes durable after the RPC's hypothetical MVCC snapshot.
+    await db.bindAccountList(account,other,other)
+    await db.cacheAccountListMetadata(account,[{id:other,ownerId:account,name:'Independent',kind:'permanent',position:1,revision:1}],{partial:true})
+    return {data:{position:'10',lists:[metadata],items:[]},error:null}
+  }).mockResolvedValueOnce({data:{position:'11',lists:[metadata,unrelated],items:[]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  await worker.advance(key)
+  expect(await worker.reconcile(key)).toBe(false)
+  expect((await db.readAccountCompletionRequests(account))[0].v2?.receipt?.state).toBe('done')
+  expect(await db.readAccountFeedLists(account)).toEqual(expect.arrayContaining([expect.objectContaining({id:other})]))
+  expect(await db.readAccountFeedPosition(account)).toBeUndefined()
+  expect(await worker.reconcile(key)).toBe(true)
+  expect(await db.readAccountCompletionRequests(account)).toEqual([])
+  expect(await db.readAccountFeedLists(account)).toHaveLength(2)
   await db.close()
 })
