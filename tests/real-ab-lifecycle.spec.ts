@@ -1,3 +1,4 @@
+import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { UI_TIMEOUT, LOCAL_SAVE_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice, expectCloudProfile, expectLocalProfile } from './auth-test-phases'
 import { test, expect, type Page } from '@playwright/test'
@@ -50,6 +51,7 @@ async function add(page: Page, name: string) {
 
 test('real A → B → A isolates local purchases and preserves original guest across reload and offline restart', async ({ page, context }) => {
   test.setTimeout(180000)
+  await pendingVisibility(context,true)
   if (process.env.VITE_SUPABASE_URL !== 'https://gmrqeubhotjpmtwokfeq.supabase.co' ||
       !process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.startsWith('sb_publishable_')) {
     throw new Error('Only pinned disposable lab with publishable key is allowed')
@@ -65,7 +67,7 @@ test('real A → B → A isolates local purchases and preserves original guest a
       await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(name)
       await page.getByRole('button', { name: 'Создать', exact: true }).click()
     }
-    await page.getByRole('button', { name, exact: true }).click()
+    await selectListCard(page,name)
   }
 
   async function openCloudArchive() {
@@ -96,11 +98,19 @@ test('real A → B → A isolates local purchases and preserves original guest a
   async function removeAccountList(name: string) {
     if (!integrated) return
     await waitForCloudWrites()
+    const localListId = await page.locator('.list-tile').filter({has:page.getByRole('button',{name,exact:true})}).getAttribute('data-list-id')
+    expect(localListId).toBeTruthy()
     await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
     await page.getByRole('menuitem', { name: /Удалить список/ }).click()
     await page.getByRole('dialog', { name: 'Удалить список?' })
       .getByRole('button', { name: 'Удалить', exact: true }).click()
+    // ON preserves pending cards. Also prove that no durable request/intent
+    // is left before switching accounts; disappearance alone is not a receipt.
     await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0, { timeout: SERVER_WRITE_TIMEOUT })
+    await expect.poll(()=>page.evaluate(async id=>new Promise<number>((resolve,reject)=>{
+      const open=indexedDB.open('shopping-app'); open.onerror=()=>reject(open.error)
+      open.onsuccess=()=>{ const db=open.result;const tx=db.transaction(['accountCompletionRequests','accountCompletions'],'readonly');const requests=tx.objectStore('accountCompletionRequests').getAll();const intents=tx.objectStore('accountCompletions').getAll();tx.oncomplete=()=>{const count=requests.result.filter(row=>row.localListId===id).length+intents.result.filter(row=>row.intent.localListId===id).length;db.close();resolve(count)};tx.onabort=()=>{db.close();reject(tx.error)} }
+    }),localListId),{timeout:SERVER_WRITE_TIMEOUT}).toBe(0)
   }
 
   const archivedGuest = 'GUEST_ARCHIVE_' + crypto.randomUUID()

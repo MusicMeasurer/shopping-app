@@ -18,7 +18,7 @@ import { ListHeading } from './ListHeading'
 import { WorkspaceDialog } from './WorkspaceDialog'
 import { WorkspaceViewport } from './WorkspaceViewport'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
-import { SyncIndicator, SyncIndicatorIcon, syncIndicatorLabels, type DisplaySyncIndicatorState } from './SyncIndicator'
+import { SyncIndicator, SyncIndicatorIcon, type DisplaySyncIndicatorState } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
 import { projectSyncWork, syncOperationCount, completionItemIntents, pendingListHidden, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
 import { useListSyncIndicators } from './hooks/useListSyncIndicators'
@@ -696,6 +696,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [itemConflicts, setItemConflicts] = useState<ItemDeletionConflict[]>([])
   const [conflictsRead, setConflictsRead] = useState<number>()
   const [syncEntry, setSyncEntry] = useState<SyncEntry>()
+  const [syncNavigationTarget, setSyncNavigationTarget] = useState<{listId:ListId; itemId:string}>()
   const lastSyncRequest = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (syncRequest !== undefined && lastSyncRequest.current !== syncRequest) {
@@ -703,9 +704,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       setSyncEntry({})
     }
   },[syncRequest])
-  const [conflictId, setConflictId] = useState<string>()
-  const [resolvingConflict, setResolvingConflict] = useState(false)
-  const [conflictError, setConflictError] = useState('')
   useEffect(() => {
     let active = true
     if (accountId !== null) void storage.readItemDeletionConflicts(accountId).then(rows => {
@@ -714,7 +712,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     return () => { active = false }
   }, [storage, accountId, refreshRevision])
   const listConflicts = itemConflicts.filter(conflict => conflict.localListId === active)
-  const selectedConflict = listConflicts.find(conflict => conflict.operationId === conflictId)
   const syncView = useListSyncIndicators(storage, accountId, refreshRevision, draftRevision, itemConflicts.map(row => row.localListId))
   const cardSync = syncView.lists
   const mergedSources = new Set(queuedMerges.map(row => row.source.localListId))
@@ -855,18 +852,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const hiddenCompletionItems = new Set(completionIntents.keys())
   const visibleItems = shopping.items.filter(item => !hiddenCompletionItems.has(item.id) && (!localCopy || !mergedLists.has(item.listId)))
   if (localCopy) for (const merge of queuedMerges) visibleItems.push(...merge.result)
-  const [syncItemId, setSyncItemId] = useState<string>()
-  const [itemCancellationBusy, setItemCancellationBusy] = useState(false)
-  const [itemCancellationError, setItemCancellationError] = useState('')
   const [itemSyncOnline, setItemSyncOnline] = useState(() => typeof navigator !== 'undefined' && navigator.onLine)
   useEffect(() => {
     const update = () => setItemSyncOnline(navigator.onLine)
     window.addEventListener('online',update); window.addEventListener('offline',update)
     return () => { window.removeEventListener('online',update); window.removeEventListener('offline',update) }
   },[])
-  const itemChange = syncView.work.find(row => row.itemIds?.includes(syncItemId ?? '') && row.itemChange)?.itemChange
-  const selectedSync = syncItemId ? syncView.items.get(syncItemId) : undefined
-  const selectedSyncState = selectedSync?.state
   function itemSyncLocked(item: typeof shopping.items[number], allowPendingEdit = false) {
     const state = syncView.items.get(item.id)?.state
     const editable = allowPendingEdit && (state === 'waiting' || state === 'running') &&
@@ -875,46 +866,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       (accountId !== null && !!cloudBoundLists[item.listId] && !syncView.ready)
   }
   function openItemSync(itemId: string) { setSyncEntry({listId:active,itemId}) }
-  async function cancelItemChange() {
-    if (!accountId || !syncItemId || !itemChange || !itemChange.canCancel || itemChange.cancelling || itemCancellationBusy || activeListLocked) return
-    const id = syncItemId
-    setItemCancellationBusy(true); setItemCancellationError('')
-    try {
-      const result = await storage.cancelUnsentAccountItemEdit(accountId,itemChange.operationId,id)
-      if (result === 'requires-reconciliation') {
-        const queued = await storage.requestAccountItemCancellation(accountId,itemChange.operationId,id)
-        if (queued !== 'queued') throw new Error('Item changed')
-        setSyncItemId(undefined)
-        if (itemSyncOnline && cloudStatus === 'connected' && onRetryListSync)
-          onRetryListSync(itemChange.after.listId,['items'],id)
-        else onQueued?.()
-      } else if (result === 'cancelled') {
-        await shopping.refresh()
-        onQueued?.()
-        setSyncItemId(undefined)
-      } else {
-        setItemCancellationError('Состояние товара изменилось. Проверьте актуальные данные.')
-        await shopping.refresh()
-      }
-    } catch { setItemCancellationError('Не удалось отменить изменение. Операция сохранена в очереди.') }
-    finally { setItemCancellationBusy(false) }
-  }
   const formatSyncItem = (item: typeof shopping.items[number]) =>
     item.name + (item.quantity !== undefined || item.unit ? ' · ' + [item.quantity,item.unit].filter(value => value !== undefined).join(' ') : '') + (item.purchased ? ' · Куплено' : ' · Не куплено')
 
-  async function resolveConflict(conflict: ItemDeletionConflict, keepItem: boolean) {
-    if (!onResolveItemDeletion || resolvingConflict || listLocked(conflict.localListId)) return
-    setResolvingConflict(true)
-    setConflictError('')
-    try {
-      await onResolveItemDeletion(conflict, keepItem)
-      setConflictId(undefined)
-    } catch {
-      setConflictError('Не удалось применить решение. Проверьте актуальные данные и повторите попытку.')
-    } finally {
-      setResolvingConflict(false)
-    }
-  }
   const [itemSort, setItemSort] = useState<Record<ListId, ItemSort>>({})
   const sort = itemSort[active] ?? 'recent'
   const [nameConflict, setNameConflict] = useState<{ listId: ListId; key: string }>()
@@ -937,6 +891,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const rows = sortShoppingItems([...visibleItems, ...(showPendingElements ? [...pendingDeletionItems,...pendingCompletionItems] : [])].filter(item => item.listId === active && !hiddenIds.has(item.id) &&
     (!semanticEnabled || visibleLists.some(row => row.id === active)) &&
     (!semanticEnabled || item.id !== (semanticPresented?.origin.itemId ?? semanticPending?.origin.itemId))), sort)
+  useLayoutEffect(()=>{
+    if (!syncNavigationTarget || syncEntry || showArchive || active!==syncNavigationTarget.listId || shopping.loading) return
+    const node=Array.from(document.querySelectorAll<HTMLElement>('li[data-item-id]')).find(value=>value.dataset.itemId===syncNavigationTarget.itemId)
+    node?.scrollIntoView({block:'center'})
+    node?.querySelector<HTMLElement>('input:not(:disabled),button:not(:disabled)')?.focus({preventScroll:true})
+    setSyncNavigationTarget(undefined)
+  },[syncNavigationTarget,syncEntry,showArchive,active,shopping.loading,rows])
   const [deleteListId, setDeleteListId] = useState<ListId | null>(null)
   const [completionListId, setCompletionListId] = useState<ListId | null>(null)
   const [purchaseArchive, setPurchaseArchive] = useState<{ listId: ListId; itemIds: string[] } | null>(null)
@@ -990,16 +951,43 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (localCopy && work.canCancelList && row && row.state!=='running')
       workspaceRows.set(work.id,{...row,actions:[...(row.actions??[]),{id:'cancel-list',label:'Отменить операцию'}]})
   }
-  if (completionError||cloudListError||(profileSyncState==='error' && ![...workspaceRows.values()].some(row=>row.state==='error')))
-    workspaceRows.set('account-error',{id:'account-error',listIds:[],state:'error',counted:false,title:'Ошибка обмена',description:completionError||cloudListError||'Не удалось подтвердить синхронизацию профиля.',actions:onRetryAccountSync?[{id:'retry-account',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]})
+  if (completionError||cloudListError||shopping.readError||semanticError||(profileSyncState==='error' && ![...workspaceRows.values()].some(row=>row.state==='error')))
+    workspaceRows.set('account-error',{id:'account-error',listIds:[],state:'error',counted:false,title:'Ошибка обмена',description:completionError||cloudListError||shopping.readError||semanticError||'Не удалось подтвердить синхронизацию профиля.',actions:onRetryAccountSync?[{id:'retry-account',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]})
+  function visibleSyncItem(id:string) {
+    const item=visibleItems.find(value=>value.id===id) ?? (showPendingElements ?
+      syncView.inventory.find(work=>work.itemChange?.deletion&&work.itemChange.after.id===id)?.itemChange?.after ??
+      shopping.items.find(value=>value.id===id&&completionIntents.has(id)) : undefined)
+    return item && visibleLists.some(list=>list.id===item.listId) &&
+      !itemConflicts.some(conflict=>conflict.item.id===id) && !nameConflicts.some(group=>group.some(value=>value.id===id)) &&
+      id!==(semanticPresented?.origin.itemId??semanticPending?.origin.itemId) ? item : undefined
+  }
+  for (const [id,row] of workspaceRows) {
+    const item=row.itemIds?.length===1 ? visibleSyncItem(row.itemIds[0]) : undefined
+    const navigation: NonNullable<SyncRow['actions']>[number][] = item ? [{id:'open-item:'+item.id,label:'Перейти к товару'}] : []
+    for (const listId of row.listIds) {
+      const target=visibleLists.find(value=>value.id===listId)
+      if(target) navigation.push({id:'open-list:'+target.id,label:'Перейти к списку «'+target.name+'»'})
+    }
+    if(navigation.length) workspaceRows.set(id,{...row,actions:[...(row.actions??[]),...navigation]})
+  }
   const syncRows=[...workspaceRows.values()]
   const syncCountValue=syncOperationCount(syncRows)
   useEffect(()=>{ if(accountId) onSyncCount(accountId,syncCountValue) },[accountId,syncCountValue,onSyncCount])
-  const syncReadiness: SyncReadiness = !itemSyncOnline || cloudStatus!=='connected'?'offline':!syncView.inventoryReady || shopping.loading || conflictsRead!==refreshRevision || draftsRead?.revision!==refreshRevision || draftsRead?.draft!==draftRevision?'loading':profileSyncState==='synced' && semanticLoaded && !semanticPending && !semanticPresented && !semanticError && !completionError && !cloudListError?'confirmed':'unconfirmed'
+  const syncReadiness: SyncReadiness = !itemSyncOnline || cloudStatus!=='connected'?'offline':!syncView.inventoryReady || shopping.loading || conflictsRead!==refreshRevision || draftsRead?.revision!==refreshRevision || draftsRead?.draft!==draftRevision?'loading':profileSyncState==='synced' && semanticLoaded && !semanticPending && !semanticPresented && !semanticError && !completionError && !cloudListError && !shopping.readError?'confirmed':'unconfirmed'
   async function workspaceAction(rowId:string, actionId:string) {
     const row=workspaceRows.get(rowId)
     if(!row||!row.actions?.some(action=>action.id===actionId&&!action.disabled)) throw new Error('Action unavailable')
     const work=syncView.inventory.find(value=>value.id===rowId)
+    if(actionId.startsWith('open-item:')||actionId.startsWith('open-list:')) {
+      const item=actionId.startsWith('open-item:')?visibleSyncItem(actionId.slice('open-item:'.length)):undefined
+      if(actionId.startsWith('open-item:')&&!item) throw new Error('Item no longer visible')
+      const listId=item?.listId??actionId.slice('open-list:'.length)
+      if(!visibleLists.some(value=>value.id===listId)) throw new Error('List no longer visible')
+      if(active!==listId) {setName('');setItemNotice('');setItemInputError('')}
+      setShowArchive(false);setActive(listId);setMenuTarget(null);setSyncEntry(undefined);setRevealCard({id:listId})
+      if(item) setSyncNavigationTarget({listId,itemId:item.id})
+      return
+    }
     if(actionId==='retry-account') { onRetryAccountSync?.(); return }
     if(actionId==='retry' && work && onRetryListSync && work.listIds[0]) { onRetryListSync(work.listIds[0],[work.kind],work.itemIds?.length===1?work.itemIds[0]:undefined); return }
     if(actionId==='keep-item'||actionId==='delete-item') {
@@ -1145,7 +1133,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     setEditingId(null); setEditingName(''); setEditingQuantity(''); setEditingUnit('')
     setMenuTarget(null); setRenaming(null); setDraftRename(undefined); setMergeSourceId(undefined)
     setDeleteListId(null); setCompletionListId(null); setPurchaseArchive(null)
-    setConflictId(undefined); setNameConflict(undefined)
+    setNameConflict(undefined)
   }, [])
   useEffect(() => {
     if (semanticEnabled && semanticLoaded && hasLostContext && (semanticPresented || semanticPending))
@@ -1361,7 +1349,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   return <WorkspaceViewport scope={JSON.stringify([workspaceKey, active, showArchive, sort, cardSize, contentSize])}
     overlay={JSON.stringify([editingId, renaming, newListDialog, settingsOpen, mergeSourceId, deleteListId,
-      completionListId, !!purchaseArchive, conflictId, nameConflict, syncItemId, !!syncEntry])}
+      completionListId, !!purchaseArchive, nameConflict, !!syncEntry])}
     layoutKey={JSON.stringify([refreshRevision, draftRevision, cloudStatus, visibleLists.map(row => [row.id, row.name, row.kind, row.symbol]),
       rows.map(row => [row.id, row.name, row.quantity, row.unit, row.purchased]), listConflicts.map(row => [row.operationId, row.item.name]),
       activeNameConflicts.map(group => group.map(row => [row.id, row.name])), notice?.at, completionError, cloudListError,
@@ -1695,28 +1683,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       })}</ul>}
       {visibleItems.some(item => item.listId===active) && !activeListLocked && remaining === 0 && <p className="complete" role="status">Всё куплено. Можно завершить список!</p>}
     </section>}
-    {!showArchive && syncItemId && <WorkspaceDialog className="e4-editor item-sync-dialog"
-      label={selectedSyncState ? syncIndicatorLabels[selectedSyncState] : 'Состояние синхронизации'}
-      onDismiss={() => { if (!itemCancellationBusy) setSyncItemId(undefined) }}>
-      <h2>{selectedSyncState ? syncIndicatorLabels[selectedSyncState] : 'Состояние изменилось'}</h2>
-      {itemChange ? <>
-        <strong>{itemChange.after.name}</strong>
-        <dl><dt>Последнее подтверждённое состояние</dt><dd>{itemChange.addition ? 'Товара ранее не было' : itemChange.before ? formatSyncItem(itemChange.before) : 'Нет подтверждённого снимка'}</dd>
-        <dt>Текущее состояние</dt><dd>{itemChange.deletion ? 'Товар ожидает подтверждения удаления' : formatSyncItem(itemChange.after)}</dd></dl>
-        {itemChange.cancelling && <p>Отмена ожидает подтверждения сервера. До подтверждения товар недоступен для изменения.</p>}
-        {selectedSyncState === 'error' && <p>Не удалось подтвердить {itemChange.cancelling ? 'отмену изменения' : 'сохранение изменения'} в облаке.</p>}
-        {selectedSyncState === 'error' && <button type="button" disabled={!itemSyncOnline || cloudStatus !== 'connected' || !onRetryListSync || itemCancellationBusy || activeListLocked}
-          onClick={() => { onRetryListSync?.(itemChange.after.listId,selectedSync?.errors.length ? selectedSync.errors : ['items'],syncItemId); setSyncItemId(undefined) }}>Повторить синхронизацию</button>}
-        {!itemChange.cancelling && <button type="button" className="danger" disabled={!itemChange.canCancel || itemCancellationBusy || activeListLocked ||
-          (selectedSyncState !== 'waiting' && selectedSyncState !== 'error')} onClick={() => void cancelItemChange()}>{itemChange.deletion ? 'Отменить удаление' : 'Отменить изменения'}</button>}
-      </> : <>
-        <p>{selectedSyncState === 'error' ? 'Не удалось применить данные из облака. Нет локального изменения для отмены.' : 'Проверьте актуальное состояние товара.'}</p>
-        {selectedSyncState === 'error' && <button type="button" disabled={!itemSyncOnline || cloudStatus !== 'connected' || !onRetryListSync || activeListLocked}
-          onClick={() => { onRetryListSync?.(active,selectedSync?.errors.length ? selectedSync.errors : ['feed'],syncItemId); setSyncItemId(undefined) }}>Повторить синхронизацию</button>}
-      </>}
-      {itemCancellationError && <p role="alert">{itemCancellationError}</p>}
-      <button type="button" disabled={itemCancellationBusy} onClick={() => setSyncItemId(undefined)}>Закрыть</button>
-    </WorkspaceDialog>}
     {(!showArchive || !!syncEntry) && selectedNameConflict && <ItemNameConflictDialog
       key={JSON.stringify(selectedNameConflict.map(item => item.id))}
       group={selectedNameConflict} items={visibleItems}
@@ -1729,19 +1695,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           await onResolveItemName(decision)
         } else if (!await shopping.resolveName(decision)) throw new Error('Local item changed')
       }}/>}
-    {!showArchive && selectedConflict && <WorkspaceDialog className="e4-editor" label="Конфликт удаления" onDismiss={() => {
-      if (!resolvingConflict) setConflictId(undefined)
-    }}>
-      <h2>{selectedConflict.item.name}</h2>
-      <p>{[selectedConflict.item.quantity, selectedConflict.item.unit].filter(value => value !== undefined).join(' ')}
-        {selectedConflict.item.purchased ? ' · Куплено' : ''}</p>
-      <p>{selectedConflict.deleted === 'cloud' ? 'Товар удалён в облаке и изменён здесь.' : 'Товар удалён здесь и изменён в облаке.'}</p>
-      {!onResolveItemDeletion && <p>Войдите в аккаунт и подключитесь к интернету, чтобы применить решение.</p>}
-      {conflictError && <p role="alert">{conflictError}</p>}
-      <button type="button" disabled={!onResolveItemDeletion || resolvingConflict} onClick={() => void resolveConflict(selectedConflict, true)}>Сохранить товар с правкой</button>
-      <button type="button" disabled={!onResolveItemDeletion || resolvingConflict} onClick={() => void resolveConflict(selectedConflict, false)}>Подтвердить удаление</button>
-      <button type="button" disabled={resolvingConflict} onClick={() => setConflictId(undefined)}>Позже</button>
-    </WorkspaceDialog>}
     {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" onDismiss={() => { if (!shopping.busy) { shopping.clearError(); setEditingId(null) } }}><h2>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} value={editingName} maxLength={120} onChange={event => setEditingName(event.target.value)} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event => setEditingQuantity(event.target.value)} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event => setEditingUnit(event.target.value)} disabled={shopping.busy}/>
       <div className="item-unit-options" role="group" aria-label="Быстрый выбор единицы измерения">
         {['шт.', 'уп.'].map(unit => <button type="button" key={unit} aria-pressed={editingUnit === unit}
