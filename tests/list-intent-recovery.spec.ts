@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { test, expect } from '@playwright/test'
 import { build } from 'vite'
+import type { flushAccountBatch } from '../src/data/account-batch'
 import type { createStorage } from '../src/data/storage'
 import type { createListIntentWorker } from '../src/data/list-intent-worker'
 import type { mountListIntentWorkspace } from './support/list-intent-workspace'
@@ -11,6 +12,7 @@ declare global {
   interface Window {
     recovery: {
       createStorage: typeof createStorage
+      flushAccountBatch: typeof flushAccountBatch
       createListIntentWorker: typeof createListIntentWorker
       makeSavedListIntent: typeof makeSavedListIntent
       captureListOrigin: typeof captureListOrigin
@@ -18,6 +20,26 @@ declare global {
     }
     recoveryRpc(method:string,args:Record<string,unknown>):Promise<{data:unknown;error:null|string}>
   }
+}
+
+async function buildRecoveryHarness(){
+  const bundle=await build({
+    configFile:false,logLevel:'error',esbuild:{jsx:'automatic'},define:{'process.env.NODE_ENV':'"production"'},
+    plugins:[{name:'list-intent-recovery-test',resolveId(id){if(id==='recovery-test'||id.endsWith('/recovery-test'))return '\0recovery-test'},
+      load(id){if(id==='\0recovery-test')return `
+        import {createStorage} from '/src/data/storage'
+        import {flushAccountBatch} from '/src/data/account-batch'
+        import {createListIntentWorker} from '/src/data/list-intent-worker'
+        import {makeSavedListIntent,captureListOrigin} from '/src/data/list-intent-origin'
+        import {mountListIntentWorkspace} from '/tests/support/list-intent-workspace'
+        window.recovery={createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,mountListIntentWorkspace}
+      `}}],
+    build:{write:false,lib:{entry:'recovery-test',name:'RecoveryTest',formats:['iife']}},
+  })
+  const output=(Array.isArray(bundle)?bundle:[bundle]).flatMap(result=>'output' in result?result.output:[])
+  const chunk=output.find(row=>row.type==='chunk'&&row.isEntry)
+  if(!chunk||chunk.type!=='chunk')throw new Error('Missing test bundle')
+  return chunk.code
 }
 
 test('a claimed operation stays locked after a lost fence reply until reviewed in WebKit IndexedDB', async ({page})=>{
@@ -64,22 +86,7 @@ test('a claimed operation stays locked after a lost fence reply until reviewed i
     return {data,error:null}
   })
 
-  const bundle=await build({
-    configFile:false,logLevel:'error',esbuild:{jsx:'automatic'},define:{'process.env.NODE_ENV':'"production"'},
-    plugins:[{name:'list-intent-recovery-test',resolveId(id){if(id==='recovery-test'||id.endsWith('/recovery-test'))return '\0recovery-test'},
-      load(id){if(id==='\0recovery-test')return `
-        import {createStorage} from '/src/data/storage'
-        import {createListIntentWorker} from '/src/data/list-intent-worker'
-        import {makeSavedListIntent,captureListOrigin} from '/src/data/list-intent-origin'
-        import {mountListIntentWorkspace} from '/tests/support/list-intent-workspace'
-        window.recovery={createStorage,createListIntentWorker,makeSavedListIntent,captureListOrigin,mountListIntentWorkspace}
-      `}}],
-    build:{write:false,lib:{entry:'recovery-test',name:'RecoveryTest',formats:['iife']}},
-  })
-  const output=(Array.isArray(bundle)?bundle:[bundle]).flatMap(result=>'output' in result?result.output:[])
-  const chunk=output.find(row=>row.type==='chunk'&&row.isEntry)
-  if(!chunk||chunk.type!=='chunk')throw new Error('Missing test bundle')
-  const script=chunk.code
+  const script=await buildRecoveryHarness()
   try{
     await page.goto('/shopping-app/')
     await page.addScriptTag({content:script})
@@ -149,6 +156,74 @@ test('a claimed operation stays locked after a lost fence reply until reviewed i
       expect(()=>server('apply_e4_list_intent_v2',{p_marker:identity.marker,p_operation:identity.operationId,
         p_payload:staged.saved.payload})).toThrow('List intent is permanently fenced')
     }
+  }finally{
+    if(realSQL)sql(`DELETE FROM public.shopping_lists WHERE owner_id='${accountId}'; DELETE FROM auth.users WHERE id='${accountId}';`)
+  }
+})
+
+
+test('a lost late-purchase receipt replays after reload without a second purchase', async ({page})=>{
+  const realSQL=process.env.SYNC049_PSQL==='1'
+  const accountId=randomUUID(),listId=randomUUID(),existingId=randomUUID(),itemId=randomUUID(),operationId=randomUUID()
+  const dbName='candidate-051-'+randomUUID(),localListId='groceries',createdAt=Date.parse('2026-01-01T00:00:00Z')
+  const fixture={accountId,listId,existingId,itemId,operationId,dbName,localListId,createdAt}
+  const requests:Record<string,unknown>[]=[]
+  function sql(input:string):string{
+    if(process.env.PGDATABASE!=='shoppingapp_recovery_ci'||!['localhost','127.0.0.1'].includes(process.env.PGHOST??''))
+      throw new Error('This test requires the disposable PostgreSQL database')
+    return execFileSync('psql',['-X','-qAt','-v','ON_ERROR_STOP=1'],{input,encoding:'utf8',timeout:5000}).trim()
+  }
+  const actor=`DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','${accountId}',false); END $$;`
+  if(realSQL)sql(`INSERT INTO auth.users(id) VALUES ('${accountId}');
+    INSERT INTO public.shopping_lists(id,owner_id,name) VALUES ('${listId}','${accountId}','Groceries');
+    ${actor} SELECT public.apply_e4_item_change(gen_random_uuid(),'${listId}','add','${existingId}','MILK',false,null,2,'l');`)
+  const script=await buildRecoveryHarness()
+  await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+    expect(method).toBe('add_e4_late_purchase_v2')
+    requests.push(args)
+    const literal=(value:unknown)=>value===null?'null':"'"+String(value).replaceAll("'","''")+"'"
+    const names=['p_operation','p_list','p_item','p_name','p_purchased','p_quantity','p_unit','p_created_at']
+    const data=realSQL?JSON.parse(sql(`${actor} SELECT public.add_e4_late_purchase_v2(${names.map(name=>literal(args[name])).join(',')});`)):
+      {owner_id:accountId,operation_id:operationId,list_id:listId,item_id:itemId,equivalent_item_id:existingId,
+        outcome:'equivalent',list_revision:2,item_version:1}
+    return requests.length===1?{data:null,error:'purchase response lost'}:{data,error:null}
+  })
+
+  try{
+    await page.goto('/shopping-app/')
+    await page.addScriptTag({content:script})
+    const before=await page.evaluate(async f=>{
+      const {createStorage,flushAccountBatch}=window.recovery
+      const storage=createStorage(f.dbName)
+      await storage.bindAccountList(f.accountId,f.localListId,f.listId)
+      const item={id:f.itemId,listId:f.localListId,name:'Milk',quantity:2,unit:'l',purchased:false,createdAt:f.createdAt}
+      await storage.saveAccountEdit(f.accountId,{kind:'cloud-add',operationId:f.operationId,localListId:f.localListId,
+        remoteListId:f.listId,itemId:item.id,item,recoverEquivalent:true})
+      let error:unknown
+      try{await flushAccountBatch(storage,{rpc:window.recoveryRpc} as never,f.accountId,()=>true,()=>{})}catch(value){error=value}
+      const pending=await storage.readAccountPending(f.accountId)
+      await storage.close()
+      return {error,pending}
+    },fixture)
+    expect(before).toMatchObject({error:'purchase response lost',pending:[{operationId,recoverEquivalent:true}]})
+
+    await page.reload()
+    await page.addScriptTag({content:script})
+    const after=await page.evaluate(async f=>{
+      const {createStorage,flushAccountBatch}=window.recovery
+      const storage=createStorage(f.dbName)
+      const existing={id:f.existingId,listId:f.localListId,name:'MILK',quantity:2,unit:'l',purchased:false,createdAt:f.createdAt}
+      await storage.importRemoteOnlyBatch(f.accountId,f.listId,[{item:existing,version:1}])
+      await flushAccountBatch(storage,{rpc:window.recoveryRpc} as never,f.accountId,()=>true,()=>{})
+      const pending=await storage.readAccountPending(f.accountId)
+      const items=await storage.readAccountItems(f.accountId)
+      const archive=await storage.readAccountArchive(f.accountId)
+      await storage.close()
+      return {pending,items:items.map(item=>item.id),archive}
+    },fixture)
+    expect(after).toEqual({pending:[],items:[existingId],archive:null})
+    expect(requests).toEqual([requests[0],requests[0]])
+    if(realSQL)expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${listId}' AND deleted_at IS NULL;`)).toBe('1')
   }finally{
     if(realSQL)sql(`DELETE FROM public.shopping_lists WHERE owner_id='${accountId}'; DELETE FROM auth.users WHERE id='${accountId}';`)
   }

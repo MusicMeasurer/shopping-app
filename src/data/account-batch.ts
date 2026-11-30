@@ -2,7 +2,7 @@ import { markSync, traceSync } from './sync-diagnostics'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createAccountSync, serializeAccountItemFlush } from './account-sync'
 import { PendingOperationMissingError, type CloudPendingOperation } from './pending-operations'
-import { parseRemoteMutationReceipt, remoteMutationPayload } from './remote-mutation'
+import { applyRemoteMutation, parseRemoteMutationReceipt, remoteMutationPayload } from './remote-mutation'
 import type { Storage } from './storage'
 import { syncLedger } from './list-sync-ledger'
 import { resolveVersionedMutation } from './versioned-mutation'
@@ -33,6 +33,10 @@ export function flushAccountBatch(
         }
         if (onlyItemId && operation.itemId !== onlyItemId) continue
         if (items.has(operation.itemId) || blocked.has(operation.itemId)) continue
+        if (operation.kind === 'cloud-add' && operation.recoverEquivalent) {
+          if (!batch.length) batch.push(operation)
+          break
+        }
         items.add(operation.itemId)
         batch.push(operation)
         if (batch.length === 50) break
@@ -50,6 +54,32 @@ export function flushAccountBatch(
       const unresolved = new Set(claimed.map(op => op.operationId))
       for (const op of claimed) ledger?.begin(accountId, op.operationId, [op.localListId], 'items', true, undefined, [op.itemId])
       try {
+      const [first] = mutations
+      if (first.kind === 'add' && first.recoverEquivalent) {
+        const [operation] = claimed
+        const receipt = await traceSync('batch-send', () => applyRemoteMutation(client, first, accountId), { count: 1 })
+          .catch(async error => {
+            const sync = createAccountSync(storage, client, {
+              accountId, isActive, localListId: operation.localListId, remoteListId: operation.remoteListId, onReconciled, v2Removal,
+            })
+            if (isActive()) {
+              if (!reconciled.has(first.itemId) && await sync.handleRejected(operation, error)) {
+                reconciled.add(first.itemId)
+              } else {
+                blocked.add(first.itemId)
+                await storage.markAccountItemSyncFailed(accountId, first.operationId)
+                failure ??= error
+              }
+            }
+            return null
+          })
+        if (!isActive()) return
+        if (receipt) await traceSync('receipt-store', () => receipt.equivalent
+          ? storage.commitEquivalentAccountPurchase(accountId, receipt.operationId, receipt.equivalent, isActive)
+          : storage.commitAccountReceipt(accountId, receipt.operationId, first.listId, first.itemId, receipt.itemVersion, receipt.listRevision))
+        unresolved.delete(first.operationId)
+        continue
+      }
       const { data, error } = await traceSync('batch-send', () => client.rpc('push_e4_account_changes', { p_account: accountId, p_operations: mutations.map(remoteMutationPayload) }), { count: mutations.length }, result => !result.error)
       if (!isActive()) return
       if (error) throw error

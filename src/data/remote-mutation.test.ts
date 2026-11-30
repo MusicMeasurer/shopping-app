@@ -74,3 +74,12 @@ it('uploads the creation time of a new batch without changing retry semantics', 
   await expect(applyRemoteMutation(ambiguousFailure.client, mutation)).rejects.toMatchObject({ code: '504' })
   expect(ambiguousFailure.rpc).toHaveBeenCalledTimes(1)
 })
+
+it('keeps a late purchase on its dedicated endpoint when the RPC is unavailable', async () => {
+  const fake = fakeClient(null, { code: 'PGRST202' })
+  const accountId = '423e4567-e89b-42d3-a456-426614174003'
+  await expect(applyRemoteMutation(fake.client, {
+    kind: 'add', operationId, listId, itemId, name: 'Рис', purchased: false, createdAt: 123, recoverEquivalent: true,
+  }, accountId)).rejects.toMatchObject({ code: 'PGRST202' })
+  expect(fake.rpc.mock.calls.map(call => call[0])).toEqual(['add_e4_late_purchase_v2'])
+})

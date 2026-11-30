@@ -1,3 +1,4 @@
+import type { EquivalentPurchaseReceipt } from './remote-mutation'
 import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from './list-intent-recovery'
 import type { AccountFeedChange } from './account-feed'
 import type { RemoteItem } from './remote-snapshot'
@@ -199,7 +200,8 @@ function pendingOriginProjection(mapping:ScopedListMapping,operations:readonly S
     const op=row.operation
     if(op.kind==='upsert'||op.kind==='delete')throw new Error('Требуется сверка несинхронизированных изменений.')
     if(row.accountId!==mapping.accountId||op.remoteListId!==mapping.remoteListId||op.localListId!==mapping.localListId||
-      row.conflict||row.deferred||row.cancellationId||seen.has(op.itemId))fail()
+      row.conflict||row.deferred||row.cancellationId||seen.has(op.itemId)||
+      (op.kind==='cloud-add'&&op.recoverEquivalent))fail()
     seen.add(op.itemId)
     const known=versions.find(v=>v.itemId===op.itemId),before=base[op.itemId]
     if(op.kind==='cloud-add'?(known!==undefined||before!==undefined):
@@ -672,7 +674,8 @@ export function createStorage(name = 'shopping-app') {
           work.itemChange = { operationId: op.operationId, after: row.following?.item ?? op.item,
             before: op.kind === 'cloud-update' ? op.base : undefined,
             addition: op.kind === 'cloud-add', cancelling: !!row.cancellationId, editable: editableUpdate(row),
-            canCancel: !row.conflict && !row.lateReview && (op.kind === 'cloud-add' || !!op.base) }
+            canCancel: !row.conflict && !row.lateReview &&
+              (op.kind === 'cloud-add' ? !op.recoverEquivalent || !!row.neverDispatched : !!op.base) }
         } else if (work && op.kind === 'cloud-delete' && op.base && !row.conflict) {
           // Retain the deleted item's confirmed snapshot for display only. It
           // must not enter the active item store, counters, bulk marks or archive.
@@ -2111,6 +2114,9 @@ export function createStorage(name = 'shopping-app') {
           request.localKind!==undefined&&confirmedList.kind!==request.localKind||
           completionItemSnapshot(items)!==completionItemSnapshot([...confirmed])))
           throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
+        const pending=saved?await tx.objectStore('accountOperations').index('byAccount').getAll(accountId):[]
+        if(pending.some(({operation})=>operation.kind==='cloud-add'&&operation.recoverEquivalent&&operation.localListId===localListId))
+          throw new Error('Дождитесь подтверждения восстановления покупки.')
         if(reviewOnly){
           // This is a local intention only. Never assign a marker to it
           // when connectivity returns. A fresh confirmation is required.
@@ -2120,7 +2126,6 @@ export function createStorage(name = 'shopping-app') {
         }
         if(v2){
         const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
-        const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
           if(!mapping)throw new Error('Требуется сверка исходного снимка.')
           const projection=pendingOriginProjection(mapping,pending,versions)
           if(mapping.pendingMetadata?.length||mapping.origin?.marker!==v2.saved.identity.marker||
@@ -3020,7 +3025,7 @@ export function createStorage(name = 'shopping-app') {
           }else checkItemNames(existing,[item])
           if(!equivalent){
             replacement={kind:'cloud-add',operationId:crypto.randomUUID(),itemId:item.id,item,localListId:item.listId,
-              remoteListId:target.id}
+              remoteListId:target.id,...(recoveryMatches!==undefined?{recoverEquivalent:true as const}:{})}
             await items.add({key:accountKey(accountId,item.id),accountId,item})
             await queue.add({key:accountKey(accountId,replacement.operationId),accountId,operation:replacement,neverDispatched:true})
           }
@@ -3255,7 +3260,8 @@ export function createStorage(name = 'shopping-app') {
             row.accountId !== accountId ||
             (op.kind !== 'cloud-delete' && (op.item.id !== itemId || op.item.listId !== op.localListId)) ||
             (op.kind !== 'cloud-add' && (!op.base || op.base.id !== itemId || op.base.listId !== op.localListId)) ||
-            row.lateReview || row.conflict || (op.kind === 'cloud-delete' && row.deferred)) { await done; return 'changed' }
+            row.lateReview || row.conflict || (op.kind === 'cloud-delete' && row.deferred) ||
+            (op.kind === 'cloud-add' && op.recoverEquivalent)) { await done; return 'changed' }
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, op.localListId))
         const mappings = await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)
         const request = await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,op.remoteListId))
@@ -3463,9 +3469,11 @@ export function createStorage(name = 'shopping-app') {
         const rows = await tx.objectStore('accountItems').index('byAccount').getAll(accountId)
         const current = mergeSnapshot(mappings, rows.map(row => row.item), sourceId, targetId)
         if (!sameMergeSnapshot(expected, current)) throw new ListMergeConflict()
+        const pending=saved?await tx.objectStore('accountOperations').index('byAccount').getAll(accountId):[]
+        if(pending.some(({operation})=>operation.kind==='cloud-add'&&operation.recoverEquivalent&&touched(operation.localListId)))
+          throw new Error('Дождитесь подтверждения восстановления покупки.')
         if(v2){
           const versions=await tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)
-          const pending=await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
           const sourceProjection=pendingOriginProjection(source,pending,versions)
           const targetProjection=pendingOriginProjection(target,pending,versions)
           if(source.pendingMetadata?.length||target.pendingMetadata?.length)throw new ListMergeConflict()
@@ -3818,6 +3826,36 @@ export function createStorage(name = 'shopping-app') {
         kind: 'cloud-add', operationId: crypto.randomUUID(), itemId: item.id,
         localListId: item.listId, remoteListId, item,
       }, true)
+    },
+    async commitEquivalentAccountPurchase(accountId:string,operationId:string,receipt:EquivalentPurchaseReceipt,isActive:()=>boolean){
+      const key=accountKey(accountId,operationId),itemKey=accountKey(accountId,receipt.itemId)
+      const tx=(await database).transaction(['accountDeletions','accountOperations','accountItems','accountItemVersions',
+        'accountListMappings','localProfileRegistry'],'readwrite')
+      try{
+        const queue=tx.objectStore('accountOperations'),items=tx.objectStore('accountItems')
+        const [pending,current,version,deleted,others]=await Promise.all([
+          queue.get(key),items.get(itemKey),tx.objectStore('accountItemVersions').get(itemKey),
+          tx.objectStore('accountDeletions').get(accountId),queue.index('byAccount').getAll(accountId),
+        ])
+        const op=pending?.operation
+        if (!isActive()||deleted||receipt.ownerId!==accountId||receipt.itemId===receipt.existingItemId||
+          !pending||op?.kind!=='cloud-add'||!op.recoverEquivalent||pending.neverDispatched!==false||
+          op.remoteListId!==receipt.listId||op.itemId!==receipt.itemId||pending.cancellationId||pending.conflict||
+          pending.deferred||pending.following||version||!current||!sameItemSnapshot(current.item,op.item)||
+          others.some(row=>row.key!==key&&(row.operation.kind==='upsert'?row.operation.item.id:row.operation.itemId)===receipt.itemId))
+          throw new Error('Equivalent purchase does not match the claimed addition')
+        const mapping=await tx.objectStore('accountListMappings').get(accountKey(accountId,op.localListId))
+        if(mapping?.remoteListId!==receipt.listId)throw new Error('Equivalent purchase list mapping changed')
+
+        // The change feed owns the other item. The historical receipt must
+        // never overwrite a newer edit or resurrect a deleted item.
+        await items.delete(itemKey)
+        await queue.delete(key)
+        await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+        if(!isActive())throw new Error('Account changed during purchase reconciliation')
+        await tx.done
+        listSyncLedger.confirm(accountId,operationId,[op.localListId],Date.now(),'items',[op.itemId])
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     /** Atomically record an acknowledged RPC receipt and remove its exact queued operation. */
     async commitAccountReceipt(accountId: string, operationId: string, remoteListId: string, itemId: string, version: number,listRevision?:number): Promise<void> {

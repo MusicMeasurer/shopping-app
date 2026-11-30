@@ -12,7 +12,8 @@ export function resolveVersionedMutation(operation: PendingItemOperation): Remot
       return {
         kind: 'add', operationId: operation.operationId, listId: operation.remoteListId,
         itemId: operation.itemId, name: operation.item.name, purchased: operation.item.purchased, ...attributes,
-        ...(operation.preserveCreatedAt ? { createdAt: operation.item.createdAt } : {}),
+        ...(operation.preserveCreatedAt || operation.recoverEquivalent ? { createdAt: operation.item.createdAt } : {}),
+        ...(operation.recoverEquivalent ? { recoverEquivalent: true } : {}),
       }
     case 'cloud-update':
       return {

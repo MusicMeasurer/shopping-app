@@ -9,6 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from test_e4_sync_intent_concurrency import sql, wait_for
+from test_e4_late_purchase_add import verify_late_purchase
 
 OWNER = "49000000-0000-4000-8000-000000000201"
 
@@ -73,6 +74,7 @@ def main():
     sql(Path("cloud/drafts/049_e4_list_intent_execution_fence.sql").read_text())
     sql(Path("cloud/drafts/050_e4_equivalent_purchase_recovery.sql").read_text())
     sql(Path("tests/recovery/test_e4_equivalent_purchase_recovery.sql").read_text())
+    sql(Path("cloud/drafts/051_e4_late_purchase_add.sql").read_text())
     print("050: equivalent purchase, distinct attributes, ordinary resolver, replay and archive verified", flush=True)
     assert sql("SELECT phase FROM shoppingapp_sync.protocol;") == "legacy"
     sql(f"""
@@ -81,6 +83,13 @@ def main():
       PERFORM set_config('request.jwt.claim.sub','{OWNER}',true);
       PERFORM public.fence_e4_list_intent_v2(null,null,null);
       RAISE EXCEPTION 'Unexpected v2 access in legacy';
+    EXCEPTION WHEN SQLSTATE '55000' THEN
+      IF sqlerrm<>'Incompatible synchronization protocol' THEN RAISE; END IF;
+    END $$;
+    DO $$ BEGIN
+      PERFORM set_config('request.jwt.claim.sub','{OWNER}',true);
+      PERFORM public.add_e4_late_purchase_v2(null,null,null,null,null,null,null,null);
+      RAISE EXCEPTION 'Unexpected late purchase access in legacy';
     EXCEPTION WHEN SQLSTATE '55000' THEN
       IF sqlerrm<>'Incompatible synchronization protocol' THEN RAISE; END IF;
     END $$;
@@ -124,11 +133,13 @@ def main():
         assert sql(f"SELECT state FROM shoppingapp_sync.intent WHERE owner_id='{OWNER}' AND operation_id='{op}';") == state
         print(f"real {'cancel' if cancel_first else 'apply'} first: {actual}", flush=True)
 
+    verify_late_purchase(OWNER, fixture, race)
+
     # Deletion cleanup of actual receipts and archive, including unresolved
     # intents and all evidence, through the existing account worker.
     sql(f"INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('{OWNER}'); SELECT shoppingapp_deletion.finish_one();")
     assert sql(f"SELECT count(*) FROM auth.users WHERE id='{OWNER}';") == "0"
-    for table in ("intent", "origin", "object_result", "list_result", "decision", "item_effect", "intent_plan"):
+    for table in ("intent", "origin", "object_result", "list_result", "decision", "item_effect", "intent_plan", "late_purchase_receipt"):
         assert sql(f"SELECT count(*) FROM shoppingapp_sync.{table} WHERE owner_id='{OWNER}';") == "0", table
     assert sql(f"SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='{OWNER}';") == "0"
     assert sql("SELECT count(*) FROM auth.users WHERE id='62000000-0000-4000-8000-000000000002';") == "1"

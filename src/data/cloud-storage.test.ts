@@ -373,3 +373,47 @@ it.each(['equivalent','different','stale'] as const)('resolves an archived-item 
   expect(await storage.readAccountArchive(accountId)).toBeNull()
   await storage.close()
 })
+
+it.each(['list','account'] as const)('reconciles a lost late-purchase reply after reopening the %s queue',async mode=>{
+  const {createAccountSync}=await import('./account-sync')
+  const {flushAccountBatch}=await import('./account-batch')
+  const accountId=crypto.randomUUID(),other=crypto.randomUUID(),dbName='late-add-'+crypto.randomUUID()
+  const localListId='groceries',isActive=()=>true
+  let storage=createStorage(dbName)
+  await storage.bindAccountList(accountId,localListId,remoteListId)
+  await storage.bindAccountList(other,localListId,remoteListId)
+  const item={...createItem(localListId,'Milk'),quantity:2,unit:'l'}
+  const existing={...createItem(localListId,'MILK'),quantity:3,unit:'l'}
+  const operation={kind:'cloud-add' as const,operationId:crypto.randomUUID(),localListId,remoteListId,itemId:item.id,item,
+    recoverEquivalent:true as const}
+  await storage.saveAccountEdit(accountId,operation)
+  await storage.saveAccountItem(other,item)
+  await storage.importRemoteOnlyBatch(accountId,remoteListId,[{item:existing,version:2}])
+
+  const result={operation_id:operation.operationId,owner_id:accountId,list_id:remoteListId,item_id:item.id,
+    equivalent_item_id:existing.id,outcome:'equivalent',item_version:1,list_revision:8}
+  const rpc=vi.fn<(method:string,args:Record<string,unknown>)=>Promise<{data:unknown,error:unknown}>>()
+    .mockResolvedValueOnce({data:null,error:{message:'Response lost'}})
+    .mockResolvedValueOnce({data:{...result,owner_id:other},error:null})
+    .mockResolvedValue({data:result,error:null})
+  const client={rpc} as never
+  const flush=()=>mode==='account'
+    ?flushAccountBatch(storage,client,accountId,isActive,()=>{})
+    :createAccountSync(storage,client,{accountId,localListId,remoteListId,isActive}).flush()
+  await expect(flush()).rejects.toMatchObject({message:'Response lost'})
+  expect(await storage.readAccountPending(accountId)).toEqual([operation])
+  expect(await storage.requestAccountItemCancellation(accountId,operation.operationId,item.id)).toBe('changed')
+  await storage.close()
+  storage=createStorage(dbName)
+
+  await expect(flush()).rejects.toThrow('Invalid late purchase receipt identity')
+  expect(await storage.readAccountPending(accountId)).toEqual([operation])
+  await flush()
+  expect(new Set(rpc.mock.calls.map(call=>JSON.stringify(call))).size).toBe(1)
+  expect(rpc.mock.calls[0][0]).toBe('add_e4_late_purchase_v2')
+  expect(await storage.readAccountPending(accountId)).toEqual([])
+  expect(await storage.readAccountItems(accountId)).toEqual([existing])
+  expect(await storage.readAccountItems(other)).toEqual([item])
+  expect(await storage.readAccountArchive(accountId)).toBeNull()
+  await storage.close()
+})

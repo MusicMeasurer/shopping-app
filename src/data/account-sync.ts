@@ -44,7 +44,7 @@ export async function serializeAccountItemFlush<T>(storage: object, accountId: s
  * versions, and account-list bindings must be explicitly verified.
  */
 export function createAccountSync(
-  storage: Pick<Storage, 'readAccountItems' | 'readAccountPending' | 'claimAccountPending' | 'acknowledgeAccountPending' | 'readAccountListMappings' | 'commitAccountReceipt' | 'importRemoteOnlyBatch' | 'readAccountItemVersions' | 'applyReviewedRemoteDeletions' | 'reconcileRejectedEdit' | 'readSyncableAccountPending' | 'applyVersionedItemChanges'> & Partial<CancellationStorage & Pick<Storage,'readAccountListOrigin'>>,
+  storage: Pick<Storage, 'readAccountItems' | 'readAccountPending' | 'claimAccountPending' | 'acknowledgeAccountPending' | 'readAccountListMappings' | 'commitAccountReceipt' | 'importRemoteOnlyBatch' | 'readAccountItemVersions' | 'applyReviewedRemoteDeletions' | 'reconcileRejectedEdit' | 'readSyncableAccountPending' | 'applyVersionedItemChanges'> & Partial<CancellationStorage & Pick<Storage,'readAccountListOrigin'|'commitEquivalentAccountPurchase'>>,
   client: Pick<SupabaseClient, 'from' | 'rpc'>,
   options: {
     accountId: string
@@ -366,7 +366,7 @@ export function createAccountSync(
         lateMatches={revision:current.metadata.revision,items:items.filter(item=>itemNameKey(item.name)===itemNameKey(name)),isActive}
         const item={...conflict.item,name,id:crypto.randomUUID(),createdAt:Date.now()}
         replacement={kind:'cloud-add' as const,operationId:crypto.randomUUID(),localListId,remoteListId,itemId:item.id,item,
-          preserveCreatedAt:true as const}
+          preserveCreatedAt:true as const,recoverEquivalent:true as const}
       }
       assertActive()
       await storage.reconcileRejectedEdit(accountId,operation,{serverVersion:proof.version,lateResolution:proof,replacement,lateMatches})
@@ -437,7 +437,7 @@ export function createAccountSync(
     send: async mutation => {
       activeOperations.add(mutation.operationId)
       ledger?.begin(accountId, mutation.operationId, [localListId], 'items', true, undefined, [mutation.itemId])
-      try { return await traceSync('batch-send', () => applyRemoteMutation(client, mutation), { count: 1 }) }
+      try { return await traceSync('batch-send', () => applyRemoteMutation(client, mutation, accountId), { count: 1 }) }
       catch (error) { if (isActive()) {
         if (storage.markAccountItemSyncFailed) await storage.markAccountItemSyncFailed(accountId,mutation.operationId).catch(() => ledger?.fail(accountId,mutation.operationId))
         else ledger?.fail(accountId, mutation.operationId)
@@ -446,7 +446,12 @@ export function createAccountSync(
     commitReceipt: async (mutation, receipt) => {
       assertActive()
       try {
-        await traceSync('receipt-store', () => storage.commitAccountReceipt(accountId, mutation.operationId, mutation.listId, mutation.itemId, receipt.itemVersion,receipt.listRevision))
+        await traceSync('receipt-store', () => {
+          if (!receipt.equivalent) return storage.commitAccountReceipt(accountId, mutation.operationId, mutation.listId, mutation.itemId,
+            receipt.itemVersion, receipt.listRevision)
+          if (!storage.commitEquivalentAccountPurchase) throw new Error('Missing equivalent purchase reconciliation')
+          return storage.commitEquivalentAccountPurchase(accountId, mutation.operationId, receipt.equivalent, isActive)
+        })
         activeOperations.delete(mutation.operationId)
       } catch (error) { if (isActive()) {
         if (storage.markAccountItemSyncFailed) await storage.markAccountItemSyncFailed(accountId,mutation.operationId).catch(() => ledger?.fail(accountId,mutation.operationId))
