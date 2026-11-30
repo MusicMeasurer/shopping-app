@@ -71,6 +71,9 @@ def main():
     if os.environ.get("PGHOST") not in {"localhost", "127.0.0.1"} or os.environ.get("PGDATABASE") != "shoppingapp_recovery_ci":
         raise RuntimeError("Only the disposable recovery database is allowed")
     sql(Path("cloud/drafts/049_e4_list_intent_execution_fence.sql").read_text())
+    sql(Path("cloud/drafts/050_e4_equivalent_purchase_recovery.sql").read_text())
+    sql(Path("tests/recovery/test_e4_equivalent_purchase_recovery.sql").read_text())
+    print("050: equivalent purchase, distinct attributes, ordinary resolver, replay and archive verified", flush=True)
     assert sql("SELECT phase FROM shoppingapp_sync.protocol;") == "legacy"
     sql(f"""
     INSERT INTO auth.users(id) VALUES ('{OWNER}');

@@ -2748,7 +2748,11 @@ export function createStorage(name = 'shopping-app') {
             }
             if(decision.new_item_id!==null){
               if(terminalScopes.size!==1)invalid()
-              await independentItem(String(decision.new_item_id),saved.identity.listId)
+              const result=decision.result as Record<string,unknown>
+              if(typeof result.equivalent_item_id==='string'){
+                const proof=result.equivalent_snapshot as Record<string,unknown>
+                await assertItem(result.equivalent_item_id,saved.identity.listId,Number(proof.version),false,proof)
+              }else await independentItem(String(decision.new_item_id),saved.identity.listId)
             }
           }
         }

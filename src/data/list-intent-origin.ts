@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { itemNameKey } from '../domain/item-names'
 
 // Entity UUIDs and the domain-separated hash key have different contracts.
 // The latter is a PostgreSQL uuid containing 128 unmodified SHA-256 bits,
@@ -232,8 +233,19 @@ export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIn
     if(r.new_item_id!==null)entityId(r.new_item_id)
     if(r.result!==null){
       const result=obj(r.result)
-      if(result.choice!==r.choice||(r.new_list_id!==null&&result.new_list_id!==r.new_list_id)||
-         (r.new_item_id!==null&&result.new_item_id!==r.new_item_id))throw error()
+      if(result.choice!==r.choice||(r.new_list_id!==null&&result.new_list_id!==r.new_list_id))throw error()
+      if('equivalent_item_id' in result||'equivalent_snapshot' in result){
+        if(r.choice!=='restore_purchase'||scopes.length!==1||'new_item_id' in result)throw error()
+        const actualId=entityId(result.equivalent_item_id),subject=entityId(result.subject_id)
+        const actual=obj(result.equivalent_snapshot),details=obj(r.details)
+        const expected=obj(obj(obj(saved.payload.expected).source).items)
+        const base=obj(expected[subject])
+        const recoveredName=typeof details.name==='string'?details.name:name(base.name)
+        if(actualId===r.new_item_id||actualId===subject||integer(actual.version)<1||actual.deleted!==false||
+          actual.purchased!==false||itemNameKey(name(actual.name))!==itemNameKey(recoveredName)||
+          actual.quantity!==base.quantity||actual.unit!==(typeof base.unit==='string'?base.unit.trim():base.unit)||
+          !objects.some(row=>row.item_id===subject&&row.list_id===scopes[0]&&row.outcome==='reconciled'))throw error()
+      }else if(r.new_item_id!==null&&result.new_item_id!==r.new_item_id)throw error()
     }
   }
   if((status.state==='done'||status.state==='cancelled')&&(conflicts.length||decisions.some(r=>r.result===null)))throw error()

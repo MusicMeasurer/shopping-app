@@ -537,3 +537,36 @@ it('adopts a cancellation during the ordinary sync cycle without opening the wor
     'inspect_e4_list_receipt_v2','inspect_e4_list_receipt_v2'])
   await db.close()
 })
+
+
+it('reconciles an equivalent recovery receipt without expecting the unused reserved UUID',async()=>{
+  const {db,key,saved,item,envelope}=await fixture()
+  const existing=crypto.randomUUID(),reserved=crypto.randomUUID(),account=key.accountId,list=key.remoteListId
+  const base={name:item.name,purchased:true,version:1,quantity:null,unit:null}
+  const equivalent={...base,name:'MILK',purchased:false,deleted:false}
+  const receipt={...envelope('done',1),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'reconciled',provenance:'resolved',base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}],
+    lists:[{list_id:list,base_revision:2,final_revision:4,outcome:'preserved',provenance:'applied',target_list_id:null,
+      final_snapshot:{available:true,deleted:false,revision:4,name:'Groceries',kind:'permanent',items:{}}}],
+    decisions:[{decision_id:crypto.randomUUID(),conflict_id:crypto.randomUUID(),conflict_revision:1,choice:'restore_purchase',
+      details:{},new_list_id:null,new_item_id:reserved,result:{choice:'restore_purchase',subject_id:item.id,
+        equivalent_item_id:existing,equivalent_snapshot:equivalent}}]}
+  const {parseListIntentReceipt}=await import('./list-intent-origin')
+  expect(parseListIntentReceipt(receipt,saved).state).toBe('done')
+  const bad=structuredClone(receipt)
+  bad.decisions[0].result.equivalent_snapshot.name='Different'
+  expect(()=>parseListIntentReceipt(bad,saved)).toThrow()
+  const rpc=vi.fn().mockResolvedValueOnce({data:receipt,error:null})
+    .mockResolvedValueOnce({data:{position:'9',lists:[{id:list,owner_id:account,name:'Groceries',kind:'permanent',position:0,revision:4}],
+      items:[{id:existing,list_id:list,name:'MILK',purchased:false,quantity:null,unit:null,version:1,
+        created_at:new Date(item.createdAt).toISOString()}]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  await worker.advance(key)
+  expect(await db.hasAccountSyncWork(account)).toBe(true)
+  expect(await worker.reconcile(key)).toBe(true)
+  expect(await db.readAccountItems(account)).toMatchObject([{id:existing,name:'MILK',purchased:false}])
+  expect(await db.hasAccountSyncWork(account)).toBe(false)
+  expect(await db.readAccountPending(account)).toEqual([])
+  await db.close()
+})
