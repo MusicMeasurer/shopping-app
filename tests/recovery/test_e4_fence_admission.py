@@ -44,22 +44,22 @@ def status():
 
 
 def old_intent(owner, fixture):
-    origin = fixture("verified recovery", owner=owner)
+    origin = fixture("verified recovery " + str(uuid.uuid4()), owner=owner)
     req = request(owner, origin)
     assert actor(owner, f"SELECT (shoppingapp_sync.lock_scoped_intent({req[1]})).state;") == "pending"
     sql(f"UPDATE shoppingapp_sync.origin SET issued_at=clock_timestamp()-interval '91 days' WHERE marker='{origin[2]}';")
     return req
 
 
-def race_global(first_owner, first, second_owner, second):
-    # Different accounts/lists/operation locks: the capacity row is the
-    # only shared exclusive lock on the new fence path.
+def race_limit(first_owner, first, second_owner, second, reason):
+    # Separate lists/operation locks: the capacity row is the only shared
+    # exclusive lock on the new fence path, even for one account.
     def run(owner, req, app, hold):
         expression = f"SELECT public.fence_e4_list_intent_v2({req[1]})->>'status';"
         if not hold:
             expression = f"""DO $$ BEGIN PERFORM public.fence_e4_list_intent_v2({req[1]});
               RAISE EXCEPTION 'unexpected success'; EXCEPTION WHEN SQLSTATE '54000' THEN
-              IF sqlerrm<>'Fence global capacity exhausted' THEN RAISE; END IF; END $$; SELECT 'blocked';"""
+              IF sqlerrm<>'{reason}' THEN RAISE; END IF; END $; SELECT 'blocked';"""
         return sql(f"""SET statement_timeout='10s'; BEGIN;
           DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{owner}',true); END $$;
           {expression} {"SELECT pg_sleep(2.5);" if hold else ""} COMMIT;""", app).splitlines()[0]
@@ -105,8 +105,9 @@ def verify_fence_admission(fixture):
         # Small test-only thresholds exercise every boundary without load.
         sql(f"UPDATE {TABLE} SET total_regular={initial+100},total_limit={initial+110},owner_regular=3,owner_limit=4,day_regular=2,day_limit=3;")
         second = request(a, origin)
-        assert fence(a, second)["status"] == "fenced"
-        third = request(a, origin)
+        third_origin = fixture("second ordinary scope", owner=a)
+        third = request(a, third_origin)
+        race_limit(a, second, a, third, "Fence account rate exhausted")
         denied(a, third, "Fence account rate exhausted")
         assert status()["used_count"] == initial + 2
         assert fence(a, first) == proof
@@ -146,7 +147,7 @@ def verify_fence_admission(fixture):
         co = fixture("global C", owner=c)
         br, cr = request(b, bo), request(c, co)
         sql(f"UPDATE {TABLE} SET total_regular={initial+5},total_limit={initial+6};")
-        race_global(b, br, c, cr)
+        race_limit(b, br, c, cr, "Fence global capacity exhausted")
         assert status()["used_count"] == initial + 5
         denied(c, cr, "Fence global capacity exhausted")
         reserved = old_intent(c, fixture)
@@ -175,5 +176,7 @@ def verify_fence_admission(fixture):
         for owner in owners:
             if sql(f"SELECT count(*) FROM auth.users WHERE id='{owner}';") == "1":
                 delete_owner(owner)
-        assert status()["used_count"] == initial
-        sql(f"UPDATE {TABLE} SET total_regular=7000,total_limit=8000,owner_regular=200,owner_limit=250,day_regular=20,day_limit=25;")
+        # Do not mask an installation failure with a missing status function.
+        if sql("SELECT to_regclass('shoppingapp_sync.fence_admission') IS NOT NULL;") == "t":
+            assert status()["used_count"] == initial
+            sql(f"UPDATE {TABLE} SET total_regular=7000,total_limit=8000,owner_regular=200,owner_limit=250,day_regular=20,day_limit=25;")

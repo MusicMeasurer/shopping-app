@@ -45,6 +45,7 @@ declare
  owner_count bigint;
  day_count bigint;
  verified boolean;
+ rate_boundary timestamptz;
 begin
  if current_setting('transaction_isolation')<>'read committed' then
    raise exception 'Fence admission requires READ COMMITTED' using errcode='0A000';
@@ -56,13 +57,14 @@ begin
  select exists(select from shoppingapp_sync.intent
    where owner_id=new.owner_id and operation_id=new.operation_id and terminal_at is null)
  into verified;
- if policy.used_count >= case when verified then policy.total_limit else policy.total_regular end
+ if policy.used_count >= (case when verified then policy.total_limit else policy.total_regular end)
  then raise exception 'Fence global capacity exhausted' using errcode='54000'; end if;
- select count(*),count(*) filter(where fenced_at>clock_timestamp()-interval '24 hours')
+ rate_boundary:=clock_timestamp()-interval '24 hours';
+ select count(*),count(*) filter(where fenced_at>rate_boundary)
  into owner_count,day_count from shoppingapp_sync.intent_fence where owner_id=new.owner_id;
- if owner_count > case when verified then policy.owner_limit else policy.owner_regular end
+ if owner_count > (case when verified then policy.owner_limit else policy.owner_regular end)
  then raise exception 'Fence account capacity exhausted' using errcode='54000'; end if;
- if day_count > case when verified then policy.day_limit else policy.day_regular end
+ if day_count > (case when verified then policy.day_limit else policy.day_regular end)
  then raise exception 'Fence account rate exhausted' using errcode='54000'; end if;
  update shoppingapp_sync.fence_admission set used_count=used_count+1 where singleton;
  return null;
