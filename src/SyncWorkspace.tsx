@@ -18,14 +18,7 @@ export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy 
   const nodes = useRef(new Map<string, HTMLButtonElement>())
   const initialized = useRef(false)
   const previous = useRef<readonly SyncRow[]>([])
-  const closeRef = useRef(onClose)
-  useEffect(() => { closeRef.current = onClose }, [onClose])
   const emptySuccess = syncEmptySuccess(rows, readiness) && !busy && !running && !actionError && !localError
-  useEffect(() => {
-    if (!emptySuccess) return
-    const timer = window.setTimeout(() => closeRef.current(), 3000)
-    return () => window.clearTimeout(timer)
-  }, [emptySuccess])
   useEffect(() => {
     let target: string | undefined
     if (!initialized.current && rows.length > 0) {
@@ -56,8 +49,8 @@ export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy 
   }
   return <WorkspaceDialog label="Синхронизация" className="sync-workspace" onDismiss={onClose}>
     <header className="sync-workspace-heading">
-      <button type="button" onClick={onClose} aria-label="Назад">←</button>
       <h2>Синхронизация</h2><span aria-label="Незавершённые операции">{syncOperationCount(rows) || ''}</span>
+      <button type="button" onClick={onClose} aria-label="Закрыть синхронизацию">×</button>
     </header>
     {(actionError || localError) && <p role="alert">{actionError || 'Не удалось выполнить действие. Проверьте состояние операции.'}</p>}
     {readiness === 'offline' && <p role="status">Нет связи. Доступны сохранённые операции.</p>}

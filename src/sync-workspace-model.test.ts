@@ -33,6 +33,8 @@ describe('unified sync workspace presentation', () => {
     expect(syncEmptySuccess(rows,'confirmed')).toBe(false)
     expect(render('confirmed',rows)).not.toContain('Все данные синхронизированы')
     expect(render('confirmed',[])).toContain('Все данные синхронизированы')
+    expect(render('confirmed',[])).toContain('aria-label="Закрыть синхронизацию"')
+    expect(render('confirmed',[])).not.toContain('aria-label="Назад"')
   })
   it('renders conflict as its own accessible action, not an error', () => {
     const html = renderToStaticMarkup(createElement(SyncIndicator,{state:'conflict',name:'Молоко',onConflict:()=>{}}))
