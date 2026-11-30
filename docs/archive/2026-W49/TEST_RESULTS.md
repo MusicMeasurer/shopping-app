@@ -367,3 +367,11 @@ Read-only аудит 047: перечень 32 доступных функций,
 [CI 46383623054](https://github.com/MusicMeasurer/shopping-app/actions/runs/46383623054) и [Hosted 46383623205](https://github.com/MusicMeasurer/shopping-app/actions/runs/46383623205) завершили проверки на e4f84d1. CI 3/3, Hosted 2/2, все обязательные шаги успешны. Hosted jobs 141728430399 и 141730572973.
 
 Схемы 048/049 в Git не менялись. Управляемый полигон остаётся 048 legacy и 49242d5/v21. Сборка с включённым новым протоколом на полигон не выкладывалась. Полный Hosted на кандидате проверяет прежнюю совместимость. Сквозной v2 сценарий остаётся изолированным до отдельной команды.
+
+<a name="sync-ui-432-late-removal-matches"></a>
+
+### 30.11 · 4.3.2 · Проверки восстановления из конфликта удаления
+
+- [ca96e12](https://github.com/MusicMeasurer/shopping-app/commit/ca96e12e971fc6280e7c0f384450eddb8b769e11) · Vitest 543 passed, 4 skipped. Три целевых случая через createAccountSync и IndexedDB с подставным RPC: равная покупка не повторяется; разное количество создаёт группу действующего конфликта имён; изменившаяся версия сохраняет конфликт и исходную очередь. Проверены повторное подтверждение и отсутствие записей в архив.
+- Сборка TypeScript/Vite и git diff --check прошли. iPhone WebKit 1/1: утрата ответа fence сохраняет блокировку claimed-операции до сверки.
+- [CI 46423967656](https://github.com/MusicMeasurer/shopping-app/actions/runs/46423967656) и [Hosted legacy 46423967783](https://github.com/MusicMeasurer/shopping-app/actions/runs/46423967783) выполняются на точном SHA. Конкурентная серверная вставка и сквозной UI конфликтов на v2 остаются открытыми.
