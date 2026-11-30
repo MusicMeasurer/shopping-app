@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты. 1623533/v22, 049 legacy. A1/A2 приняты в проверенном объёме. [A3/A4: кандидат, проверки открыты](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-item-projection).
+3/4.1/4.2/ФТ-16 приняты. 1623533/v22, 049 legacy. A1/A2 приняты в проверенном объёме. [A3/A4: CI/Hosted success](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-item-projection).
 
 ## 30.11 · Массовое удаление A на iPhone
 
