@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 и A1–A5 приняты в проверенном объёме. 0fdf437/v22, 052 legacy. [4.3.3: draft 053](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-late-admission).
+3/4.1/4.2/ФТ-16 и A1–A5 приняты в проверенном объёме. a3dc60b/v22, 052 legacy. [053/054, приёмка](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-legacy-replay).
 
 ## 30.11 · Массовое удаление A на iPhone
 
