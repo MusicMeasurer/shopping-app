@@ -281,3 +281,35 @@ Read-only аудит 047: перечень 32 доступных функций,
 **Important limitation/design issue:** inspect_intent unknown does not assert zero effects. cancel_scoped_intent can cancel existing zero-effect intent irrespective of age but absent expired origin fails fresh claim. A claimed expired unknown cannot be discarded merely because removal inspection reports expired; user comparison must not masquerade as cancellation. Need irreversible server proof that old key can no longer execute (e.g. original marker unavailable or issued_at below monotonic complete_since, validated under same parent/account/retention locks; verify races, secondary marker, GC/retention extension), explicit user confirmation of current comparison, atomic local snapshot reconcile and new nonce, not automatic rebind. This is a proposed technical route, not implemented or accepted evidence. Existing server 048 unchanged in this iteration. No SQL or managed DB writes. Preserve late add/type desired data, new independent recovery list path and actual UI remain open. Need targeted end-to-end test of late delete/notification and explicit recovery against 048; current tests cover adapter and storage not all sender routes. No active protocol changes.
 
 **Remaining 4.3:** irreversible fence/explicit reconciliation for claimed expired unknown, late ordinary list/add restore and unknown/moved resolution, origin capture, active worker/UI/ledger, draft route, IndexedDB old-client fence, end-to-end 048 automatic acceptance. Task remains open, no separate product task. Persistent polygon fb67450/047/v21 unchanged, 048 not applied, grants closed, production untouched, no publication.
+
+
+<a name="mass-delete-a-iphone-20261130"></a>
+
+## 30.11 · Физический нагрузочный тест: массовое облачное удаление A
+
+- Полигон shoppingapp-migration-lab, 047, IndexedDB v21; документированная опубликованная сборка 49242d5 (фактическая ревизия на телефоне отдельно не сверена). Production не затронут. Пользователь явно поручил очистку A без архива. Штатный RPC complete_e4_list(..., 'delete_list') вызван административным SQL в одной транзакции от имени проверенного A, с отдельным operation_id для каждого списка, проверками количества, отсутствия других участников, archive_id=null и контрольными суммами всего архива и чужих списков/товаров. При отклонении — rollback. Не прямой физический DELETE. Код, схема и публикация не менялись.
+- До/после A: активные списки 383→0, активные товары 229→0; архив 796 завершений и 924 позиции неизменен по контрольной сумме. B: 57 списков, 110 товаров, 110 завершений и 110 архивных позиций без изменений; третий аккаунт 0/0. Учётные записи сохранены. 383 квитанции delete_list, сумма item_count=229, архивных записей по квитанциям 0. SQL readback подтверждён. Единая transaction timestamp 2026-11-30 01:35:29.319779 UTC (11:35:29 Владивосток), не длительность транзакции. Feed: 612 tombstones, позиции 20774–21385 включительно: 383 list, 229 item, все deleted=true.
+- 01:37:32 UTC пользователь подтвердил: «Синхронизация прошла быстро и с ожидаемым результатом». Сценарий массового удаления принят в наблюдавшемся объёме; число локально удалённых строк, точная ревизия и время IndexedDB/UI не измерялись. Не закрывает всю физическую приёмку ФТ-16 или другие открытые сценарии.
+- Unified logs migration-lab, окно 01:32:00–01:38:00 UTC: 27 edge, 17 postgres, 12 realtime, 6 function_edge, 6 function, 3 auth. Из edge 12 фоновых RPC обработки удаления аккаунтов/почты исключены. 15 записей iPhone имеют одну группу IP и User-Agent, коррелируют с сообщением пользователя; точная сессия/UUID из логов не подтверждены. 14 HTTP 200 и один WebSocket 101, 0 HTTP >=400. 6 pull_e4_account_changes_v2, 5 account_deletion_installation_status, 3 GET /auth/v1/user, 1 WebSocket handshake. Не извлекались секреты, IP, email, сырые payload; размеры большинства ответов отсутствуют.
+
+| UTC (edge timestamp) | RPC pull origin_time, мс | upstream service time, мс | HTTP |
+|---|---:|---:|---:|
+| 01:37:23.068 | 216 | 78 | 200 |
+| 01:37:24.008 | 75 | 24 | 200 |
+| 01:37:24.635 | 88 | 26 | 200 |
+| 01:37:25.347 | 31 | 4 | 200 |
+| 01:37:25.928 | 20 | 7 | 200 |
+| 01:37:26.628 | 20 | 5 | 200 |
+
+- Окно всех iPhone HTTP событий 01:37:23.065–01:37:26.628 = 3.563 с; pull-окно 3.560 с. Origin: min 20, max 216, среднее 75, сумма 450 мс; upstream: min 4, max 78, среднее 24, сумма 144 мс. Последние 2 pull-ответа имеют Content-Length 51 байт, остальные без значения; содержимое и размер страниц не установлены. WebSocket 101 в 01:37:25.264, origin 27 мс. Realtime 12 info; это не подтверждает доставку каждого события по WS. Интервал от transaction timestamp до первого edge события 113.745 с — время между административной операцией и наблюдаемым обменом, не сетевой лаг. Нельзя считать 3.563 с точной длительностью от нажатия до обновления UI, суммарные origin/upstream времена не равны E2E; отсутствуют времена IndexedDB и payload/cursor каждой страницы. Для сравнимых будущих измерений использовать безопасные метрики client start/end, request/page count, received/applied/deferred counts и payload bytes, без секретов; доработка не поручалась.
+- Ссылки на контур: [публикация 49242d5](DEVELOPMENT.md#release-49242d5), [Supabase Logs](https://supabase.com/dashboard/project/gmrqeubhotjpmtwokfeq/logs). Воспроизводимые фильтры: public.e4_completion_receipts (A, mode=delete_list, UTC 01:32–01:38); shoppingapp_internal.account_feed_events (A, UTC 01:35:29–01:35:31); edge_logs за 01:32–01:38, User-Agent содержит iPhone, поля request.path/method, response.status_code/origin_time, response.headers.x_envoy_upstream_service_time/content_length. Логи имеют ограниченный срок хранения; агрегаты сохранены здесь.
+
+### Сохранённая прежняя оперативная запись журнала
+
+Исходный blob 75a7fe92f3544ec7cab9d04ff076d883fdb02157; перенесена дословно для соблюдения лимита 30 000 символов основного журнала. Исторический Markdown (ссылки относительны к docs/):
+
+```markdown
+## 30.11 · SYNC-UI 4.1–4.2
+
+4.1 и серверная 4.2 приняты: [897f627](https://github.com/MusicMeasurer/shopping-app/commit/897f627d74aff676d21ffdf8e6aaf04adc9505f3), итоговая матрица SQL success; код b38b8b4. 4.3 открыта; 048 не применена. [49242d5/047 выложена](archive/2026-W49/DEVELOPMENT.md#release-49242d5). [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+```
