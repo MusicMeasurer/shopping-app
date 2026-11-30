@@ -154,3 +154,6 @@ if __name__ == "__main__":
     measure_fence_capacity(fixture)
     from test_e4_fence_admission import verify_fence_admission
     verify_fence_admission(fixture)
+
+    from test_e4_late_receipt_capacity import measure_late_purchase_capacity
+    measure_late_purchase_capacity(fixture)
