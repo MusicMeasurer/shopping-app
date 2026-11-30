@@ -246,6 +246,18 @@ function mergeTouches(merge: QueuedListMerge | undefined, id: string) {
   return merge?.source.localListId === id || merge?.target.localListId === id
 }
 
+/** An existing intention or ordinary edit may still depend on the old
+ * marker, including late evidence and the other side of a queued merge. */
+function hasOriginWork(row:ScopedListMapping,rows:readonly ScopedListMapping[],operations:readonly ScopedOperation[],
+  versions:readonly ScopedVersion[],requests:readonly ScopedCompletionRequest[],completions:readonly ScopedCompletionIntent[]):boolean{
+  return rows.some(r=>mergeTouches(r.pendingMerge,row.localListId)||
+    r.pendingMetadata?.some(op=>op.localListId===row.localListId||op.remoteListId===row.remoteListId||op.targetId===row.remoteListId))||
+    requests.some(r=>r.remoteListId===row.remoteListId)||completions.some(r=>r.intent.remoteListId===row.remoteListId)||
+    operations.some(({operation:op})=>op.kind==='upsert'?op.item.listId===row.localListId:
+      op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&v.remoteListId===row.remoteListId)):
+      op.remoteListId===row.remoteListId||op.localListId===row.localListId)
+}
+
 function mergeSnapshot(mappings: ScopedListMapping[], items: Item[], sourceId: string, targetId: string): ListMergeSnapshot {
   const metadata = projectListMetadata(mappings)
   const source = metadata.get(sourceId)
@@ -3354,10 +3366,30 @@ export function createStorage(name = 'shopping-app') {
     async acknowledgeAccountPending(accountId: string, operationId: string): Promise<void> {
       await (await database).delete('accountOperations', accountKey(accountId, operationId))
     },
+    /** Cheap local preflight before an origin RPC. The cache transaction
+     * repeats these guards and validates the exact returned snapshot. */
+    async canRefreshAccountListOrigins(accountId:string,localListIds:readonly string[]):Promise<boolean>{
+      if(!localListIds.length||new Set(localListIds).size!==localListIds.length)return false
+      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountItemVersions',
+        'accountOperations','accountCompletionRequests','accountCompletions'])
+      const [deleted,rows,versions,operations,requests,completions]=await Promise.all([
+        tx.objectStore('accountDeletions').get(accountId),
+        tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
+        tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),
+        tx.objectStore('accountOperations').index('byAccount').getAll(accountId),
+        tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),
+        tx.objectStore('accountCompletions').index('byAccount').getAll(accountId),
+      ])
+      await tx.done
+      return !deleted&&localListIds.every(id=>{
+        const row=rows.find(r=>r.localListId===id)
+        return !!row?.metadata&&!hasOriginWork(row,rows,operations,versions,requests,completions)
+      })
+    },
     /** Persist only an origin that agrees with the already confirmed local
      * account snapshot. Pair capture commits both origins or neither.
      * No capture/refresh is permitted for a scope with pending work. */
-    async cacheAccountListOrigins(accountId:string,origins:readonly ListOrigin[]):Promise<boolean>{
+    async cacheAccountListOrigins(accountId:string,origins:readonly ListOrigin[],isActive:()=>boolean=()=>true):Promise<boolean>{
       const copies=structuredClone(origins)
       if(!copies.length||copies.some(o=>o.ownerId!==accountId)||
         new Set(copies.map(o=>o.listId)).size!==copies.length||
@@ -3380,13 +3412,10 @@ export function createStorage(name = 'shopping-app') {
           const row=rows.find(r=>r.remoteListId===origin.listId)
           if(!row||!row.metadata||row.cloudRevision!==origin.snapshot.revision||
             row.metadata.name!==origin.snapshot.name||row.metadata.kind!==origin.snapshot.kind||
-            row.pendingMetadata?.length||rows.some(r=>mergeTouches(r.pendingMerge,row.localListId))||
-            requests.some(r=>r.remoteListId===origin.listId)||completions.some(r=>r.intent.remoteListId===origin.listId)){
+            hasOriginWork(row,rows,operations,versions,requests,completions)||
+            (row.origin&&Date.parse(row.origin.issuedAt)>Date.parse(origin.issuedAt))){
             await tx.done;return false
           }
-          if(operations.some(({operation:op})=>op.kind==='upsert'?op.item.listId===row.localListId:
-            op.kind==='delete'?(!versions.some(v=>v.itemId===op.itemId)||versions.some(v=>v.itemId===op.itemId&&v.remoteListId===origin.listId)):
-            op.remoteListId===origin.listId)){await tx.done;return false}
           const local=items.filter(r=>r.item.listId===row.localListId)
           const ids=new Set(origin.snapshot.items.map(i=>i.id))
           if(ids.size!==origin.snapshot.items.length||local.length!==ids.size||local.some(({item})=>{
@@ -3397,7 +3426,9 @@ export function createStorage(name = 'shopping-app') {
           })){await tx.done;return false}
           updates.push({...row,origin,originSteps:[]})
         }
+        if(!isActive()){await tx.done;return false}
         for(const row of updates)await mappings.put(row)
+        if(!isActive())throw new Error('Аккаунт изменился.')
         await tx.done;return true
       }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
@@ -3412,21 +3443,33 @@ export function createStorage(name = 'shopping-app') {
      * Enqueue rechecks the exact projection in its own transaction. */
     async prepareSavedListIntent(accountId:string,localListId:string,nonce:string,mode:ListIntentMode,
       pair?:{targetLocalListId:string;choices:ReadonlyMap<string,MergeChoice>}):Promise<SavedListIntent>{
-      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountOperations','accountItemVersions'])
+      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountOperations','accountItemVersions','accountItems'])
       const deleted=await tx.objectStore('accountDeletions').get(accountId)
       const store=tx.objectStore('accountListMappings')
       const source=deleted?undefined:await store.get(accountKey(accountId,localListId))
       const target=deleted||!pair?undefined:await store.get(accountKey(accountId,pair.targetLocalListId))
-      const [operations,versions]=await Promise.all([tx.objectStore('accountOperations').index('byAccount').getAll(accountId),
-        tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId)])
+      const [operations,versions,items]=await Promise.all([tx.objectStore('accountOperations').index('byAccount').getAll(accountId),
+        tx.objectStore('accountItemVersions').index('byAccount').getAll(accountId),
+        tx.objectStore('accountItems').index('byAccount').getAll(accountId)])
       await tx.done
       if(!source?.origin||source.origin.ownerId!==accountId||source.origin.listId!==source.remoteListId||
-        (pair&&(!target?.origin||target.origin.ownerId!==accountId||target.origin.listId!==target.remoteListId)))
+        source.pendingMetadata?.length||
+        (pair&&(!target?.origin||target.origin.ownerId!==accountId||target.origin.listId!==target.remoteListId||target.pendingMetadata?.length)))
         throw new Error('Требуется сверка исходного снимка.')
-      return makeSavedListIntent(source.origin,nonce,mode,pair&&target?.origin?
+      const sourceProjection=pendingOriginProjection(source,operations,versions)
+      const targetProjection=target?pendingOriginProjection(target,operations,versions):undefined
+      const saved=await makeSavedListIntent(source.origin,nonce,mode,pair&&target?.origin?
         {target:target.origin,choices:wireMergeChoices(pair.choices)}:undefined,
-        {source:pendingOriginProjection(source,operations,versions).steps,
-          target:target?pendingOriginProjection(target,operations,versions).steps:undefined})
+        {source:sourceProjection.steps,target:targetProjection?.steps})
+      // An offline or dependent new action must not inherit a stale origin.
+      // The enqueue transaction still checks the exact snapshot and marker
+      // again; this early check allows the existing review-only fallback.
+      if(!intentSnapshotMatches(saved,'source',source.metadata,items.map(r=>r.item).filter(i=>i.listId===source.localListId),
+        sourceProjection.versions,source.remoteListId)||
+        (target&&targetProjection&&!intentSnapshotMatches(saved,'target',target.metadata,
+          items.map(r=>r.item).filter(i=>i.listId===target.localListId),targetProjection.versions,target.remoteListId)))
+        throw new Error('Требуется сверка исходного снимка.')
+      return saved
     },
     async readAccountListMappings(accountId: string): Promise<ScopedListMapping[]> {
       accountKey(accountId, 'check')
