@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты. 4.3: UX fd8ae1e принят, кандидат e4f84d1/v22, [049 закрыта](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-managed-049-installed).
+3/4.1/4.2/ФТ-16 приняты. e4f84d1/v22, 049 закрыта, Hosted success. [4.3.1 аудит, далее 4.3.2](archive/2026-W49/DEVELOPMENT.md#sync-ui-431-independent-audit).
 
 ## 30.11 · Массовое удаление A на iPhone
 
