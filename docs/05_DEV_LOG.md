@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 принят; c3c9511/v22 ack/reveal, CI открыт; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-ack-reveal-fix).
+3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 принят; da80f8d/v22 ack/reveal, CI открыт; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-ack-reveal-controlled).
 
 ## 30.11 · Массовое удаление A на iPhone
 
