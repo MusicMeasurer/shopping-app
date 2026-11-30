@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 принят; fd8ae1e/v22 order fix, CI открыт; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-local-list-order).
+3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX fd8ae1e/v22 CI и Hosted success; далее unknown/expired — Work. [Итог](archive/2026-W49/DEVELOPMENT.md#ux-1130-final-acceptance).
 
 ## 30.11 · Массовое удаление A на iPhone
 
