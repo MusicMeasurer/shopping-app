@@ -259,11 +259,23 @@ test('E4: large cards scroll beyond four lists, reveal new cards and move the se
   await expect(rail.locator(':scope > :last-child').getByRole('button', { name: 'Новый список' })).toHaveCount(1)
   await expect.poll(() => rail.evaluate(rail => rail.scrollLeft)).toBeGreaterThan(0)
   const last = rail.getByRole('button', { name: 'Праздник', exact: true })
-  await expect.poll(() => last.evaluate(button => {
-    const item = button.getBoundingClientRect()
-    const viewport = button.closest('nav')!.getBoundingClientRect()
-    return item.left >= viewport.left - 1 && item.right <= viewport.right + 1
-  })).toBe(true)
+  try {
+    await expect.poll(() => last.evaluate(button => {
+      const item = button.getBoundingClientRect()
+      const viewport = button.closest('nav')!.getBoundingClientRect()
+      return item.left >= viewport.left - 1 && item.right <= viewport.right + 1
+    })).toBe(true)
+  } catch (error) {
+    console.log('[CARD-REVEAL after rename]', JSON.stringify(await last.evaluate(button => {
+      const rail = button.closest('nav')!
+      const a = button.getBoundingClientRect(), b = rail.getBoundingClientRect()
+      return { left: a.left-b.left, right: a.right-b.left, viewport: b.width,
+        scrollLeft: rail.scrollLeft, scrollWidth: rail.scrollWidth, clientWidth: rail.clientWidth,
+        active: button.getAttribute('aria-pressed') === 'true',
+        focusInRail: rail.contains(document.activeElement) }
+    })))
+    throw error
+  }
   await expect(rail.getByRole('button', { name: 'Переместить список вправо' })).toBeDisabled()
   await rail.getByRole('button', { name: 'Переместить список влево' }).click()
   await expect(cards.nth(4)).toHaveText(/Праздник/)

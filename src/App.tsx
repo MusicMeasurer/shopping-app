@@ -1,3 +1,4 @@
+import { createSemanticActionGate } from './domain/semantic-action-gate'
 import { SyncDiagnosticsControl } from './SyncDiagnosticsControl'
 import { markSync, syncDiagnosticsEnabled } from './data/sync-diagnostics'
 import { workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
@@ -512,6 +513,31 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const listRail = useRef<HTMLElement>(null)
   const [revealCard, setRevealCard] = useState<{ id: ListId; previousLeft?: number } | null>(null)
   const movingCard = useRef(false)
+  const [renameReveal, setRenameReveal] = useState<{ id: ListId; selectionRevision: number }>()
+  useLayoutEffect(() => {
+    if (!renameReveal || renaming) return
+    const target = renameReveal
+    const rail = listRail.current
+    if (!rail) { setRenameReveal(undefined); return }
+    // Native dialog close may restore focus and scroll after React commits.
+    // Wait for that layout, then repair only an actually clipped active card.
+    const frame = requestAnimationFrame(() => {
+      if (latestActive.current === target.id && explicitSelection.current.revision === target.selectionRevision) {
+        const card = Array.from(rail.querySelectorAll<HTMLElement>('[data-list-id]'))
+          .find(node => node.dataset.listId === target.id)
+        if (card) {
+          const rect = card.getBoundingClientRect()
+          const viewport = rail.getBoundingClientRect()
+          const left = viewport.left + rail.clientLeft
+          const right = left + rail.clientWidth
+          if (rect.left < left - 1 || rect.right > right + 1)
+            rail.scrollTo({ left: rail.scrollLeft + rect.left - left - 4, behavior: 'instant' })
+        }
+      }
+      setRenameReveal(undefined)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [renameReveal, renaming])
   useLayoutEffect(() => {
     const rail = listRail.current
     if (!revealCard || !rail) return
@@ -758,13 +784,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [semanticError, setSemanticError] = useState('')
   const [semanticNavigation, setSemanticNavigation] = useState<Extract<Acknowledgement, { kind: 'navigate' }> & { selectionRevision: number }>()
   const [deferredAck, setDeferredAck] = useState<string>()
-  const semanticRunning = useRef(false)
-  const semanticReadEpoch = useRef(0)
+  const semanticGate = useRef(createSemanticActionGate())
   const semanticAttempt = useRef('')
   const semanticLifetime = useRef(0)
   useLayoutEffect(() => {
     semanticLifetime.current++
-    semanticRunning.current = false
+    semanticGate.current.reset()
     semanticAttempt.current = ''
     setSemanticBusy(false); setSemanticError(''); setDeferredAck(undefined); setSemanticNavigation(undefined)
     pendingViewport.current = null; lastLiveViewport.current = { x: 0, y: 0, rail: 0 }
@@ -789,17 +814,17 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const activeContextAvailable = contextLists.some(row => row.id === active)
   const activeHiddenByIntent = activeContextAvailable && !visibleLists.some(row => row.id === active)
   useEffect(() => {
-    if (!semanticEnabled || !accountId || semanticRunning.current) return
+    if (!semanticEnabled || !accountId || semanticGate.current.running) return
     let cancelled = false
-    const epoch = semanticReadEpoch.current
+    const epoch = semanticGate.current.readEpoch()
     void storage.readAccountSemanticState(accountId).then(state => {
-      if (!cancelled && !semanticRunning.current && epoch === semanticReadEpoch.current) {
+      if (!cancelled && semanticGate.current.acceptsRead(epoch)) {
         setSemanticRead({ accountId, revision: refreshRevision, lists: semanticListSignature,
           draftRevision, refresh: semanticRefresh, state })
         setSemanticError(current => current === 'Не удалось прочитать сохранённое состояние синхронизации.' ? '' : current)
       }
     }).catch(() => {
-      if (!cancelled && epoch === semanticReadEpoch.current) setSemanticError('Не удалось прочитать сохранённое состояние синхронизации.')
+      if (!cancelled && semanticGate.current.acceptsRead(epoch)) setSemanticError('Не удалось прочитать сохранённое состояние синхронизации.')
     })
     return () => { cancelled = true }
   }, [storage, accountId, semanticEnabled, refreshRevision, semanticListSignature, draftRevision, semanticRefresh, semanticBusy])
@@ -1149,12 +1174,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }, [semanticEnabled, semanticLoaded, hasLostContext, semanticPresented, semanticPending, clearLostEditor])
   const runSemanticAction = useCallback(async (action: 'present' | 'ack' | 'silent', key: string | null,
     originListId?: string | null) => {
-    if (!accountId || semanticRunning.current) return
+    if (!accountId || !semanticGate.current.start()) return
     const lifetime = semanticLifetime.current
     const selectionRevision = explicitSelection.current.revision
     const alive = () => lifetime === semanticLifetime.current
-    semanticRunning.current = true
-    semanticReadEpoch.current++
     setSemanticBusy(true)
     setSemanticError('')
     if (action === 'ack') markSync('semantic-ack', 'start')
@@ -1205,14 +1228,14 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       }
     } finally {
       if (alive()) {
-        semanticRunning.current = false
+        semanticGate.current.finish()
         setSemanticRefresh(value => value + 1)
         setSemanticBusy(false)
       }
     }
   }, [storage, accountId, workspaceKey, clearLostEditor])
   useEffect(() => {
-    if (!semanticEnabled || !semanticLoaded || semanticBusy || semanticRunning.current || showArchive || !semanticState?.ready ||
+    if (!semanticEnabled || !semanticLoaded || semanticBusy || semanticGate.current.running || showArchive || !semanticState?.ready ||
       !semanticState.evidence?.caughtUp) return
     const key = semanticPresented ? semanticNoticeKey : semanticPending ? noticeKey(semanticPending) : undefined
     const action = semanticPresented && key && key === deferredAck ? 'ack' : !semanticPresented && semanticPending
@@ -1312,6 +1335,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           setAccountSymbols(previous => ({ ...previous, [renameList.id]: editListSymbol }))
         }
       }
+      if (latestActive.current === renameList.id)
+        setRenameReveal({ id: renameList.id, selectionRevision: explicitSelection.current.revision })
       setRenaming(null)
     } catch (error) {
       setListError(error instanceof Error ? error.message : 'Не удалось сохранить список.')
@@ -1398,7 +1423,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       displayedOperations.map(row => [row.localListId, row.phase, row.message])])}
     preserve={accountId !== null && activeVisible && !showArchive && !shopping.loading &&
       !semanticPending && !semanticPresented && !semanticNavigation && !pendingViewport.current &&
-      !revealCard && !movingCard.current}
+      !revealCard && !renameReveal && !movingCard.current}
     className={`shopping-e4 content-${contentSize}`} onTouchStart={startSwipe} onTouchEnd={endSwipe}>
     <header>
       <div className="workspace-topbar">
@@ -1734,7 +1759,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         markSync('semantic-ack', 'queued')
         semanticAttempt.current = ''
         setDeferredAck(semanticNoticeKey)
-        if (!semanticRunning.current) void runSemanticAction('ack', semanticNoticeKey)
+        if (!semanticGate.current.running) void runSemanticAction('ack', semanticNoticeKey)
       }} />}
     {!semanticNotice && semanticError && <p role="alert" className="error">{semanticError}<button type="button"
       onClick={() => { semanticAttempt.current = ''; setSemanticError(''); setSemanticRefresh(value => value + 1) }}>Повторить</button></p>}
