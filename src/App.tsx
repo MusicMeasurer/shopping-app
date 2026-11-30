@@ -526,7 +526,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     })
     rail.scrollTo({
       left: rail.scrollLeft + left - rail.getBoundingClientRect().left - rail.clientLeft,
-      behavior: reducedMotion ? 'instant' : 'smooth',
+      behavior: reducedMotion || revealCard.previousLeft === undefined ? 'instant' : 'smooth',
     })
     setRevealCard(null)
   }, [revealCard, cardSize, localLists, accountCloudLists])
@@ -759,6 +759,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [semanticNavigation, setSemanticNavigation] = useState<Extract<Acknowledgement, { kind: 'navigate' }> & { selectionRevision: number }>()
   const [deferredAck, setDeferredAck] = useState<string>()
   const semanticRunning = useRef(false)
+  const semanticReadEpoch = useRef(0)
   const semanticAttempt = useRef('')
   const semanticLifetime = useRef(0)
   useLayoutEffect(() => {
@@ -790,14 +791,15 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   useEffect(() => {
     if (!semanticEnabled || !accountId || semanticRunning.current) return
     let cancelled = false
+    const epoch = semanticReadEpoch.current
     void storage.readAccountSemanticState(accountId).then(state => {
-      if (!cancelled && !semanticRunning.current) {
+      if (!cancelled && !semanticRunning.current && epoch === semanticReadEpoch.current) {
         setSemanticRead({ accountId, revision: refreshRevision, lists: semanticListSignature,
           draftRevision, refresh: semanticRefresh, state })
         setSemanticError(current => current === 'Не удалось прочитать сохранённое состояние синхронизации.' ? '' : current)
       }
     }).catch(() => {
-      if (!cancelled) setSemanticError('Не удалось прочитать сохранённое состояние синхронизации.')
+      if (!cancelled && epoch === semanticReadEpoch.current) setSemanticError('Не удалось прочитать сохранённое состояние синхронизации.')
     })
     return () => { cancelled = true }
   }, [storage, accountId, semanticEnabled, refreshRevision, semanticListSignature, draftRevision, semanticRefresh, semanticBusy])
@@ -1152,13 +1154,17 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const selectionRevision = explicitSelection.current.revision
     const alive = () => lifetime === semanticLifetime.current
     semanticRunning.current = true
+    semanticReadEpoch.current++
     setSemanticBusy(true)
     setSemanticError('')
+    if (action === 'ack') markSync('semantic-ack', 'start')
     try {
       if (action === 'present' && key) await storage.presentAccountSyncNotice(accountId, key)
       else {
         const result = await storage.acknowledgeAccountSyncNotice(accountId, action === 'silent' ? null : key)
         if (!alive()) return
+        if (action === 'ack') markSync('semantic-ack', result.kind === 'wait' ? 'waiting' :
+          result.kind === 'ignored' ? 'skipped' : 'ok')
         if (result.kind === 'wait' && action === 'ack' && key) {
           setDeferredAck(key)
           setSemanticError('Сообщение сохранено. Данные ещё уточняются.')
@@ -1190,7 +1196,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         } else if (action === 'ack') setDeferredAck(undefined)
       }
     } catch {
-      if (alive()) setSemanticError('Не удалось сохранить состояние сообщения. Попробуйте ещё раз.')
+      if (alive()) {
+        if (action === 'ack') {
+          markSync('semantic-ack', 'error')
+          setDeferredAck(undefined)
+        }
+        setSemanticError('Не удалось сохранить состояние сообщения. Попробуйте ещё раз.')
+      }
     } finally {
       if (alive()) {
         semanticRunning.current = false
@@ -1200,7 +1212,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     }
   }, [storage, accountId, workspaceKey, clearLostEditor])
   useEffect(() => {
-    if (!semanticEnabled || !semanticLoaded || semanticBusy || showArchive || !semanticState?.ready ||
+    if (!semanticEnabled || !semanticLoaded || semanticBusy || semanticRunning.current || showArchive || !semanticState?.ready ||
       !semanticState.evidence?.caughtUp) return
     const key = semanticPresented ? semanticNoticeKey : semanticPending ? noticeKey(semanticPending) : undefined
     const action = semanticPresented && key && key === deferredAck ? 'ack' : !semanticPresented && semanticPending
@@ -1716,7 +1728,14 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     {semanticNotice && semanticNoticeKey && <SyncContextNotice key={semanticNoticeKey} notice={semanticNotice}
       itemRemoval={semanticPresented?.fate.itemRemoval}
       busy={semanticBusy || (!semanticLoaded && !semanticError)} error={semanticError}
-      onAcknowledge={() => void runSemanticAction('ack', semanticNoticeKey)} />}
+      onAcknowledge={() => {
+        // Capture the exact user-confirmed notice before checking the running
+        // guard. A concurrent recovery must not drop this click.
+        markSync('semantic-ack', 'queued')
+        semanticAttempt.current = ''
+        setDeferredAck(semanticNoticeKey)
+        if (!semanticRunning.current) void runSemanticAction('ack', semanticNoticeKey)
+      }} />}
     {!semanticNotice && semanticError && <p role="alert" className="error">{semanticError}<button type="button"
       onClick={() => { semanticAttempt.current = ''; setSemanticError(''); setSemanticRefresh(value => value + 1) }}>Повторить</button></p>}
     <footer>Списки сохраняются на этом устройстве.<br/>После первого открытия приложение работает без интернета.</footer>

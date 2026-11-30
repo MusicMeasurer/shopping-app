@@ -248,3 +248,28 @@ describe('durable semantic synchronization', () => {
     await storage.close()
   })
 })
+
+
+it('keeps a presented deletion during an incomplete feed after restart and accepts the same key once caught up', async () => {
+  const { db, storage, rpc, api } = await setup()
+  rpc.mockResolvedValueOnce(page(11, [rem(11, a)]))
+  await pullSemanticAccountFeed(api, storage, account, active)
+  const key = noticeKey((await storage.readAccountSemanticState(account))!.pending!)!
+  await storage.presentAccountSyncNotice(account, key)
+  await storage.close()
+  const reopened = createStorage(db)
+  try {
+    const filler = Array.from({ length: 200 }, (_, i) => ({ event_position: String(12 + i),
+      entity: 'list', entity_id: c, list_id: c, deleted: false, snapshot: list(c) }))
+    rpc.mockResolvedValueOnce(page(212, filler)).mockRejectedValueOnce(new Error('Interrupted page'))
+    await expect(pullSemanticAccountFeed(api, reopened, account, active)).rejects.toThrow('Interrupted page')
+    expect(await reopened.acknowledgeAccountSyncNotice(account, key)).toEqual({ kind: 'wait' })
+    expect(noticeKey((await reopened.readAccountSemanticState(account))!.presented!)).toBe(key)
+    rpc.mockResolvedValueOnce(page(212, [{ event_position: '212', entity: 'list', entity_id: c,
+      list_id: c, deleted: false, snapshot: list(c) }]))
+    await pullSemanticAccountFeed(api, reopened, account, active)
+    expect(await reopened.acknowledgeAccountSyncNotice(account, key)).toEqual({ kind: 'navigate', nextListId: c, resetViewport: true })
+    expect(await reopened.acknowledgeAccountSyncNotice(account, key)).toEqual({ kind: 'ignored' })
+    expect((await reopened.readAccountSemanticState(account))?.presented).toBeUndefined()
+  } finally { await reopened.close() }
+})

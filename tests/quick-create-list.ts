@@ -17,6 +17,11 @@ export async function createDefaultList(page: Page) {
   expect(name).toMatch(/^Список(?: \(\d+\))?$/)
   await expect(page.getByRole('heading', { name: name!, exact: true })).toBeVisible()
   await expect(page.locator('.section-heading').getByRole('img', { name: 'Постоянный список' })).toBeVisible()
+  await expect.poll(() => selected.evaluate(button => {
+    const card = button.getBoundingClientRect()
+    const viewport = button.closest('nav')!.getBoundingClientRect()
+    return card.left >= viewport.left - 1 && card.right <= viewport.right + 1
+  })).toBe(true)
   return name!
 }
 

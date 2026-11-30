@@ -335,7 +335,37 @@ for (const showPending of [false,true]) test(`remote item archival and active-li
     await page.reload()
     await expect(notice).toBeVisible({ timeout: AUTH_TIMEOUT })
     await notice.getByRole('button', { name: 'Понятно', exact: true }).click()
-    await expect(notice).toHaveCount(0)
+    try {
+      await expect(notice).toHaveCount(0)
+    } catch (error) {
+      const diagnostic = await page.evaluate(async account => {
+        const flags = await new Promise<Record<string, boolean>>((resolve, reject) => {
+          const open = indexedDB.open('shopping-app')
+          open.onerror = () => reject(open.error)
+          open.onsuccess = () => {
+            const db = open.result
+            const tx = db.transaction(['accountSyncEvents', 'accountFeed'], 'readonly')
+            const state = tx.objectStore('accountSyncEvents').get(account)
+            const feed = tx.objectStore('accountFeed').get(account)
+            tx.oncomplete = () => {
+              const row = state.result
+              resolve({ presented: !!row?.presented, pending: !!row?.pending, ready: row?.ready === true,
+                caughtUp: row?.evidence?.caughtUp === true, cursorMatches: !!feed.result && feed.result.position === row?.evidence?.position,
+                hasDeferred: !!feed.result?.deferred?.length })
+              db.close()
+            }
+            tx.onerror = () => { db.close(); reject(tx.error) }
+          }
+        })
+        const trace = JSON.parse(localStorage.getItem('shopping-app:sync-diagnostics:v1') ?? '[]')
+        const dialog = document.querySelector('dialog[aria-label="Список удалён"]')
+        return { ...flags, dialogOpen: !!dialog, buttonDisabled: !!dialog?.querySelector('button:disabled'),
+          hasAlert: !!dialog?.querySelector('[role="alert"]'),
+          ack: trace.filter((row: {stage?: string}) => row.stage === 'semantic-ack').slice(-8).map((row: {outcome?: string}) => row.outcome) }
+      }, accountId).catch(() => ({ diagnosticUnavailable: true }))
+      console.log('[SYNC-ACK restart failure]', JSON.stringify(diagnostic))
+      throw error
+    }
     await expect(page.getByRole('button', { name: keepName, exact: true })).toHaveAttribute('aria-pressed', 'true')
     await page.reload()
     await expect(page.getByRole('heading', { name: keepName, exact: true })).toBeVisible({ timeout: INITIAL_SYNC_TIMEOUT })

@@ -5,7 +5,7 @@ export const syncDiagnosticsEnabled = import.meta.env.VITE_SYNC_DIAGNOSTICS === 
 export const syncDiagnosticKey = 'shopping-app:sync-diagnostics:v1'
 const stages = ['online','offline','visible','hidden','pageshow','manual','request','recovery',
   'session','session-read','identity','deletion-check','push','queue','batch-claim','batch-send',
-  'receipt-validate','receipt-store','batch-rejected','list-work','pull','feed-read','feed-store','archive','profile-pending','selection-manual','selection-fallback','selection-recovery'] as const
+  'receipt-validate','receipt-store','batch-rejected','list-work','pull','feed-read','feed-store','archive','profile-pending','selection-manual','selection-fallback','selection-recovery','semantic-ack'] as const
 const outcomes = ['start','ok','error','timeout','rejected','cancelled','skipped','queued','deferred','waiting'] as const
 const codes = ['session_not_found','refresh_token_not_found','refresh_token_already_used','bad_jwt',
   'request_timeout','unexpected_failure','PGRST202','P0002','42501','23505','57014'] as const
