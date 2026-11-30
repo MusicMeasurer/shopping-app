@@ -1,3 +1,4 @@
+import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { createListIntentIntegration, listIntentCandidateEnabled } from './data/list-intent-integration'
 import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
 import { pullAccountFeed as pullLegacyAccountFeed } from './data/account-feed'
@@ -742,10 +743,17 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     return {
       read: async (sourceId, targetId) => {
         const [source, target] = await bindings(sourceId, targetId)
-        return previewCloudListMerge(connection, source, target)
+        return listIntentCandidateEnabled?storage.readLocalListMerge(account,sourceId,targetId):
+          previewCloudListMerge(connection, source, target)
       },
       apply: async (snapshot, choices, operationId) => {
         const [source, target] = await bindings(snapshot.source.id, snapshot.target.id)
+        if(listIntentCandidateEnabled){
+          await enqueueCandidateMerge(storage,account,snapshot,choices,operationId,{client:connection,isActive:stillActive})
+          storage.listSyncLedger.changed()
+          void processListOperations(account)
+          return
+        }
         const affected = [source.localListId, target.localListId]
         const ledger = storage.listSyncLedger
         const approved = new Map(choices)
@@ -1583,7 +1591,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceAccount, readyAccount, currentAccount, syncOnline, syncQueueRevision])
 
-  async function completeCloudList(localListId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[]) {
+  async function completeCloudList(localListId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[],candidateItems?:readonly Item[]) {
     if (!client || !currentAccount || activeAccount.current !== currentAccount) return
     const accountId = currentAccount
     const remoteListId = cloudBindings[localListId]
@@ -1598,10 +1606,15 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     }
     setCompletionError('')
     try {
-      await storage.queueAccountCompletion(request)
+      if(listIntentCandidateEnabled){
+        const stillActive=()=>activeAccount.current===accountId&&navigator.onLine
+        if(!candidateItems||await verifiedAccountId(client)!==accountId||!stillActive())
+          throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
+        await enqueueCandidateCompletion(storage,{...request,localKind:row.kind},false,candidateItems,{client,isActive:stillActive})
+      }else await storage.queueAccountCompletion(request)
       storage.listSyncLedger.changed()
       if (activeAccount.current !== accountId) return
-      setListOperation({ ...request, phase: 'queued' })
+      if(!listIntentCandidateEnabled)setListOperation({ ...request, phase: 'queued' })
       void processListOperations(accountId)
     } catch (error) {
       if (activeAccount.current === accountId) setCompletionError(error instanceof Error && error.message.startsWith('Список изменился.')
@@ -1993,6 +2006,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       }} />}
     {client && offlineAccount && <p role="status">Локальный профиль: нет сети. Облако недоступно до повторной проверки аккаунта.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={!!offlineAccount} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
+      onPrimeListOrigin={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount?id=>{
+        const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
+        void primeListIntentOrigin(storage,currentAccount,id,{client,isActive:stillActive}).catch(()=>{})
+      }:undefined}
       listIntentActions={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
         ?{run:async(work,listIds,action,view)=>{
           const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
@@ -2055,7 +2072,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         {cloudArchiveError ? <p role="alert">{cloudArchiveError}</p>
           : cloudArchives === null && <p>Сохранённый архив недоступен. Подключитесь к интернету, чтобы загрузить его.</p>}
       </PurchaseHistory> : undefined}
-      accountCloudLists={currentAccount ? (cloudMetadata ?? []).map(row => ({ ...row, id: Object.keys(cloudBindings).find(localId => cloudBindings[localId] === row.id) ?? row.id })) : offlineLists?.accountId === offlineAccount ? (offlineLists?.lists ?? []) : []} listOperations={activeOperations} completionNotice={completionNotice?.accountId === workspaceAccount ? completionNotice : undefined} completionError={completionError} onCompleteCloudList={currentAccount ? (listId, mode, confirmedMarked, confirmedItemIds) => { void completeCloudList(listId, mode, confirmedMarked, confirmedItemIds) } : undefined}
+      accountCloudLists={currentAccount ? (cloudMetadata ?? []).map(row => ({ ...row, id: Object.keys(cloudBindings).find(localId => cloudBindings[localId] === row.id) ?? row.id })) : offlineLists?.accountId === offlineAccount ? (offlineLists?.lists ?? []) : []} listOperations={activeOperations} completionNotice={completionNotice?.accountId === workspaceAccount ? completionNotice : undefined} completionError={completionError} onCompleteCloudList={currentAccount ? (listId,mode,confirmedMarked,confirmedItemIds,candidateItems)=>{void completeCloudList(listId,mode,confirmedMarked,confirmedItemIds,candidateItems)} : undefined}
       accountMenu={client ? {
         open: accountDialogOpen,
         setOpen: open => { setAccountDialogOpen(open); setError(''); if (!open) setPassword('') },

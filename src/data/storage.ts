@@ -70,6 +70,7 @@ export interface CloudCompletionRequest {
   createdAt: number
   v2?: ListIntentQueueState
   reviewOnly?: true
+  draftSourceId?: string
 }
 interface ScopedCompletionRequest extends CloudCompletionRequest { key: string; items: string }
 
@@ -130,7 +131,7 @@ export type ListIntentQueueKey = Readonly<{
   accountId:string; operationId:string; localListId:string; remoteListId:string; kind:'completion'|'merge'
 }>
 export type ListIntentReview = Readonly<{
-  key:ListIntentQueueKey;generation:number;reason:'missing-origin'|'unsent-reconciliation';
+  key:ListIntentQueueKey;generation:number;reason:'missing-origin'|'unsent-reconciliation'|'draft';
   mode:ListIntentMode;source:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
   target?:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
   mergeChoices?:readonly [string,MergeChoice][]
@@ -1970,6 +1971,7 @@ export function createStorage(name = 'shopping-app') {
         const requests = tx.objectStore('accountCompletionRequests')
         const request = await requests.get(key)
         if (request) {
+          if(request.v2)throw new Error('Исход операции со списком уже привязан к облачному идентификатору.')
           await requests.delete(key)
           await requests.add({ ...request, key: accountKey(accountId, remote.id), localListId, remoteListId: remote.id, name })
         }
@@ -2036,7 +2038,7 @@ export function createStorage(name = 'shopping-app') {
           .filter(([, , purchased]) => request.mode !== 'archive_purchased' || purchased).map(([id]) => id),
       }))
       const confirmedOperations = new Set(confirmed.map(row => row.operationId))
-      const pending = requests.filter(request => request.fromLocalCopy &&
+      const pending = requests.filter(request => request.fromLocalCopy && !request.reviewOnly &&
         (request.v2 ? request.v2.receipt?.state!=='done' : !confirmedOperations.has(request.operationId)))
         .flatMap(request => {
           const snapshot = completionArchive(request, request.operationId)
@@ -2054,9 +2056,9 @@ export function createStorage(name = 'shopping-app') {
         !intents.some(row => row.intent.operationId === request.operationId))
       return { operations, unsent, snapshots: archive || pending.length || transfers.length ? snapshots : null }
     },
-    async queueAccountCompletion(request: CloudCompletionRequest, local = false, saved?:SavedListIntent|'review'): Promise<void> {
+    async queueAccountCompletion(request: CloudCompletionRequest, local = false, saved?:SavedListIntent|'review',confirmed?:readonly Item[]): Promise<void> {
       const { accountId, localListId, remoteListId } = request
-      if(request.v2||request.reviewOnly)throw new Error('Already prepared list intent')
+      if(request.v2||request.reviewOnly||request.draftSourceId)throw new Error('Already prepared list intent')
       const reviewOnly=saved==='review'
       const v2=saved&&saved!=='review'?await initialListIntentQueue(saved,accountId,request.operationId,remoteListId,request.mode):undefined
       const tx = (await database).transaction(['accountDeletions', 'accountCompletionRequests', 'accountCompletions', 'accountListMappings', 'accountItems', 'accountDraftLists','accountItemVersions','accountOperations'], 'readwrite')
@@ -2080,10 +2082,15 @@ export function createStorage(name = 'shopping-app') {
         if (request.mode === 'archive_purchased') checkConfirmedPurchases(items, request.confirmedItemIds)
         const projected = local && mapping ? projectListMetadata(
           await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId) : undefined
+        const confirmedList=projected||(draft||mapping?.metadata)
+        if(confirmed&&(!confirmedList||confirmedList.name!==request.name||
+          request.localKind!==undefined&&confirmedList.kind!==request.localKind||
+          completionItemSnapshot(items)!==completionItemSnapshot([...confirmed])))
+          throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
         if(reviewOnly){
           // This is a local intention only. Never assign a marker to it
           // when connectivity returns. A fresh confirmation is required.
-          if(!mapping?.metadata||!projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).has(localListId))
+          if(!draft&&(!mapping?.metadata||!projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).has(localListId)))
             throw new Error('Требуется доступная локальная копия списка.')
           if(request.mode!=='delete_list'&&!items.length)throw new Error('Список недоступен для завершения.')
         }
@@ -2097,10 +2104,10 @@ export function createStorage(name = 'shopping-app') {
             !intentSnapshotMatches(v2.saved,'source',projected??mapping.metadata,items,projection.versions,remoteListId))
             throw new Error('Список изменился. Требуется явная сверка исходного снимка.')
         }
-        const reviewMeta=reviewOnly?projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId):undefined
+        const reviewMeta=reviewOnly?(draft||projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).get(localListId)):undefined
         if(reviewOnly&&reviewMeta?.name!==request.name)throw new Error('Список изменился. Подтвердите действие заново.')
         await requests.add({ ...request, ...(v2?{v2}:{}), ...(local ? { fromLocalCopy: true, localKind: projected?.kind ?? (draft || undefined)?.kind } : {}),
-          ...(reviewOnly?{reviewOnly:true as const,localKind:reviewMeta!.kind}:{}),key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
+          ...(reviewOnly?{reviewOnly:true as const,localKind:reviewMeta!.kind,...(draft?{draftSourceId:draft.id}:{})}:{}),key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
     },
@@ -2296,7 +2303,7 @@ export function createStorage(name = 'shopping-app') {
       if(!row||row.operationId!==key.operationId||(!row.reviewOnly&&row.v2?.delivery!=='unsent')||
         (request&&(request.accountId!==key.accountId||request.localListId!==key.localListId))||
         (merge&&(merge.source.localListId!==key.localListId||merge.source.remoteListId!==key.remoteListId)))return undefined
-      const common={key,generation:row.v2?.generation??0,reason:row.reviewOnly?'missing-origin' as const:'unsent-reconciliation' as const}
+      const common={key,generation:row.v2?.generation??0,reason:request?.draftSourceId?'draft' as const:row.reviewOnly?'missing-origin' as const:'unsent-reconciliation' as const}
       if(request){
         const expected=request.v2?.saved.payload.expected as {source?:{kind:ShoppingListRecord['kind'];name:string}}|undefined
         const kind=request.localKind??expected?.source?.kind

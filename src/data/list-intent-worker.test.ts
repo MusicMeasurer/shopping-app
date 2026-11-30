@@ -392,3 +392,28 @@ it('projects the same durable operation into the workspace and exposes execution
   expect(await db.readListSyncWork(crypto.randomUUID())).toEqual([])
   await db.close()
 })
+
+it('captures a matching snapshot for a new operation and leaves an unavailable RPC in review without a server key',async()=>{
+  const {enqueueCandidateCompletion}=await import('./list-intent-enqueue')
+  const {db,key,item,request}=await fixture()
+  const queued=(await db.readAccountCompletionRequests(key.accountId))[0]
+  await db.discardUnsentListIntentReview(key,0)
+  const remote=key.remoteListId,account=key.accountId
+  const newRequest={...request,operationId:crypto.randomUUID()}
+  await enqueueCandidateCompletion(db,newRequest,false,[item])
+  expect((await db.readAccountCompletionRequests(account))[0].v2?.saved.identity.nonce).toBe(newRequest.operationId)
+  expect((await db.readAccountCompletionRequests(account))[0].v2?.saved.identity.operationId).not.toBe(queued.v2?.saved.identity.operationId)
+  await db.close()
+  const noOrigin=createStorage('missing-origin-'+crypto.randomUUID())
+  await noOrigin.bindAccountList(account,key.localListId,remote)
+  await noOrigin.cacheAccountListMetadata(account,[{id:remote,ownerId:account,name:request.name,kind:'permanent',position:0,revision:1}])
+  await noOrigin.saveAccountItem(account,item)
+  await noOrigin.recordAccountItemVersion(account,remote,item.id,1)
+  const rpc=vi.fn().mockResolvedValueOnce({data:null,error:{code:'42501'}})
+  await enqueueCandidateCompletion(noOrigin,newRequest,false,[item],{client:{rpc} as never,isActive:()=>true})
+  const [review]=await noOrigin.readAccountCompletionRequests(account)
+  expect(review).toMatchObject({reviewOnly:true})
+  expect(review.v2).toBeUndefined()
+  expect(rpc.mock.calls.map(([name])=>name)).toEqual(['capture_e4_list_origin_v2'])
+  await noOrigin.close()
+})

@@ -154,3 +154,29 @@ it('keeps the existing unique-name guard for unsent draft edits', async () => {
     expect((await storage.readAccountDraftLists(accountA)).find(row => row.id === list.id)).toMatchObject({ name: list.name, operationId: draft.operationId })
   } finally { await storage.close() }
 })
+
+it('preserves the confirmed draft intent for separate review across promotion without attaching a server key',async()=>{
+  const {enqueueCandidateCompletion}=await import('./list-intent-enqueue')
+  const {storage,list}=await fixture()
+  const item={...createItem(list.id,'Хлеб'),purchased:true}
+  await cloudAwareItemStore(storage,accountA).save(item)
+  const request={accountId:accountA,localListId:list.id,remoteListId:list.id,name:list.name,operationId:crypto.randomUUID(),
+    mode:'all_purchased' as const,createdAt:1,localKind:list.kind}
+  await expect(enqueueCandidateCompletion(storage,request,true,[{...item,name:'Другое'}])).rejects.toThrow('изменился')
+  await enqueueCandidateCompletion(storage,request,true,[item])
+  expect(await storage.cancelUnsentAccountCompletion(request)).toBe(false)
+  expect((await storage.readLocalCompletionView(accountA)).snapshots).toBeNull()
+  const rpc=vi.fn().mockImplementation(async(_name,args)=>receipt(args))
+  await syncAccountDrafts(storage,client(rpc),accountA,()=>true)
+  const [stored]=await storage.readAccountCompletionRequests(accountA)
+  expect(stored).toMatchObject({operationId:request.operationId,draftSourceId:list.id,
+    remoteListId:remoteId,reviewOnly:true})
+  expect(stored.v2).toBeUndefined()
+  const key={...stored,kind:'completion' as const}
+  expect(await storage.readUnsentListIntentReview(key)).toMatchObject({reason:'draft',
+    source:{items:[[item.id,'Хлеб',true,null,null]]}})
+  expect(await storage.discardUnsentListIntentReview(key,0)).toBe(true)
+  expect(await storage.readAccountPending(accountA)).toMatchObject([{itemId:item.id}])
+  expect(await storage.readAccountCompletionRequests(accountB)).toEqual([])
+  await storage.close()
+})
