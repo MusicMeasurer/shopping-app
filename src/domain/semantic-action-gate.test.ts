@@ -28,3 +28,24 @@ it('does not allow overlapping actions or reads, and rejects reads from a previo
   expect(gate.acceptsRead(beforeSwitch)).toBe(false)
   expect(gate.acceptsRead(gate.readEpoch())).toBe(true)
 })
+
+it('records the user click during an in-flight recovery instead of dropping it', async () => {
+  const gate = createSemanticActionGate()
+  let deferred: string | undefined
+  let release!: () => void
+  expect(gate.start()).toBe(true)
+  const recovery = new Promise<void>(resolve => { release = resolve }).then(() => gate.finish())
+  const key = 'presented-notice'
+  // Legacy busy-only logic would return without recording the click.
+  const legacyDeferred = gate.running ? undefined : key
+  expect(legacyDeferred).toBeUndefined()
+  expect(gate.requestAck(key, value => { deferred = value })).toBe(false)
+  expect(deferred).toBe(key)
+  expect(gate.start()).toBe(false)
+  release()
+  await recovery
+  expect(gate.running).toBe(false)
+  expect(deferred).toBe(key)
+  expect(gate.start()).toBe(true)
+  gate.finish()
+})

@@ -1758,8 +1758,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         // guard. A concurrent recovery must not drop this click.
         markSync('semantic-ack', 'queued')
         semanticAttempt.current = ''
-        setDeferredAck(semanticNoticeKey)
-        if (!semanticGate.current.running) void runSemanticAction('ack', semanticNoticeKey)
+        if (semanticGate.current.requestAck(semanticNoticeKey, setDeferredAck))
+          void runSemanticAction('ack', semanticNoticeKey)
       }} />}
     {!semanticNotice && semanticError && <p role="alert" className="error">{semanticError}<button type="button"
       onClick={() => { semanticAttempt.current = ''; setSemanticError(''); setSemanticRefresh(value => value + 1) }}>Повторить</button></p>}

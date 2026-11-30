@@ -12,6 +12,12 @@ export function createSemanticActionGate() {
       epoch++
       return true
     },
+    // The UI's pending key is recorded even if another action owns the gate.
+    // Only the exact presented key may later be consumed by the caller.
+    requestAck(key: string, remember: (key: string) => void) {
+      remember(key)
+      return !running
+    },
     finish() { running = false },
     reset() { running = false; epoch++ },
   }
