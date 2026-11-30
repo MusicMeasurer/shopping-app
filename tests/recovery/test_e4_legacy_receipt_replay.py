@@ -64,6 +64,9 @@ def verify_legacy_replay():
     if os.environ.get("PGHOST") not in {"localhost","127.0.0.1"} or os.environ.get("PGDATABASE")!="shoppingapp_recovery_ci":
         raise RuntimeError("Only disposable recovery database is allowed")
     assert sql("SELECT phase FROM shoppingapp_sync.protocol;")=="legacy"
+    # The disposable recovery baseline does not yet load the already
+    # deployed 035 read-only tombstone endpoint required by v21.
+    sql(Path("cloud/drafts/035_e4_completion_tombstones.sql").read_text())
     sql(Path("cloud/drafts/054_e4_legacy_receipt_replay.sql").read_text())
     sql("SELECT shoppingapp_sync.assert_cutover_ready();")
     for role in ("anon","service_role","authenticated"):
