@@ -4,6 +4,7 @@ import { createStorage } from './storage'
 import { createItem } from '../domain/shopping'
 import { makeSavedListIntent,type ListOrigin } from './list-intent-origin'
 import { createListIntentWorker } from './list-intent-worker'
+import { projectSyncWork, listIntentItemIndicators, completionItemIntents } from '../sync-workspace-model'
 
 async function fixture(mode:'all_purchased'|'none_purchased'='all_purchased'){
   const name='v2-worker-'+crypto.randomUUID(),accountId=crypto.randomUUID(),localListId='groceries',
@@ -353,6 +354,12 @@ it('reconciles a fenced partial archive without restoring its item or modifying 
   await worker.fenceClaimed(key,1)
   const archives=await db.readAccountArchive(account)
   expect(archives).toMatchObject([{id:archiveId,items:[{name:item.name}]}])
+  const inventory=await db.readListSyncWork(account)
+  expect(inventory[0].listIntentItems).toEqual([{id:item.id,listId:key.localListId,name:item.name,outcome:'archived'}])
+  expect(projectSyncWork(inventory,id=>id,id=>id,i=>i.name,false,false,()=>true)[0].children)
+    .toEqual([{id:item.id,title:item.name,status:'Перемещён в архив'}])
+  expect(completionItemIntents(inventory).has(item.id)).toBe(false)
+  expect(await db.hasAccountSyncWork(account)).toBe(true)
   items.push({id:item.id,list_id:list,name:item.name,purchased:true,quantity:null,unit:null,
     version:2,created_at:new Date(item.createdAt).toISOString()})
   const contradictory=(await worker.reviewClaimed(key))!
@@ -569,4 +576,60 @@ it('reconciles an equivalent recovery receipt without expecting the unused reser
   expect(await db.hasAccountSyncWork(account)).toBe(false)
   expect(await db.readAccountPending(account)).toEqual([])
   await db.close()
+})
+
+
+it('projects exact saved partial outcomes and item conflicts across restart and unknown inspection',async()=>{
+  const {db,name,key,item,envelope,request}=await fixture('none_purchased')
+  const account=key.accountId,list=key.remoteListId,local=key.localListId
+  await db.discardUnsentListIntentReview(key,0)
+  const others=[createItem(local,'Preserved'),createItem(local,'Disputed'),createItem(local,'Pending')]
+  for(const other of others){await db.saveAccountItem(account,other);await db.recordAccountItemVersion(account,list,other.id,1)}
+  const all=[item,...others]
+  const origin=(await db.readAccountListOrigin(account,local))!
+  const next={...origin,marker:crypto.randomUUID(),snapshot:{...origin.snapshot,items:all.map(i=>({
+    id:i.id,name:i.name,purchased:i.purchased,quantity:i.quantity??null,unit:i.unit??null,version:1,createdAt:new Date(i.createdAt).toISOString()}))}}
+  expect(await db.cacheAccountListOrigins(account,[next])).toBe(true)
+  const prepared=await makeSavedListIntent(next,key.operationId,request.mode)
+  await db.queueAccountCompletion(request,false,prepared)
+  const fields=(i:typeof item)=>({name:i.name,purchased:i.purchased,quantity:i.quantity??null,unit:i.unit??null,version:1})
+  const result=(i:typeof item,outcome:'deleted'|'preserved')=>({item_id:i.id,list_id:list,base_version:1,
+    final_version:outcome==='deleted'?2:1,outcome,provenance:'applied',base_snapshot:fields(i),
+    final_snapshot:{...fields(i),version:outcome==='deleted'?2:1,deleted:outcome==='deleted'},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null})
+  const receipt={...envelope('partial',1),operation_id:prepared.identity.operationId,
+    objects:[result(item,'deleted'),result(others[0],'preserved')],
+    conflicts:[{conflict_id:crypto.randomUUID(),list_id:list,subject_kind:'item',subject_id:others[1].id,
+      revision:1,choices:['preserve','delete'],observed:{name:others[1].name}}]}
+  const rpc=vi.fn().mockResolvedValueOnce({data:receipt,error:null})
+  let coordinator=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  await coordinator.advance(key)
+  await expect(coordinator.cancel(key)).rejects.toThrow()
+  const check=async(storage:ReturnType<typeof createStorage>,unknown=false)=>{
+    const inventory=await storage.readListSyncWork(account)
+    expect(inventory).toHaveLength(1)
+    const [row]=projectSyncWork(inventory,id=>id,id=>id,i=>i.name,false,false,()=>true)
+    const statuses=Object.fromEntries(row.children!.map(c=>[c.id,c.status]))
+    expect(statuses).toEqual({[item.id]:'Удалён без архива',[others[0].id]:'Сохранён',
+      [others[1].id]:unknown?'Требуется сверка':'Требуется решение',[others[2].id]:'Ожидает удаления без архива'})
+    expect(row.conflictItemIds).toEqual(unknown?[]:[others[1].id])
+    expect(listIntentItemIndicators(inventory).get(others[1].id)).toBe(unknown?'error':'conflict')
+    expect(listIntentItemIndicators(inventory).get(others[2].id)).toBe(unknown?'error':'waiting')
+    expect(completionItemIntents(inventory).has(others[0].id)).toBe(false)
+    expect((await storage.readAccountItems(account)).map(i=>i.id)).not.toContain(item.id)
+    expect(await storage.hasAccountSyncWork(account)).toBe(true)
+    await expect(storage.saveAccountItem(account,createItem(local,'Blocked'))).rejects.toThrow()
+    expect(await storage.readListSyncWork(crypto.randomUUID())).toEqual([])
+  }
+  await check(db)
+  await db.close()
+  const reopened=createStorage(name)
+  try{
+    await check(reopened)
+    rpc.mockResolvedValueOnce({data:{operation_id:prepared.identity.operationId,state:'unknown'},error:null})
+    coordinator=createListIntentWorker(reopened,{rpc} as never,account,()=>true)
+    await coordinator.advance(key)
+    await check(reopened,true)
+    expect((await reopened.readAccountCompletionRequests(account))[0].v2?.saved).toEqual(prepared)
+  }finally{await reopened.close()}
 })

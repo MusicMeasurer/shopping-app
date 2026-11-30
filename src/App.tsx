@@ -26,7 +26,7 @@ import { WorkspaceViewport } from './WorkspaceViewport'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
 import { SyncIndicator, SyncIndicatorIcon, type DisplaySyncIndicatorState } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { projectSyncWork, syncOperationCount, completionItemIntents, pendingListHidden, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
+import { projectSyncWork, syncOperationCount, completionItemIntents, confirmedListIntentItems, listIntentItemIndicators, itemIndicatorState, pendingListHidden, type SyncEntry, type SyncRow, type SyncReadiness } from './sync-workspace-model'
 import { useListSyncIndicators } from './hooks/useListSyncIndicators'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef, type FormEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
@@ -889,7 +889,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     return () => window.clearTimeout(timer)
   }, [shopping.writeError])
   const completionIntents = completionItemIntents(syncView.inventory)
-  for (const row of localCompletions ?? []) for (const id of row.hiddenItemIds) if (!completionIntents.has(id)) completionIntents.set(id,row.mode==='archive_purchased'?'archive':row.mode==='delete_list'?'delete':'complete')
+  const confirmedIntentItems = confirmedListIntentItems(syncView.inventory)
+  const intentItemIndicators = listIntentItemIndicators(syncView.inventory)
+  for (const row of localCompletions ?? []) for (const id of row.hiddenItemIds) if (!confirmedIntentItems.has(id)&&!completionIntents.has(id)) completionIntents.set(id,row.mode==='archive_purchased'?'archive':row.mode==='delete_list'?'delete':'complete')
   const hiddenCompletionItems = new Set(completionIntents.keys())
   const visibleItems = shopping.items.filter(item => !hiddenCompletionItems.has(item.id) && (!localCopy || !mergedLists.has(item.listId)))
   if (localCopy) for (const merge of queuedMerges) visibleItems.push(...merge.result)
@@ -1762,7 +1764,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         <button type="button" onClick={() => storage.listSyncLedger.dismissCancellationNotice(accountId)}>Понятно</button></p>}
       {shopping.loading ? <p role="status">Загружаем покупки…</p> : rows.length === 0 ? (listConflicts.length || activeNameConflicts.length ? null : <div className="empty"><h3>Здесь начинается ваш список</h3><p>Добавьте первый товар в поле выше.</p></div>) : <ul>{rows.map(item => {
         const intent = completionIntents.get(item.id)
-        const sync = syncView.items.get(item.id) ?? (intent ? cardSync.get(item.listId) : undefined)
+        const specific = intentItemIndicators.get(item.id)
+        const sync = syncView.items.get(item.id) ?? (intent && !specific ? cardSync.get(item.listId) : undefined)
+        const state = itemIndicatorState(sync?.state,specific)
         const deleting = pendingDeletionIds.has(item.id) || intent==='delete'
         const completing = !deleting && !!intent
         const disabled = deleting || completing || shopping.busy || activeListLocked || itemSyncLocked(item, true)
@@ -1775,8 +1779,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           <button type="button" aria-label={`Изменить ${item.name}`} disabled={disabled}
             onClick={() => { if (disabled) return; shopping.clearError(); setEditingId(item.id); setEditingName(item.name); setEditingQuantity(item.quantity?.toString() ?? ''); setEditingUnit(item.unit ?? '') }}
             className="e4-small item-pencil">✎</button>
-          {sync ? <SyncIndicator item state={sync.state} since={sync.since} name={item.name}
-              onWaiting={() => openItemSync(item.id)} onError={() => openItemSync(item.id)}/>
+          {state ? <SyncIndicator item state={state} since={state==='success'?sync?.since:undefined} name={item.name}
+              onWaiting={() => openItemSync(item.id)} onError={() => openItemSync(item.id)} onConflict={() => openItemSync(item.id)}/>
             : <button className="delete" aria-label={`Удалить ${item.name}`} disabled={disabled || itemSyncLocked(item)}
                 onClick={() => { if (!disabled && !itemSyncLocked(item)) void shopping.remove(item.id) }}>×</button>}
         </li>

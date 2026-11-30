@@ -4,6 +4,11 @@ import type { Item } from '../domain/shopping'
 export type SyncIndicatorState = 'waiting' | 'running' | 'error' | 'success'
 export type SyncWorkKind = 'items' | 'lists' | 'feed'
 export type SyncScope = 'items' | 'lists'
+/** Durable per-item evidence, distinct from the pending parent and its transport phase. */
+export type ListIntentItemEvidence = {
+  id:string; listId:string; name?:string
+  outcome:'archived'|'deleted'|'preserved'|'moved'|'reconciled'|'conflict'|'review'
+}
 export interface SyncWork {
   id: string
   listIds: readonly string[]
@@ -13,6 +18,7 @@ export interface SyncWork {
   kind: SyncWorkKind
   listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'create'
   completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
+  listIntentItems?: readonly ListIntentItemEvidence[]
   lateOperation?: 'item'|'list'
   listIntent?: {
     key:ListIntentQueueKey

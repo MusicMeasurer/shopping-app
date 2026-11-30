@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SyncIndicator } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
-import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, completionItemIntents, pendingListHidden, type SyncRow } from './sync-workspace-model'
+import { firstSyncTarget, nextSyncTarget, orderedSyncRows, syncEmptySuccess, syncOperationCount, listActionLocksItems, listCancellationAvailability, projectSyncWork, completionItemIntents, confirmedListIntentItems, listIntentItemIndicators, itemIndicatorState, pendingListHidden, type SyncRow } from './sync-workspace-model'
 const rows: SyncRow[] = [
   { id:'waiting', listIds:['b'], itemIds:['y'], state:'waiting', counted:true, title:'Ожидание', description:'Товар ожидает' },
   { id:'error', listIds:['a'], state:'error', counted:false, title:'Ошибка', description:'Ошибка обмена' },
@@ -87,4 +87,43 @@ it('hides only pending deletion or oneoff completion when display is disabled', 
     expect(pendingListHidden(kind,'complete',true)).toBe(false)
     expect(pendingListHidden(kind,undefined,false)).toBe(false)
   }
+})
+
+
+it('projects durable outcomes and exact item conflicts without turning the whole parent into an item conflict',()=>{
+  const work:import('./data/list-sync-ledger').SyncWork={id:'parent',kind:'lists',listIds:['l'],phase:'error',listAction:'complete',
+    listIntent:{key:{accountId:'a',operationId:'parent',localListId:'l',remoteListId:'remote',kind:'completion'},status:'conflict'},
+    completionItems:[{id:'a',archive:true},{id:'b',archive:false},{id:'c',archive:true},{id:'d',archive:true},{id:'e',archive:true}],
+    listIntentItems:[{id:'a',listId:'l',outcome:'archived'},{id:'b',listId:'l',outcome:'deleted'},
+      {id:'c',listId:'l',outcome:'preserved'},{id:'d',listId:'l',outcome:'conflict'},
+      {id:'new',listId:'l',name:'New purchase',outcome:'conflict'}]}
+  const [row]=projectSyncWork([work],id=>id,id=>id,item=>item.name,false,false,()=>true)
+  expect(row.state).toBe('conflict')
+  expect(row.conflictItemIds).toEqual(['d','new'])
+  expect(row.children?.map(child=>[child.id,child.status])).toEqual([['a','Перемещён в архив'],['b','Удалён без архива'],
+    ['c','Сохранён'],['d','Требуется решение'],['e','Ожидает архивирования'],['new','Требуется решение']])
+  expect([...confirmedListIntentItems([work])]).toEqual(['a','b','c'])
+  expect([...completionItemIntents([work])]).toEqual([['d','archive'],['e','archive']])
+  expect([...listIntentItemIndicators([work])]).toEqual([['d','conflict'],['e','waiting'],['new','conflict']])
+  expect(syncOperationCount([row])).toBe(1)
+  expect(firstSyncTarget([row],{listId:'l',itemId:'new'})).toBe('parent')
+  const unrelated:SyncRow={id:'ordinary',listIds:['l'],itemIds:['e'],state:'error',counted:true,title:'E',description:''}
+  expect(firstSyncTarget([row,unrelated],{listId:'l',itemId:'e'})).toBe('ordinary')
+  expect(itemIndicatorState('error','conflict')).toBe('conflict')
+  expect(itemIndicatorState('error','waiting')).toBe('error')
+  const html=renderToStaticMarkup(createElement(SyncIndicator,{item:true,state:itemIndicatorState('error','conflict')!,name:'D',onConflict:()=>{}}))
+  expect(html).toContain('class="item-card-sync" data-sync-state="conflict"')
+  expect(html).toContain('Конфликт синхронизации — D')
+})
+
+it('preserves known outcomes but does not present an unknown or fenced conflict as a current choice',()=>{
+  const work:import('./data/list-sync-ledger').SyncWork={id:'parent',kind:'lists',listIds:['l'],phase:'error',listAction:'merge',
+    listIntent:{key:{accountId:'a',operationId:'parent',localListId:'l',remoteListId:'remote',kind:'merge'},status:'unknown'},
+    listIntentItems:[{id:'m',listId:'l',outcome:'moved'},{id:'x',listId:'l',outcome:'reconciled'},{id:'y',listId:'l',outcome:'review'}]}
+  const [row]=projectSyncWork([work],id=>id,id=>id,item=>item.name,false,false,()=>true)
+  expect(row.children?.map(c=>c.status)).toEqual(['Перемещён','Исход согласован','Требуется сверка'])
+  expect(row.state).toBe('error')
+  expect(row.conflictItemIds).toEqual([])
+  expect([...listIntentItemIndicators([work])]).toEqual([['y','error']])
+  expect(syncEmptySuccess([row],'confirmed')).toBe(false)
 })

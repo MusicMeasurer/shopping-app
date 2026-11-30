@@ -702,6 +702,28 @@ export function createStorage(name = 'shopping-app') {
           state?.unknown?'unknown':state?.receipt?.conflicts.length?'conflict':state?.delivery??'unsent'
         work.listIntent={key,status,...(state?.command&&!state.unknown&&!state.fence?{canRetryCommand:true as const}:{})}
         if(status==='review'||status==='unknown'||status==='fenced'||status==='conflict')work.phase='error'
+        // Only the durable, validated receipt can establish individual outcomes.
+        // A previous known effect survives an unknown inspection. A previous
+        // conflict is not a current actionable choice after unknown/fence.
+        if(state?.receipt){
+          const evidence=new Map<string,NonNullable<SyncWork['listIntentItems']>[number]>()
+          for(const result of state.receipt.objects){
+            const listId=local.get(String(result.list_id)),id=String(result.item_id)
+            const outcome=result.outcome
+            if(!listId||!work.listIds.includes(listId)||
+              (outcome!=='archived'&&outcome!=='deleted'&&outcome!=='preserved'&&outcome!=='moved'&&outcome!=='reconciled'))continue
+            const snapshot=result.base_snapshot as {name?:unknown}
+            evidence.set(id,{id,listId,outcome,...(typeof snapshot.name==='string'?{name:snapshot.name}:{})})
+          }
+          for(const conflict of state.receipt.conflicts){
+            const listId=local.get(String(conflict.list_id)),id=String(conflict.subject_id)
+            if(conflict.subject_kind!=='item'||!listId||!work.listIds.includes(listId))continue
+            const snapshot=conflict.observed as {name?:unknown}
+            evidence.set(id,{id,listId,outcome:status==='conflict'?'conflict':'review',
+              ...(typeof snapshot.name==='string'?{name:snapshot.name}:{})})
+          }
+          if(evidence.size)work.listIntentItems=[...evidence.values()]
+        }
       }
       for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
       for (const row of mappings) {
