@@ -1,6 +1,6 @@
 # С чего начать работу над ShoppingApp
 
-**Задачи 3, 4.1, серверная 4.2 и ФТ-16 приняты в проверенном объёме.** Интегрированный кандидат 4.3 e4f84d1/v22 включает очередь, экран сверки, исходные снимки, черновики и доказанное позднее восстановление. Локальные проверки, CI и Hosted legacy прошли. Управляемая проверка v2 и физическая приёмка открыты. [Испытания 4.3](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results) · [Контрольные точки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Итог 4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+**Задачи 3, 4.1, серверная 4.2 и ФТ-16 приняты в проверенном объёме.** Интегрированный кандидат 4.3 e4f84d1/v22 включает очередь, экран сверки, исходные снимки, черновики и доказанное позднее восстановление. Локальные проверки, CI и Hosted legacy прошли. Статический аудит 4.3.1 завершён; следующий шаг 4.3.2 — исправления. [Мини-план](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-mini-plan) · [Аудит](archive/2026-W49/DEVELOPMENT.md#sync-ui-431-audit). Управляемая проверка v2 и физическая приёмка открыты. [Испытания 4.3](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results) · [Контрольные точки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Итог 4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
 
 ## Ветка и среды
 
