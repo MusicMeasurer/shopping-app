@@ -1,0 +1,59 @@
+name: E4 guarded Hosted v2
+on:
+  push:
+    tags: ['e4-v2-hosted-*']
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact approved candidate commit
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: shoppingapp-migration-lab-account-a
+  queue: max
+jobs:
+  v2:
+    if: github.ref == 'refs/heads/feature/e4-accepted-reintegration' || startsWith(github.ref, 'refs/tags/e4-v2-hosted-')
+    runs-on: ubuntu-latest
+    environment: e3-lab
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      E3_LAB_URL: ${{ secrets.E3_LAB_URL }}
+      E3_LAB_PUBLISHABLE_KEY: ${{ secrets.E3_LAB_PUBLISHABLE_KEY }}
+      E3_USER_A_EMAIL: ${{ secrets.E3_USER_A_EMAIL }}
+      E3_USER_A_PASSWORD: ${{ secrets.E3_USER_A_PASSWORD }}
+      E3_USER_B_EMAIL: ${{ secrets.E3_USER_B_EMAIL }}
+      E3_USER_B_PASSWORD: ${{ secrets.E3_USER_B_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm exact revision and target
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            CANDIDATE_SHA="${GITHUB_REF#refs/tags/e4-v2-hosted-}"
+          fi
+          git fetch origin refs/heads/feature/e4-accepted-reintegration
+          [[ "$(git rev-parse FETCH_HEAD)" == "$CANDIDATE_SHA" ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_SHA" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
+          [[ "$E3_LAB_URL" == "https://gmrqeubhotjpmtwokfeq.supabase.co" && "$E3_LAB_PUBLISHABLE_KEY" == sb_publishable_* ]]
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run guarded v2 cases and save results
+        env:
+          E4_V2_HOSTED: 'true'
+        run: |
+          set -o pipefail
+          mkdir -p test-results
+          npx vitest run src/data/list-intent.hosted.test.ts 2>&1 | tee test-results/e4-hosted-v2.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-v2-${{ github.sha }}
+          path: test-results/e4-hosted-v2.log
+          if-no-files-found: ignore
