@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты. 64061ea/v22, 049 legacy. [050 кандидат](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-server-equivalent-purchase), CI/SQL/Hosted открыты.
+3/4.1/4.2/ФТ-16 приняты. 104c1a1/v22, 049 legacy. [050, повтор SQL](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-server-equivalent-purchase-test-fix).
 
 ## 30.11 · Массовое удаление A на iPhone
 
