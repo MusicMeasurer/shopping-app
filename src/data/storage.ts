@@ -659,6 +659,13 @@ export function createStorage(name = 'shopping-app') {
             canCancel: !row.deferred && !row.cancellationId }
         }
       }
+      function projectListIntent(work:SyncWork,key:ListIntentQueueKey,state:ListIntentQueueState|undefined,reviewOnly:boolean){
+        if(!state&&!reviewOnly)return
+        const status=reviewOnly?'review':state?.fence?'fenced':state?.receipt?.state==='done'?'done':
+          state?.unknown?'unknown':state?.receipt?.conflicts.length?'conflict':state?.delivery??'unsent'
+        work.listIntent={key,status}
+        if(status==='review'||status==='unknown'||status==='fenced'||status==='conflict')work.phase='error'
+      }
       for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
       for (const row of mappings) {
         for (const change of row.pendingMetadata ?? []) add(change.operationId,
@@ -666,7 +673,8 @@ export function createStorage(name = 'shopping-app') {
         const merge = row.pendingMerge
         if (merge) {
           add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', !!merge.reviewOnly, undefined, undefined, 'merge')
-          if(merge.reviewOnly||merge.v2?.delivery==='unsent')rows.get(merge.operationId)!.canCancelList=true
+          projectListIntent(rows.get(merge.operationId)!,{accountId,operationId:merge.operationId,
+            ...merge.source,kind:'merge'},merge.v2,!!merge.reviewOnly)
         }
       }
       const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
@@ -678,7 +686,9 @@ export function createStorage(name = 'shopping-app') {
             .filter(([, , purchased]) => row.mode !== 'archive_purchased' || purchased)
             .map(([id,name,purchased]) => ({ id,name,archive:row.mode==='all_purchased' ||
               ((row.mode==='marked_only'||row.mode==='archive_purchased')&&purchased) }))
-          work.canCancelList = (!row.v2||row.v2.delivery==='unsent') && !completions.some(({intent})=>intent.operationId===row.operationId)
+          projectListIntent(work,{accountId,operationId:row.operationId,localListId:row.localListId,
+            remoteListId:row.remoteListId,kind:'completion'},row.v2,!!row.reviewOnly)
+          work.canCancelList = !work.listIntent && !completions.some(({intent})=>intent.operationId===row.operationId)
         }
       }
       for (const { intent } of completions) {
@@ -2040,7 +2050,7 @@ export function createStorage(name = 'shopping-app') {
         })))
       const snapshots = [...pending, ...transfers, ...confirmed]
         .sort((left, right) => Date.parse(right.completedAt) - Date.parse(left.completedAt))
-      const unsent = requests.filter(request => request.fromLocalCopy && (!request.v2||request.v2.delivery==='unsent') &&
+      const unsent = requests.filter(request => request.fromLocalCopy && !isCandidateListIntent(request) &&
         !intents.some(row => row.intent.operationId === request.operationId))
       return { operations, unsent, snapshots: archive || pending.length || transfers.length ? snapshots : null }
     },
@@ -2100,7 +2110,7 @@ export function createStorage(name = 'shopping-app') {
       const key = accountKey(request.accountId, request.remoteListId)
       const saved = await requests.get(key)
       const intent = await tx.objectStore('accountCompletions').get(accountKey(request.accountId, request.operationId))
-      const cancelled = !intent && saved?.operationId === request.operationId && (!saved.v2||saved.v2.delivery==='unsent')
+      const cancelled = !intent && saved?.operationId === request.operationId && !isCandidateListIntent(saved)
       if (cancelled) await requests.delete(key)
       await tx.done
       return cancelled

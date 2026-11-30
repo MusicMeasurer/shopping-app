@@ -1,0 +1,83 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { createListIntentWorker } from './list-intent-worker'
+import type { ListIntentQueueKey, Storage } from './storage'
+import type { SyncWork } from './list-sync-ledger'
+import { workspaceSemanticFeedEnabled } from './sync-event-runtime'
+
+export const listIntentCandidateEnabled = workspaceSemanticFeedEnabled && import.meta.env.VITE_LIST_INTENTS_V2 === 'true'
+
+type Worker=ReturnType<typeof createListIntentWorker>
+export type ListIntentReviewView=
+  | {kind:'claimed';review:NonNullable<Awaited<ReturnType<Worker['reviewClaimed']>>>}
+  | {kind:'unsent';review:NonNullable<Awaited<ReturnType<Worker['reviewUnsent']>>>}
+export type ListIntentActions = {
+  run(work:NonNullable<SyncWork['listIntent']>,listIds:readonly string[],action:string,view?:ListIntentReviewView):Promise<ListIntentReviewView|undefined>
+}
+export function createListIntentIntegration(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,isActive:()=>boolean,
+  onChanged:(domainChanged?:boolean)=>void){
+  const worker=createListIntentWorker(storage,client,accountId,isActive)
+  const ledger=storage.listSyncLedger
+  async function process(key:ListIntentQueueKey,listIds:readonly string[],run:()=>ReturnType<Worker['advance']>=()=>worker.advance(key)){
+    if(!isActive()||key.accountId!==accountId)throw new Error('Аккаунт изменился')
+    ledger.begin(accountId,key.operationId,listIds,'lists')
+    let domainChanged=false
+    try {
+      const result=await run()
+      domainChanged=result.kind==='saved'&&!!result.state.receipt?.objects.some(row=>row.outcome==='archived'||row.outcome==='deleted')
+      if(result.kind==='saved'&&result.state.receipt?.state==='done'){
+        if(!await worker.reconcile(key))throw new Error('Состояние списка изменилось. Повторите сверку.')
+        domainChanged=true
+        ledger.confirm(accountId,key.operationId,listIds,Date.now(),'lists')
+      }else if(result.kind==='cancelled')ledger.discard(accountId,key.operationId,[])
+      else ledger.cancel(accountId,key.operationId)
+    }catch(error){
+      if(isActive())ledger.fail(accountId,key.operationId)
+      else ledger.cancel(accountId,key.operationId)
+      throw error
+    }finally{if(isActive()){ledger.changed();onChanged(domainChanged)}}
+  }
+  const actions:ListIntentActions={
+    async run(work,listIds,action,view){
+      if(!isActive()||work.key.accountId!==accountId)throw new Error('Аккаунт изменился')
+      const {key}=work
+      const review=async ():Promise<ListIntentReviewView|undefined>=>{
+        if(work.status==='review'||work.status==='unsent'){
+          const result=await worker.reviewUnsent(key)
+          return result?{kind:'unsent',review:result}:undefined
+        }
+        const result=await worker.reviewClaimed(key)
+        return result?{kind:'claimed',review:result}:undefined
+      }
+      if(action==='intent-review')return review()
+      if(action==='intent-retry'){
+        await process(key,listIds,work.status==='unsent'?undefined:()=>worker.retry(key));return
+      }
+      if(action.startsWith('intent-choice:')&&view?.kind==='claimed'){
+        const [,conflictId,choice]=action.split(':')
+        const receipt=view.review.receipt
+        const conflict=receipt.state==='unknown'?undefined:receipt.conflicts.find(row=>row.conflict_id===conflictId)
+        if(!conflict||!(conflict.choices as string[]).includes(choice))throw new Error('Решение недоступно.')
+        await process(key,listIds,()=>worker.resolve(key,{conflictId,revision:Number(conflict.revision),
+          nonce:crypto.randomUUID(),choice,details:{}}))
+        return
+      }
+      if(action==='intent-fence'&&view?.kind==='claimed'){
+        const result=await worker.fenceClaimed(key,view.review.generation)
+        ledger.changed();onChanged(result.kind==='saved'&&!!result.state.receipt?.effects)
+        if(result.kind==='stale')throw new Error('Операция изменилась. Повторите сверку.')
+        if(result.kind==='cancelled'){ledger.discard(accountId,key.operationId,[]);return}
+        if(result.state.receipt?.state==='done'){await process(key,listIds);return}
+        return review()
+      }
+      if(action==='intent-accept'&&view?.kind==='claimed'&&view.review.canAcceptCurrent){
+        if(!await worker.confirmClaimedReview(key,view.review,'accept-current'))throw new Error('Состояние изменилось. Повторите сверку.')
+        ledger.discard(accountId,key.operationId,[])
+      }else if(action==='intent-discard'&&view?.kind==='unsent'){
+        if(!await worker.discardReviewedUnsent(key,view.review.local.generation))throw new Error('Операция уже изменилась.')
+        ledger.discard(accountId,key.operationId,[])
+      }else throw new Error('Действие недоступно.')
+      onChanged(action==='intent-accept')
+    },
+  }
+  return {process,actions}
+}

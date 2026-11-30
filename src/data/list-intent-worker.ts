@@ -63,6 +63,8 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
     if(state.receipt?.state==='done'||state.receipt?.state==='cancelled')return {kind:'saved',state}
     const receipt=await transport.inspect(state.saved)
     assertActive(key)
+    if((receipt.state==='unknown'&&state.unknown)||(!state.command&&!state.unknown&&JSON.stringify(receipt)===JSON.stringify(state.receipt)))
+      return {kind:'saved',state}
     const archives=await fetchReceiptArchives(client,receipt,ownerId,isActive)
     assertActive(key)
     const result=await storage.transitionListIntent(key,state.generation,{kind:'record',receipt,source:'inspect',archives})

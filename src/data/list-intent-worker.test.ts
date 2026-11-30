@@ -366,3 +366,29 @@ it('reconciles a fenced partial archive without restoring its item or modifying 
   expect(await db.hasAccountSyncWork(account)).toBe(false)
   await db.close()
 })
+
+it('projects the same durable operation into the workspace and exposes execution fencing only after comparison',async()=>{
+  const {createListIntentIntegration}=await import('./list-intent-integration')
+  const {projectIntentReview}=await import('../list-intent-workspace')
+  const {db,key,saved}=await fixture()
+  const [work]=await db.readListSyncWork(key.accountId)
+  const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2')throw new Error('lost')
+    if(method==='inspect_e4_list_receipt_v2')return {data:unknown,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'unknown'},error:null}
+    return {data:{position:'9',lists:[{id:key.remoteListId,owner_id:key.accountId,name:'Groceries',kind:'permanent',position:0,revision:2}],items:[]},error:null}
+  })
+  const integration=createListIntentIntegration(db,{rpc} as never,key.accountId,()=>true,()=>{})
+  await expect(integration.process(key,work.listIds)).rejects.toThrow('lost')
+  await integration.process(key,work.listIds)
+  const [durable]=await db.readListSyncWork(key.accountId)
+  expect(durable.listIntent).toEqual({key,status:'unknown'})
+  const row={id:key.operationId,listIds:work.listIds,state:'error' as const,counted:true,title:'Завершение списка',description:''}
+  expect(projectIntentReview(row,durable.listIntent!,undefined,true).actions?.map(a=>a.id)).toEqual(['intent-review'])
+  const review=await integration.actions.run(durable.listIntent!,work.listIds,'intent-review')
+  expect(projectIntentReview(row,durable.listIntent!,review,true).actions?.map(a=>a.id)).toEqual(['intent-review','intent-fence'])
+  expect(await db.hasAccountSyncWork(key.accountId)).toBe(true)
+  expect(await db.readListSyncWork(crypto.randomUUID())).toEqual([])
+  await db.close()
+})

@@ -1,3 +1,4 @@
+import { createListIntentIntegration, listIntentCandidateEnabled } from './data/list-intent-integration'
 import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
 import { pullAccountFeed as pullLegacyAccountFeed } from './data/account-feed'
 import { pullSemanticAccountFeed, workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
@@ -1300,9 +1301,19 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     return true
   }
 
+  function listIntentIntegration(accountId:string,connection:SupabaseClient,stillActive:()=>boolean){
+    return createListIntentIntegration(storage,connection,accountId,stillActive,domainChanged=>{
+      setWorkspaceRevision(value=>value+1)
+      if(domainChanged){
+        setCloudMappingRevision(value=>value+1)
+        void loadCloudArchive(true)
+      }
+    })
+  }
+
   async function syncQueuedListMerges(accountId: string, connection: SupabaseClient, stillActive: () => boolean, onlyListId?: string) {
     for (const merge of (await storage.readQueuedListMerges(accountId)).filter(row =>
-      !onlyListId || row.source.localListId === onlyListId || row.target.localListId === onlyListId)) {
+      !row.v2&&!row.reviewOnly&&(!onlyListId || row.source.localListId === onlyListId || row.target.localListId === onlyListId))) {
       if (!stillActive() || await verifiedAccountId(connection) !== accountId || !stillActive()) return false
       const { source, target, expected, operationId } = merge
       const affected = [source.localListId, target.localListId]
@@ -1386,6 +1397,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       const coordinator = createCloudCompletionCoordinator(storage, client, accountId, stillActive)
       const attempted = new Set<string>()
       const attemptedDrafts = new Set<string>()
+      const candidates=listIntentCandidateEnabled?listIntentIntegration(accountId,client,stillActive):undefined
       do {
         if (!onlyListId) completionRequested.current.delete(accountId)
         if ((await storage.readAccountDraftLists(accountId)).some(row => (!onlyListId || row.id === onlyListId) && !row.nameConflict && !attemptedDrafts.has(row.operationId))) {
@@ -1410,8 +1422,40 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           storage.readAccountCompletionRequests(accountId),
           storage.readAccountCompletions(accountId),
         ])
+        if(candidates){
+          const merges=await storage.readQueuedListMerges(accountId)
+          const rows=[
+            ...requests.filter(row=>row.v2&&!draftIds.has(row.localListId)).map(row=>({
+              key:{accountId,kind:'completion' as const,operationId:row.operationId,localListId:row.localListId,remoteListId:row.remoteListId},
+              ids:[row.localListId],state:row.v2!,
+            })),
+            ...merges.filter(row=>row.v2).map(row=>({
+              key:{accountId,kind:'merge' as const,operationId:row.operationId,...row.source},
+              ids:[row.source.localListId,row.target.localListId],state:row.v2!,
+            })),
+          ]
+          for(const {key,ids,state} of rows){
+            if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state.fence||
+              state.unknown||state.receipt?.conflicts.length)continue
+            if(!stillActive()||!navigator.onLine)return
+            attempted.add(key.operationId)
+            try{
+              if(await verifiedAccountId(client)!==accountId||!stillActive())return
+              // Ordinary dependencies must settle through their own receipts.
+              if(state.delivery==='unsent'){
+                const mappings=await storage.readAccountListMappings(accountId)
+                for(const listId of ids){
+                  const mapping=mappings.find(row=>row.localListId===listId)
+                  if(mapping)await createAccountSync(storage,client,{accountId,localListId:listId,
+                    remoteListId:mapping.remoteListId,isActive:stillActive}).flush()
+                }
+              }
+              await candidates.process(key,ids)
+            }catch{if(!stillActive())return}
+          }
+        }
         const queue = [
-          ...requests.filter(row => !draftIds.has(row.localListId)),
+          ...requests.filter(row => !row.v2&&!row.reviewOnly&&!draftIds.has(row.localListId)),
           ...intents.filter(intent => !requests.some(request => request.operationId === intent.operationId))
             .map(intent => ({ ...intent, name: cloudMetadata?.find(row => row.id === intent.remoteListId)?.name ?? 'Облачный список' })),
         ]
@@ -1528,7 +1572,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     let cancelled = false
     void storage.readAccountCompletionRequests(account).then(requests => {
       if (cancelled) return
-      for (const request of requests) setListOperations(rows => rows.some(row =>
+      for (const request of requests.filter(row=>!row.v2&&!row.reviewOnly)) setListOperations(rows => rows.some(row =>
         row.accountId === account && row.localListId === request.localListId) ? rows : [...rows, { ...request, phase: 'queued',
           dismiss: () => cancelUnsentListRequest(request),
         }])
@@ -1949,6 +1993,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       }} />}
     {client && offlineAccount && <p role="status">Локальный профиль: нет сети. Облако недоступно до повторной проверки аккаунта.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={!!offlineAccount} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
+      listIntentActions={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
+        ?{run:async(work,listIds,action,view)=>{
+          const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
+          if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
+          return listIntentIntegration(currentAccount,client,stillActive).actions.run(work,listIds,action,view)
+        }}:undefined}
       onRetryAccountSync={currentAccount && readyAccount === currentAccount ? retrySync : undefined}
       onRetryListSync={currentAccount && readyAccount === currentAccount ? (id, kinds, itemId) => void retryListSync(id, kinds, itemId) : undefined}
       onResolveItemName={client && currentAccount && readyAccount === currentAccount && syncOnline ? async decision => {

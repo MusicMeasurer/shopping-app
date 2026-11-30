@@ -1,3 +1,4 @@
+import type { ListIntentQueueKey } from './storage'
 import type { Item } from '../domain/shopping'
 /** One account-scoped source for the state of operations, independent of UI size. */
 export type SyncIndicatorState = 'waiting' | 'running' | 'error' | 'success'
@@ -12,6 +13,10 @@ export interface SyncWork {
   kind: SyncWorkKind
   listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'create'
   completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
+  listIntent?: {
+    key:ListIntentQueueKey
+    status:'review'|'unsent'|'claimed'|'unknown'|'fenced'|'done'|'conflict'
+  }
   /** True only when the durable request has no prepared server intent. */
   canCancelList?: boolean
   /** Feed transport can carry either entity; retry still uses kind. */
