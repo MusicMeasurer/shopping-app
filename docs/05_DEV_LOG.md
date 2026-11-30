@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX fd8ae1e/v22 CI и Hosted success; далее [Work](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-work-handoff-final).
+3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX fd8ae1e/v22 CI и Hosted success; [кандидат 049](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-fence-results).
 
 ## 30.11 · Массовое удаление A на iPhone
 
