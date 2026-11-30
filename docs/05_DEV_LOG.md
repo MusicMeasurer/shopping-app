@@ -2,9 +2,9 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-## 30.11 · SYNC-UI
+## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты. ca96e12/v22, 049 legacy. [4.3.2, сверка покупок](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-late-removal-matches).
+3/4.1/4.2/ФТ-16 приняты. f4a2e2a/v22, 049 legacy. [4.3.2, конкурентное восстановление](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-late-purchase-race).
 
 ## 30.11 · Массовое удаление A на iPhone
 
