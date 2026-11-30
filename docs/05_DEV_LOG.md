@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты. ce85101/v22, 049 legacy. [4.3.2 квитанции](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-receipt-adoption), CI открыт.
+3/4.1/4.2/ФТ-16 приняты. 247968a/v22, 049 legacy. [4.3.2 авто-квитанции](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-automatic-receipt), CI открыт.
 
 ## 30.11 · Массовое удаление A на iPhone
 
