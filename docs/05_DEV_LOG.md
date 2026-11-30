@@ -4,7 +4,11 @@
 
 ## 30.11 · SYNC-UI 4.1–4.2
 
-4.1 и серверная 4.2 приняты: [897f627](https://github.com/MusicMeasurer/shopping-app/commit/897f627d74aff676d21ffdf8e6aaf04adc9505f3), итоговая матрица SQL success; код b38b8b4. 4.3 открыта; 048 не применена. [49242d5/047 выложена](archive/2026-W49/DEVELOPMENT.md#release-49242d5). [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+4.1 и серверная 4.2 приняты; 4.3 открыта, 048 не применена; полигон 49242d5/047. [Детали](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+
+## 30.11 · Массовое удаление A на iPhone
+
+Пройдено: 383 списка, 229 товаров, архив неизменен; 612 событий, 6 pull, окно 3,563 с, 0 HTTP-ошибок. [Метрики и ограничения](archive/2026-W49/TEST_RESULTS.md#mass-delete-a-iphone-20261130).
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
