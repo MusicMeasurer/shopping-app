@@ -61,3 +61,56 @@ export function createLateOperationReview(storage:ReviewStorage,client:Pick<Supa
     }),
   }
 }
+
+type Reader=ReturnType<typeof createLateOperationReview>
+export type LateReviewView=
+  | {kind:'item';review:NonNullable<Awaited<ReturnType<Reader['item']>>>}
+  | {kind:'list';review:NonNullable<Awaited<ReturnType<Reader['list']>>>}
+export type LateOperationActions={
+  run(kind:'item'|'list',operationId:string,action:string,view?:LateReviewView):Promise<LateReviewView|undefined>
+}
+
+export function lateReviewCanAccept(view:LateReviewView):boolean{
+  const {evidence,list,item}=view.review
+  if(view.kind==='list'||view.review.original.operation.kind==='cloud-add')
+    return !list&&(evidence.status==='deleted'||evidence.status==='merged')&&evidence.itemId===null
+  return !item&&(evidence.status==='archived'||evidence.status==='deleted'||evidence.status==='moved')&&evidence.itemId!==null
+}
+
+export function lateReviewDestination(view:LateReviewView){
+  if(view.kind!=='item'||view.review.original.operation.kind==='cloud-delete'||!lateReviewCanAccept(view))return null
+  const {evidence,destination,list}=view.review
+  return evidence.status==='moved'||evidence.status==='merged'?destination?.list??null:list
+}
+
+export function createLateOperationActions(storage:Storage,client:Pick<SupabaseClient,'rpc'>,
+  accountId:string,isActive:()=>boolean,onChanged:()=>void):LateOperationActions{
+  const reader=createLateOperationReview(storage,client,accountId,isActive)
+  async function read(kind:'item'|'list',id:string):Promise<LateReviewView|undefined>{
+    if(kind==='item'){
+      const review=await reader.item(id)
+      if(review)return {kind,review}
+    }else{
+      const review=await reader.list(id)
+      if(review)return {kind,review}
+    }
+  }
+  return {async run(kind,operationId,action,view){
+    const fresh=await read(kind,operationId)
+    if(action==='late-review')return fresh
+    const comparable=(value:LateReviewView|undefined)=>value&&JSON.stringify({
+      ...value,review:{...value.review,serverPosition:undefined},
+    })
+    if(!fresh||!isActive()||!lateReviewCanAccept(fresh)||comparable(view)!==comparable(fresh))
+      throw new Error('Состояние изменилось. Повторите сверку.')
+    if(fresh.kind==='list'&&(action==='late-accept'||action==='late-restore-list')){
+      await storage.reconcileLateListReview(accountId,fresh.review.original.change,fresh.review.evidence,
+        action==='late-restore-list',isActive)
+    }else if(fresh.kind==='item'&&(action==='late-accept'||action==='late-copy')){
+      const target=action==='late-copy'?lateReviewDestination(fresh):undefined
+      if(target===null)throw new Error('Список для восстановления недоступен.')
+      await storage.reconcileLateItemReview(accountId,operationId,fresh.review.original,fresh.review.evidence,target,isActive)
+    }else throw new Error('Действие недоступно.')
+    if(isActive())onChanged()
+  }}
+}

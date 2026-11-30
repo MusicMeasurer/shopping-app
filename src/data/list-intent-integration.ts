@@ -52,6 +52,13 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
       if(action==='intent-retry'){
         await process(key,listIds,work.status==='unsent'?undefined:()=>worker.retry(key));return
       }
+      if(action==='intent-cancel'&&view?.kind==='claimed'){
+        const receipt=view.review.receipt
+        if(view.review.fence||receipt.state==='unknown'||receipt.state==='done'||receipt.state==='cancelled'||receipt.effects!==0)
+          throw new Error('Отмена недоступна.')
+        await process(key,listIds,()=>worker.cancel(key))
+        return
+      }
       if(action.startsWith('intent-choice:')&&view?.kind==='claimed'){
         const [,conflictId,choice]=action.split(':')
         const receipt=view.review.receipt

@@ -1,3 +1,4 @@
+import { createLateOperationActions } from './data/late-operation-review'
 import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { createListIntentIntegration, listIntentCandidateEnabled } from './data/list-intent-integration'
 import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
@@ -25,7 +26,7 @@ import { lists, type Item, type ListId } from './domain/shopping'
 import { fetchOwnedCloudLists, type OwnedCloudList } from './data/owned-cloud-lists'
 import { fetchCloudListMetadata, type CloudListMetadata } from './data/e4-cloud-list-metadata'
 import { watchCloudListChanges } from './data/cloud-list-watch'
-import { sendCloudListChange, type CloudListChange } from './data/e4-cloud-list-operations'
+import { retainLateCloudListChange, sendCloudListChange, type CloudListChange } from './data/e4-cloud-list-operations'
 import { createCloudList } from './data/e4-cloud-list-create'
 import { fetchCloudArchive, type CloudArchiveCompletion } from './data/cloud-archive'
 import { inspectCloudCompletion } from './data/cloud-completion-preflight'
@@ -419,7 +420,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           flushRequested.current.delete(accountId)
           if (await storage.readAccountFeedPosition(accountId) !== undefined) {
             await flushAccountBatch(storage, client, accountId, () => activeAccount.current === accountId,
-              () => setWorkspaceRevision(value => value + 1))
+              () => setWorkspaceRevision(value => value + 1),undefined,undefined,listIntentCandidateEnabled)
             continue
           }
           const [mappings, owned] = await Promise.all([
@@ -436,6 +437,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             remoteListId: mapping.remoteListId,
             isActive: () => activeAccount.current === accountId,
             onReconciled: () => setWorkspaceRevision(value => value + 1),
+            v2Removal:listIntentCandidateEnabled,
           }).flush()
           }
         } while (flushRequested.current.has(accountId) && activeAccount.current === accountId)
@@ -1265,6 +1267,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     for (const operation of queue) {
       if (!stillActive() || !navigator.onLine) return false
       const current = metadata.find(row => row.id === operation.remoteListId)
+      if(listIntentCandidateEnabled&&!current&&await retainLateCloudListChange(storage,client,accountId,operation,stillActive)){
+        setWorkspaceRevision(value=>value+1)
+        continue
+      }
       const { change, before, prepared, targetId } = operation
       const affected = [operation.localListId, ...(targetId ? [Object.keys(cloudBindings).find(id => cloudBindings[id] === targetId) ?? targetId] : [])]
       try {
@@ -1280,6 +1286,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           await sendCloudListChange(client, base, operation.operationId, change)
         } catch (error) {
           const failure = error as { code?: string; message?: string }
+          if(listIntentCandidateEnabled&&failure.message==='List unavailable'&&
+            await retainLateCloudListChange(storage,client,accountId,{...operation,prepared:base},stillActive)){
+            setWorkspaceRevision(value=>value+1)
+            continue
+          }
           conflict = failure.code === '23505' || (failure.code === 'P0001' &&
             ['List revision conflict', 'List unavailable'].includes(failure.message ?? ''))
           if (!conflict) throw error
@@ -1455,7 +1466,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
                 for(const listId of ids){
                   const mapping=mappings.find(row=>row.localListId===listId)
                   if(mapping)await createAccountSync(storage,client,{accountId,localListId:listId,
-                    remoteListId:mapping.remoteListId,isActive:stillActive}).flush()
+                    remoteListId:mapping.remoteListId,isActive:stillActive,v2Removal:true}).flush()
                 }
               }
               await candidates.process(key,ids)
@@ -1948,7 +1959,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       if (!stillActive()) return
       if (kinds.includes('items')) {
         if (await storage.readAccountFeedPosition(account) !== undefined) {
-          await flushAccountBatch(storage, client, account, stillActive, () => setWorkspaceRevision(value => value + 1), listId, itemId)
+          await flushAccountBatch(storage, client, account, stillActive, () => setWorkspaceRevision(value => value + 1), listId, itemId,listIntentCandidateEnabled)
         } else {
           const remoteListId = cloudBindings[listId]
           if (remoteListId) await createAccountSync(storage, client, { accountId: account, localListId: listId, remoteListId, isActive: stillActive, onlyItemId: itemId, onReconciled: () => setWorkspaceRevision(value => value + 1) }).flush()
@@ -2010,6 +2021,16 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
         void primeListIntentOrigin(storage,currentAccount,id,{client,isActive:stillActive}).catch(()=>{})
       }:undefined}
+      lateOperationActions={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
+        ?{run:async(kind,id,action,view)=>{
+          const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
+          if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
+          return createLateOperationActions(storage,client,currentAccount,stillActive,()=>{
+            setWorkspaceRevision(value=>value+1)
+            void onQueued()
+            recoverAfterLocalResolution(currentAccount)
+          }).run(kind,id,action,view)
+        }}:undefined}
       listIntentActions={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
         ?{run:async(work,listIds,action,view)=>{
           const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
@@ -2038,7 +2059,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         try {
           await createAccountSync(storage, client, {
             accountId: currentAccount, localListId: conflict.localListId, remoteListId: conflict.remoteListId,
-            isActive: () => activeAccount.current === currentAccount,
+            isActive: () => activeAccount.current === currentAccount,v2Removal:listIntentCandidateEnabled,
           }).resolveItemDeletion(conflict, keepItem)
           onQueued()
           recoverAfterLocalResolution(currentAccount)
@@ -2052,6 +2073,14 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       onChangeCloudList={currentAccount && readyAccount === currentAccount && cloudMetadata ? async (id, action, value) => {
         const row = cloudMetadata.find(list => list.id === (cloudBindings[id] ?? id))
         if (!row) return false
+        if(listIntentCandidateEnabled){
+          if(!client||activeAccount.current!==currentAccount||await verifiedAccountId(client)!==currentAccount||
+            activeAccount.current!==currentAccount)return false
+          await storage.queueLocalListChange(currentAccount,id,action,value)
+          setWorkspaceRevision(version=>version+1)
+          void processListOperations(currentAccount)
+          return true
+        }
         if (action === 'reorder') {
           const target = cloudMetadata.find(list => list.id === (cloudBindings[value] ?? value))
           return target ? !!await changeCloudMetadata(row, { action, position: target.position }) : false

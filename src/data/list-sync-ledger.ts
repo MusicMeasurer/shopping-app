@@ -13,8 +13,10 @@ export interface SyncWork {
   kind: SyncWorkKind
   listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'create'
   completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
+  lateOperation?: 'item'|'list'
   listIntent?: {
     key:ListIntentQueueKey
+    canRetryCommand?:true
     status:'review'|'unsent'|'claimed'|'unknown'|'fenced'|'done'|'conflict'
   }
   /** True only when the durable request has no prepared server intent. */

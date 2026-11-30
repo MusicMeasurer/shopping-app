@@ -211,3 +211,48 @@ it('reviews late add and moved item without inventing acceptance, changing the q
   expect(await storage.readAccountPending(crypto.randomUUID())).toEqual([])
   await storage.close()
 })
+
+it('uses a fresh moved receipt to stage a separate purchase and atomically retire the old update',async()=>{
+  const {createLateOperationActions}=await import('./late-operation-review')
+  const accountId=crypto.randomUUID(),source=crypto.randomUUID(),target=crypto.randomUUID(),id=crypto.randomUUID()
+  const db=createStorage('late-independent-'+crypto.randomUUID())
+  const item={...createItem('source','Tea'),id}
+  await db.bindAccountList(accountId,'source',source)
+  await db.bindAccountList(accountId,'target',target)
+  const targetRow={id:target,ownerId:accountId,name:'Recipient',kind:'permanent' as const,position:0,revision:2}
+  await db.cacheAccountListMetadata(accountId,[{...targetRow,id:source,name:'Original',revision:1},targetRow])
+  await db.saveAccountItem(accountId,item)
+  await db.recordAccountItemVersion(accountId,source,id,1)
+  await db.cacheAccountListOrigins(accountId,[{ownerId:accountId,listId:source,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:'Original',kind:'permanent',revision:1,items:[{
+      id,name:item.name,purchased:false,quantity:null,unit:null,createdAt:new Date(item.createdAt).toISOString(),version:1}]}}])
+  const operationId=crypto.randomUUID()
+  await db.saveAccountEdit(accountId,{kind:'cloud-update',operationId,itemId:id,item:{...item,name:'Green tea'},
+    localListId:'source',remoteListId:source,expectedVersion:1})
+  const [pending]=await db.readAccountPending(accountId)
+  if(pending.kind!=='cloud-update')throw new Error('Missing update')
+  const evidenceId=crypto.randomUUID(),movedId=crypto.randomUUID()
+  await db.reconcileRejectedEdit(accountId,pending,{defer:true,lateReview:{status:'moved',listId:source,itemId:id,
+    expired:false,version:2,evidenceOperationId:evidenceId,destinationListId:target,destinationItemId:movedId}})
+  expect(await db.requestAccountItemCancellation(accountId,operationId,id)).toBe('changed')
+  let revision=2
+  const rpc=vi.fn(async(method:string)=>({error:null,data:method==='inspect_e4_removal_v2'?
+    {status:'moved',list_id:source,item_id:id,expired:false,version:2,evidence_operation_id:evidenceId,
+      destination_list_id:target,destination_item_id:movedId}:
+    {position:'6',lists:[{id:target,owner_id:accountId,name:'Recipient',kind:'permanent',position:0,revision}],items:[]}}))
+  const actions=createLateOperationActions(db,{rpc} as never,accountId,()=>true,()=>{})
+  const shown=(await actions.run('item',operationId,'late-review'))!
+  revision=3
+  await expect(actions.run('item',operationId,'late-copy',shown)).rejects.toThrow('изменилось')
+  expect(await db.readAccountPending(accountId)).toEqual([pending])
+  revision=2
+  await actions.run('item',operationId,'late-copy',shown)
+  const [fresh]=await db.readAccountPending(accountId)
+  expect(fresh).toMatchObject({kind:'cloud-add',localListId:'target',remoteListId:target,item:{name:'Green tea'}})
+  expect(fresh.operationId).not.toBe(operationId)
+  expect(await db.readAccountItems(accountId)).toMatchObject([{name:'Green tea',listId:'target'}])
+  expect((await db.readAccountItems(accountId))[0].id).not.toBe(id)
+  expect(await db.readAccountArchive(accountId)).toBeNull()
+  expect(await db.readAccountPending(crypto.randomUUID())).toEqual([])
+  await db.close()
+})

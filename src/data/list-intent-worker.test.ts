@@ -417,3 +417,34 @@ it('captures a matching snapshot for a new operation and leaves an unavailable R
   expect(rpc.mock.calls.map(([name])=>name)).toEqual(['capture_e4_list_origin_v2'])
   await noOrigin.close()
 })
+
+it('releases a fenced operation over an absent list only after independently rechecking its deletion',async()=>{
+  const {db,key,saved}=await fixture()
+  const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+  const evidence={status:'deleted',list_id:key.remoteListId,item_id:null,expired:true,revision:3,
+    evidence_operation_id:crypto.randomUUID()}
+  const proof={status:'fenced',owner_id:key.accountId,operation_id:saved.identity.operationId,
+    source:saved.payload.source,target:null,fenced_at:new Date().toISOString(),receipt:unknown}
+  let retained=true
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2')throw new Error('lost')
+    if(method==='fence_e4_list_intent_v2')return {data:proof,error:null}
+    if(method==='inspect_e4_list_receipt_v2')return {data:unknown,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:retained?evidence:{status:'unknown'},error:null}
+    return {data:{position:'9',lists:[],items:[]},error:null}
+  })
+  const worker=createListIntentWorker(db,{rpc} as never,key.accountId,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('lost')
+  await worker.fenceClaimed(key,1)
+  const view=(await worker.reviewClaimed(key))!
+  expect(view.canAcceptCurrent).toBe(true)
+  retained=false
+  expect(await worker.confirmClaimedReview(key,view,'accept-current')).toBe(false)
+  expect(await db.hasAccountSyncWork(key.accountId)).toBe(true)
+  retained=true
+  expect(await worker.confirmClaimedReview(key,view,'accept-current')).toBe(true)
+  expect(await db.readAccountFeedLists(key.accountId)).toEqual([])
+  expect(await db.readAccountItems(key.accountId)).toEqual([])
+  expect(await db.hasAccountSyncWork(key.accountId)).toBe(false)
+  await db.close()
+})

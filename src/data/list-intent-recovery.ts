@@ -1,5 +1,5 @@
 import type { AccountFeedChange } from './account-feed'
-import type { ListIntentQueueState, OriginItemFields, SavedListIntent } from './list-intent-origin'
+import type { ListIntentQueueState, OriginItemFields, RemovalEvidence, SavedListIntent } from './list-intent-origin'
 
 type ExpectedList=Readonly<{name:string;kind:'permanent'|'oneoff';items:Readonly<Record<string,OriginItemFields>>}>
 type FieldDiff=Readonly<{itemId:string;before:OriginItemFields|null;current:OriginItemFields|null}>
@@ -38,10 +38,15 @@ export function compareListIntent(saved:SavedListIntent,changes:readonly Account
   })
 }
 
-/** Missing scopes require explicit recovery with new objects. Storage
- * checks any retained results against the snapshot before release. */
-export function canAcceptFencedSnapshot(state:ListIntentQueueState,comparison:readonly ListComparison[]):boolean{
+export function provenListRemoval(evidence:readonly RemovalEvidence[],listId:string){
+  return evidence.find((row):row is Extract<RemovalEvidence,{status:'deleted'|'merged'}>=>
+    row.listId===listId&&row.itemId===null&&(row.status==='deleted'||row.status==='merged'))
+}
+
+/** A missing active list can be reconciled only with independent removal
+ * evidence for its original scope. Storage also checks retained results. */
+export function canAcceptFencedSnapshot(state:ListIntentQueueState,comparison:readonly ListComparison[],removals:readonly RemovalEvidence[]=[]):boolean{
   const receipt=state.receipt
   return state.delivery==='claimed'&&state.fence?.operationId===state.saved.identity.operationId&&
-    receipt?.state!=='done'&&receipt?.state!=='cancelled'&&comparison.every(scope=>scope.current!==null)
+    receipt?.state!=='done'&&receipt?.state!=='cancelled'&&comparison.every(scope=>scope.current!==null||!!provenListRemoval(removals,scope.listId))
 }

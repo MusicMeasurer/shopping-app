@@ -1,4 +1,4 @@
-import { canAcceptFencedSnapshot, compareListIntent } from './list-intent-recovery'
+import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from './list-intent-recovery'
 import type { AccountFeedChange } from './account-feed'
 import { ListSyncLedger, type SyncWork } from './list-sync-ledger'
 import { newSemanticState, rememberContext, rememberOwnOperation, storeSemanticBatch, evaluateSemanticState, semanticReady, presentSemanticNotice, acknowledgeSemanticNotice, consumeSilentRecovery, type AccountSemanticState, type SemanticBatch } from './sync-event-state'
@@ -136,7 +136,7 @@ export type ListIntentReview = Readonly<{
   target?:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
   mergeChoices?:readonly [string,MergeChoice][]
 }>
-export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string;executionFence?:ListIntentFence}>
+export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string;executionFence?:ListIntentFence;removals?:readonly RemovalEvidence[]}>
 export class TerminalFeedEvidenceMissing extends Error {
   constructor(){super('Недостаточно подтверждённых данных для завершения синхронизации')}
 }
@@ -647,11 +647,12 @@ export function createStorage(name = 'shopping-app') {
           local.get(known.get(op.itemId) ?? '') : op.localListId], 'items', !!row.conflict || !!row.deferred || !!row.syncError, undefined,
           [op.kind === 'upsert' ? op.item.id : op.itemId])
         const work = rows.get(op.operationId)
+        if(work&&row.lateReview)work.lateOperation='item'
         if (work && (op.kind === 'cloud-add' || op.kind === 'cloud-update')) {
           work.itemChange = { operationId: op.operationId, after: row.following?.item ?? op.item,
             before: op.kind === 'cloud-update' ? op.base : undefined,
             addition: op.kind === 'cloud-add', cancelling: !!row.cancellationId, editable: editableUpdate(row),
-            canCancel: !row.conflict && (op.kind === 'cloud-add' || !!op.base) }
+            canCancel: !row.conflict && !row.lateReview && (op.kind === 'cloud-add' || !!op.base) }
         } else if (work && op.kind === 'cloud-delete' && op.base && !row.conflict) {
           // Retain the deleted item's confirmed snapshot for display only. It
           // must not enter the active item store, counters, bulk marks or archive.
@@ -664,13 +665,16 @@ export function createStorage(name = 'shopping-app') {
         if(!state&&!reviewOnly)return
         const status=reviewOnly?'review':state?.fence?'fenced':state?.receipt?.state==='done'?'done':
           state?.unknown?'unknown':state?.receipt?.conflicts.length?'conflict':state?.delivery??'unsent'
-        work.listIntent={key,status}
+        work.listIntent={key,status,...(state?.command&&!state.unknown&&!state.fence?{canRetryCommand:true as const}:{})}
         if(status==='review'||status==='unknown'||status==='fenced'||status==='conflict')work.phase='error'
       }
       for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
       for (const row of mappings) {
-        for (const change of row.pendingMetadata ?? []) add(change.operationId,
-          [change.localListId, change.targetId ? local.get(change.targetId) : undefined], 'lists', !!change.lateReview, undefined, undefined, change.change.action)
+        for (const change of row.pendingMetadata ?? []){
+          add(change.operationId,[change.localListId,change.targetId?local.get(change.targetId):undefined],
+            'lists',!!change.lateReview,undefined,undefined,change.change.action)
+          if(change.lateReview)rows.get(change.operationId)!.lateOperation='list'
+        }
         const merge = row.pendingMerge
         if (merge) {
           add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', !!merge.reviewOnly, undefined, undefined, 'merge')
@@ -2577,7 +2581,7 @@ export function createStorage(name = 'shopping-app') {
           const fence=terminal.executionFence
           if(!terminalState||terminalState.generation!==generation||
             (fence?(stableIntentJson(terminalState.fence)!==stableIntentJson(fence)||!snapshot||
-              !canAcceptFencedSnapshot(terminalState,compareListIntent(terminalState.saved,changes))):
+              !canAcceptFencedSnapshot(terminalState,compareListIntent(terminalState.saved,changes),terminal.removals)):
               terminalState.receipt?.state!=='done')||
             terminalState.saved.identity.ownerId!==accountId||terminalState.saved.identity.listId!==key.remoteListId){
             await done;return false
@@ -2624,6 +2628,16 @@ export function createStorage(name = 'shopping-app') {
           for(const {operation} of operations){
             if(operation.kind==='delete'&&!await versions.get(accountKey(accountId,operation.itemId)))
               throw new TerminalFeedEvidenceMissing()
+          }
+          for(const listId of terminalScopes){
+            const removal=provenListRemoval(terminal.removals??[],listId)
+            if(!removal)continue
+            const bound=byRemote.get(listId)
+            if(!bound||(bound.cloudRevision??0)>removal.version)throw new TerminalFeedEvidenceMissing()
+            for(const {item} of await items.index('byAccount').getAll(accountId)){
+              if(item.listId===bound.localListId&&!await versions.get(accountKey(accountId,item.id)))
+                throw new TerminalFeedEvidenceMissing()
+            }
           }
           for(const change of changes){
             if(!terminalScopes.has(change.listId))continue
@@ -2811,7 +2825,7 @@ export function createStorage(name = 'shopping-app') {
             const {origin:_origin,originSteps:_steps,pendingMerge:_merge,...rest}=row
             // Clear only the matched merge parent; other scopes were fenced.
             const result=terminalState.receipt?.lists.find(r=>r.list_id===id)
-            const confirmed={...rest,cloudRevision:Math.max(rest.cloudRevision??0,Number(result?.final_revision??0))}
+            const confirmed={...rest,cloudRevision:Math.max(rest.cloudRevision??0,Number(result?.final_revision??0),provenListRemoval(terminal?.removals??[],id)?.version??0)}
             await mappings.put(confirmed)
             byRemote.set(id,confirmed)
           }
@@ -2928,7 +2942,63 @@ export function createStorage(name = 'shopping-app') {
       const deleted=await tx.objectStore('accountDeletions').get(accountId)
       const rows=deleted?[]:await tx.objectStore('accountOperations').index('byAccount').getAll(accountId)
       await tx.done
-      return rows.flatMap(row=>row.lateReview?[{operation:row.operation,evidence:row.lateReview}]:[])
+      return rows.flatMap(row=>row.lateReview?[{operation:row.operation,evidence:row.lateReview,following:row.following?.item}]:[])
+    },
+    async reconcileLateItemReview(accountId:string,operationId:string,review:{
+      operation:PendingItemOperation;evidence:RemovalEvidence;following?:Item
+    },proof:RemovalEvidence,target?:CloudListMetadata,isActive:()=>boolean=()=>true){
+      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountOperations','accountItems',
+        'accountItemVersions','accountCompletionRequests','accountCompletions','localProfileRegistry'],'readwrite')
+      try{
+        const queue=tx.objectStore('accountOperations'),old=await queue.get(accountKey(accountId,operationId))
+        const op=old?.operation
+        if(!old?.lateReview||!op||op.kind==='upsert'||op.kind==='delete'||old.cancellationId||old.conflict||
+          !isActive()||await tx.objectStore('accountDeletions').get(accountId)||
+          stableIntentJson(old.lateReview)!==stableIntentJson(review.evidence)||
+          stableIntentJson(op)!==stableIntentJson(review.operation)||
+          stableIntentJson(old.following?.item)!==stableIntentJson(review.following))throw new Error('Операция изменилась.')
+        const listGone=op.kind==='cloud-add'&&(proof.status==='deleted'||proof.status==='merged')&&proof.itemId===null
+        const itemGone=op.kind!=='cloud-add'&&(proof.status==='archived'||proof.status==='deleted'||proof.status==='moved')&&
+          proof.itemId===op.itemId&&proof.version>op.expectedVersion
+        if(proof.listId!==op.remoteListId||!listGone&&!itemGone)throw new Error('Судьба исходной операции ещё не подтверждена.')
+        const mappings=await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)
+        const bound=mappings.find(row=>row.localListId===op.localListId&&row.remoteListId===op.remoteListId)
+        const requests=await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)
+        const completions=await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
+        const blocked=(listId:string)=>mappings.some(row=>mergeTouches(row.pendingMerge,listId))||
+          requests.some(row=>row.localListId===listId)||completions.some(row=>row.intent.localListId===listId)
+        const items=tx.objectStore('accountItems'),versions=tx.objectStore('accountItemVersions')
+        const itemKey=accountKey(accountId,op.itemId),[current,known,other]=await Promise.all([
+          items.get(itemKey),versions.get(itemKey),queue.index('byAccount').getAll(accountId),
+        ])
+        if(!bound||blocked(op.localListId)||current&&current.item.listId!==op.localListId||
+          known&&(known.remoteListId!==op.remoteListId||itemGone&&known.version>proof.version)||
+          other.some(row=>row.key!==old.key&&(row.operation.kind==='upsert'?row.operation.item.id:row.operation.itemId)===op.itemId))
+          throw new Error('Локальное состояние товара изменилось.')
+        const destination=target&&mappings.find(row=>row.remoteListId===target.id)
+        let replacement:CloudPendingOperation|undefined
+        if(target){
+          const allowedList=proof.status==='moved'?proof.destinationListId:proof.status==='merged'?proof.targetListId:
+            itemGone?op.remoteListId:undefined
+          if(target.ownerId!==accountId||target.id!==allowedList||!destination?.metadata||
+            destination.cloudRevision!==target.revision||destination.pendingMetadata?.length||blocked(destination.localListId)||op.kind==='cloud-delete')
+            throw new Error('Список для восстановления изменился или недоступен.')
+          const item={...(old.following?.item??op.item),listId:destination.localListId,id:crypto.randomUUID(),createdAt:Date.now()}
+          checkItemNames((await items.index('byAccount').getAll(accountId)).filter(row=>row.key!==itemKey).map(row=>row.item),[item])
+          replacement={kind:'cloud-add',operationId:crypto.randomUUID(),itemId:item.id,item,localListId:item.listId,
+            remoteListId:target.id}
+          await items.add({key:accountKey(accountId,item.id),accountId,item})
+          await queue.add({key:accountKey(accountId,replacement.operationId),accountId,operation:replacement,neverDispatched:true})
+        }
+        await items.delete(itemKey)
+        if(itemGone)await versions.put({key:itemKey,accountId,itemId:op.itemId,remoteListId:op.remoteListId,version:proof.version})
+        await queue.delete(old.key)
+        if(!isActive())throw new Error('Аккаунт изменился.')
+        await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+        await tx.done
+        listSyncLedger.discard(accountId,operationId,[op.itemId])
+        if(replacement)listSyncLedger.queued(accountId,replacement.operationId,[replacement.localListId],'items',[replacement.itemId])
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     async readItemDeletionConflicts(accountId: string): Promise<ItemDeletionConflict[]> {
       const rows = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
@@ -3072,6 +3142,7 @@ export function createStorage(name = 'shopping-app') {
             (op.kind !== 'cloud-delete' && (op.item.id !== itemId || op.item.listId !== op.localListId))) {
           await done; return 'changed'
         }
+        if(row.lateReview){await done;return 'changed'}
         if (!row.neverDispatched || row.conflict || row.deferred || row.cancellationId) {
           await done; return 'requires-reconciliation'
         }
@@ -3138,7 +3209,7 @@ export function createStorage(name = 'shopping-app') {
             row.accountId !== accountId ||
             (op.kind !== 'cloud-delete' && (op.item.id !== itemId || op.item.listId !== op.localListId)) ||
             (op.kind !== 'cloud-add' && (!op.base || op.base.id !== itemId || op.base.listId !== op.localListId)) ||
-            row.conflict || (op.kind === 'cloud-delete' && row.deferred)) { await done; return 'changed' }
+            row.lateReview || row.conflict || (op.kind === 'cloud-delete' && row.deferred)) { await done; return 'changed' }
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, op.localListId))
         const mappings = await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)
         const request = await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,op.remoteListId))
@@ -3452,6 +3523,42 @@ export function createStorage(name = 'shopping-app') {
         await mappings.put({...mapping,pendingMetadata:mapping.pendingMetadata!.map(row=>row.operationId===change.operationId?
           {...row,lateReview:structuredClone(evidence)}:row)})
         await tx.done;listSyncLedger.fail(accountId,change.operationId);listSyncLedger.changed();return true
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
+    },
+    async reconcileLateListReview(accountId:string,change:LocalListChange,proof:RemovalEvidence,restore:boolean,
+      isActive:()=>boolean){
+      if((proof.status!=='deleted'&&proof.status!=='merged')||proof.listId!==change.remoteListId||proof.itemId!==null)
+        throw new Error('Судьба исходного списка ещё не подтверждена.')
+      const tx=(await database).transaction(['accountDeletions','accountListMappings','accountDraftLists',
+        'accountCompletionRequests','accountCompletions','localProfileRegistry'],'readwrite')
+      try{
+        if(!isActive()||await tx.objectStore('accountDeletions').get(accountId))throw new Error('Аккаунт изменился.')
+        const mappings=tx.objectStore('accountListMappings'),rows=await mappings.index('byAccount').getAll(accountId)
+        const row=rows.find(row=>row.localListId===change.localListId&&row.remoteListId===change.remoteListId)
+        const stored=row?.pendingMetadata?.find(op=>op.operationId===change.operationId)
+        if(!row||!stored?.lateReview||stableIntentJson(stored)!==stableIntentJson(change)||
+          (row.cloudRevision??0)>proof.version||rows.some(value=>mergeTouches(value.pendingMerge,row.localListId))||
+          await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,row.remoteListId))||
+          (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(value=>value.intent.remoteListId===row.remoteListId))
+          throw new Error('Операция со списком изменилась.')
+        const registry=tx.objectStore('localProfileRegistry')
+        if(restore){
+          if(change.change.action==='reorder')throw new Error('Порядок исчезнувшего списка нельзя перенести.')
+          if(!(await registry.get('device'))?.registry.profiles.some(profile=>profile.cloudAccountId===accountId))
+            throw new Error('Локальная копия аккаунта недоступна.')
+          const drafts=tx.objectStore('accountDraftLists')
+          const id=crypto.randomUUID(),name=change.change.action==='rename'?change.change.name:change.before.name
+          const kind=change.change.action==='kind'?change.change.kind:change.before.kind
+          const active=rows.flatMap(value=>value!==row&&value.metadata?[{id:value.localListId,name:value.metadata.name}]:[])
+          assertFreeListName([...active,...await drafts.index('byAccount').getAll(accountId)],id,name)
+          await drafts.add({key:accountKey(accountId,id),accountId,id,name,kind,symbol:row.symbol??'🛒',
+            operationId:crypto.randomUUID(),createdAt:Date.now(),neverDispatched:true})
+        }
+        await mappings.put({...row,pendingMetadata:row.pendingMetadata!.filter(op=>op.operationId!==change.operationId)})
+        if(!isActive())throw new Error('Аккаунт изменился.')
+        await markListsChanged(registry,{accountId})
+        await tx.done
+        listSyncLedger.discard(accountId,change.operationId,[])
       }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     async queueLocalListChange(accountId: string, id: string, action: 'rename' | 'kind' | 'reorder', value: string) {

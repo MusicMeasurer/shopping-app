@@ -1,3 +1,4 @@
+import { lateReviewCanAccept, lateReviewDestination, type LateReviewView } from './data/late-operation-review'
 import type { ListIntentReviewView } from './data/list-intent-integration'
 import type { SyncRow } from './sync-workspace-model'
 import type { SyncWork } from './data/list-sync-ledger'
@@ -11,8 +12,10 @@ const kindLabel=(kind:string)=>kind==='oneoff'?'разовый':'постоян�
 export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listIntent']>,view:ListIntentReviewView|undefined,online:boolean):SyncRow{
   const actions:NonNullable<SyncRow['actions']>[number][]=[]
   const {status}=work
-  if(status==='done'||status==='claimed'||status==='unsent')
+  if(status==='done'||status==='claimed'||status==='unsent'||status==='conflict'&&work.canRetryCommand)
     actions.push({id:'intent-retry',label:status==='done'?'Согласовать результат':'Повторить синхронизацию',disabled:!online})
+  if(!online&&(status==='review'||status==='unsent'))
+    actions.push({id:'intent-discard-local',label:'Снять неотправленную операцию'})
   if(status!=='done')actions.push({id:'intent-review',label:'Сверить с облаком',disabled:!online})
   const details:NonNullable<SyncRow['details']>[number][]=[]
   if(view?.kind==='claimed'){
@@ -20,8 +23,10 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
     details.push({label:'Исход операции',value:review.receipt.state==='unknown'?'Неизвестен':
       'Подтверждённых эффектов: '+review.receipt.effects})
     for(const scope of review.comparison){
+      const evidence=review.origins.find(origin=>origin.listId===scope.listId)
+      const absent=evidence?.status==='merged'?'Список объединён':evidence?.status==='deleted'?'Список удалён':'Список недоступен'
       details.push({label:'Сохранённое намерение',value:scope.before.name+' · '+kindLabel(scope.before.kind)},
-        {label:'Сейчас в облаке',value:scope.current?scope.current.name+' · '+kindLabel(scope.current.kind):'Список недоступен'})
+        {label:'Сейчас в облаке',value:scope.current?scope.current.name+' · '+kindLabel(scope.current.kind):absent})
       for(const item of scope.items){
         const show=(value:typeof item.before)=>value?[
           value.name,value.quantity===null?'':[value.quantity,value.unit].filter(Boolean).join(' '),
@@ -30,6 +35,9 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
         details.push({label:'Изменение товара',value:show(item.before)+' → '+show(item.current)})
       }
     }
+    if(!review.fence&&review.receipt.state!=='unknown'&&review.receipt.state!=='done'&&
+      review.receipt.state!=='cancelled'&&review.receipt.effects===0&&!work.canRetryCommand)
+      actions.push({id:'intent-cancel',label:'Отменить операцию',disabled:!online})
     if(!review.fence&&review.receipt.state!=='unknown')for(const conflict of review.receipt.conflicts){
       const label=conflict.subject_kind==='list'?'Список':'Товар'
       const snapshot=conflict.observed as {name?:unknown}
@@ -44,6 +52,7 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
     if(review.canAcceptCurrent)actions.push({id:'intent-accept',label:'Принять состояние из облака',disabled:!online})
   }
   if(view?.kind==='unsent'){
+    if(view.review.local.reason==='draft')details.push({label:'Исходный список',value:'Неотправленный черновик'})
     for(const old of [view.review.local.source,view.review.local.target]){
       if(!old)continue
       const list=view.review.server.find(change=>change.entity==='list'&&change.listId===old.listId)
@@ -55,4 +64,33 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
     actions.push({id:'intent-discard',label:'Снять неотправленную операцию'})
   }
   return {...row,state:status==='conflict'?'conflict':row.state,details,actions}
+}
+
+export function projectLateOperation(row:SyncRow,view:LateReviewView|undefined,online:boolean):SyncRow{
+  const actions:NonNullable<SyncRow['actions']>[number][]=[{id:'late-review',label:'Сверить с облаком',disabled:!online}]
+  if(!view)return {...row,description:'Требуется сверка судьбы исходного объекта.',actions}
+  const {review}=view
+  const labels={unknown:'Неизвестна',active:'На месте',archived:'В архиве',deleted:'Удалён',
+    moved:'Товар перемещён',merged:'Список объединён'}
+  const details=[{label:'Судьба исходного объекта',value:labels[review.evidence.status]}]
+  if(review.destination?.list)details.push({label:'Список-получатель',value:review.destination.list.name})
+  if(review.evidence.status==='moved')details.push({label:'Перемещённый товар в облаке',
+    value:review.destination?.item?.name??'Сейчас недоступен'})
+  if(view.kind==='item'){
+    const op=view.review.original.operation
+    if(op.kind==='cloud-add'||op.kind==='cloud-update')
+      details.push({label:'Сохранённое намерение',value:(view.review.original.following??op.item).name})
+  }else{
+    const {change}=view.review.original.change
+    if(change.action==='rename'||change.action==='kind')details.push({label:'Сохранённое намерение',
+      value:change.action==='rename'?change.name:kindLabel(change.kind)})
+  }
+  if(lateReviewCanAccept(view)){
+    actions.push({id:'late-accept',label:'Принять состояние из облака',disabled:!online})
+    const list=lateReviewDestination(view)
+    if(list)actions.push({id:'late-copy',label:'Восстановить отдельную покупку в «'+list.name+'»',disabled:!online})
+    if(view.kind==='list'&&view.review.original.change.change.action!=='reorder')
+      actions.push({id:'late-restore-list',label:'Создать отдельный пустой список',disabled:!online})
+  }
+  return {...row,details,actions}
 }

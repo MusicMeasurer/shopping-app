@@ -1,4 +1,4 @@
-import { canAcceptFencedSnapshot, compareListIntent } from './list-intent-recovery'
+import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from './list-intent-recovery'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { TerminalFeedEvidenceMissing,type Storage,type ListIntentQueueKey } from './storage'
 import { readSyncEventBatch } from './sync-event-feed'
@@ -14,6 +14,7 @@ type ClaimedReview = Readonly<{
   local:ListIntentQueueState['saved']
   fence:ListIntentQueueState['fence']
   comparison:ReturnType<typeof compareListIntent>
+  origins:readonly Awaited<ReturnType<typeof inspectRemovalEvidence>>[]
 }>
 
 /** One shared coordinator for v2 completions and merges. It operates on
@@ -129,7 +130,7 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       const comparison=compareListIntent(state.saved,server)
       return {local:state.saved,generation:state.generation,receipt:last,previousReceipt:state.receipt,origins,
         serverPosition:batch.position,server,comparison,fence:state.fence,
-        canAcceptCurrent:canAcceptFencedSnapshot(state,comparison),canDiscard:false as const}
+        canAcceptCurrent:canAcceptFencedSnapshot(state,comparison,origins),canDiscard:false as const}
     },
     // Explicitly stop further execution of this immutable key. A lost
     // response can be retried with the same tuple after restart.
@@ -160,9 +161,17 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       assertActive(key)
       if(batch.kind!=='snapshot')throw new Error('Не удалось получить актуальный снимок для сверки')
       const comparison=compareListIntent(state.saved,batch.changes)
-      if(!canAcceptFencedSnapshot(state,comparison)||JSON.stringify(comparison)!==JSON.stringify(presented.comparison))return false
+      if(JSON.stringify(comparison)!==JSON.stringify(presented.comparison))return false
+      const payload=state.saved.payload
+      const scopes=[payload.source,...(payload.target?[payload.target]:[])] as {list_id:string;marker:string}[]
+      const missing=new Set(comparison.filter(scope=>!scope.current).map(scope=>scope.listId))
+      const removals=await Promise.all(scopes.filter(scope=>missing.has(scope.list_id)).map(scope=>
+        inspectRemovalEvidence(client,ownerId,{ownerId,marker:scope.marker,listId:scope.list_id},null,isActive)))
+      assertActive(key)
+      if(!canAcceptFencedSnapshot(state,comparison,removals)||removals.some(proof=>
+        JSON.stringify(proof)!==JSON.stringify(provenListRemoval(presented.origins,proof.listId))))return false
       const committed=await storage.applyAccountFeed(ownerId,boundary.position,batch.position,batch.changes,true,isActive,batch,
-        {key,generation:state.generation,snapshotFence:boundary.snapshotFence,executionFence:state.fence})
+        {key,generation:state.generation,snapshotFence:boundary.snapshotFence,executionFence:state.fence,removals})
       assertActive(key)
       return committed
     },

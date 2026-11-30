@@ -180,3 +180,26 @@ it('preserves the confirmed draft intent for separate review across promotion wi
   expect(await storage.readAccountCompletionRequests(accountB)).toEqual([])
   await storage.close()
 })
+
+it('restores explicit late list metadata into a separate empty draft only with proven removal',async()=>{
+  const {storage,list}=await fixture()
+  const localId=crypto.randomUUID()
+  const metadata={id:remoteId,ownerId:accountA,name:'Original',kind:'oneoff' as const,position:1,revision:1}
+  await storage.bindAccountList(accountA,localId,remoteId)
+  await storage.cacheAccountListMetadata(accountA,[metadata])
+  await storage.queueLocalListChange(accountA,localId,'kind','permanent')
+  const [change]=await storage.readLocalListChanges(accountA)
+  const unknown={status:'unknown' as const,listId:remoteId,itemId:null,expired:null}
+  await storage.retainLateListChange(accountA,change,unknown)
+  const [saved]=await storage.readLocalListChanges(accountA)
+  await expect(storage.reconcileLateListReview(accountA,saved,unknown,true,()=>true)).rejects.toThrow('не подтверждена')
+  await storage.reconcileLateListReview(accountA,saved,{status:'deleted',listId:remoteId,itemId:null,
+    expired:false,evidenceOperationId:crypto.randomUUID(),version:2},true,()=>true)
+  const restored=(await storage.readAccountDraftLists(accountA)).find(row=>row.id!==list.id)
+  expect(restored).toMatchObject({name:'Original',kind:'permanent',neverDispatched:true})
+  expect(restored?.id).not.toBe(localId)
+  expect(await storage.readLocalListChanges(accountA)).toEqual([])
+  expect(await storage.readAccountArchive(accountA)).toBeNull()
+  expect(await storage.readAccountDraftLists(accountB)).toEqual([])
+  await storage.close()
+})
