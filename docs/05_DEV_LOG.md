@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 и A1–A5 приняты. 527c5c3/v22, 052 legacy. [Подготовка GC, Hosted v2 и cutover](archive/2026-W49/SYNC_UI_43_CUTOVER.md).
+3/4.1/4.2/ФТ-16 и A1–A5 приняты. 5230ec5/v22, 052 legacy. [Подготовка GC, Hosted v2 и cutover](archive/2026-W49/SYNC_UI_43_CUTOVER.md).
 
 ## 30.11 · Массовое удаление A на iPhone
 

@@ -1,12 +1,12 @@
 # С чего начать работу над ShoppingApp
 
-**Задачи 3, 4.1, серверная 4.2, ФТ-16 и A1–A5 приняты в проверенном объёме.** Подготовка 4.3 продолжена кандидатом 527c5c3/v22. [GC, Hosted v2, старые очереди и процедура перехода](archive/2026-W49/SYNC_UI_43_CUTOVER.md) · [Мини-план](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-mini-plan) · [История разработки и контрольные точки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Испытания](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results).
+**Задачи 3, 4.1, серверная 4.2, ФТ-16 и A1–A5 приняты в проверенном объёме.** Подготовка 4.3 продолжена кандидатом 5230ec5/v22. [GC, Hosted v2, старые очереди и процедура перехода](archive/2026-W49/SYNC_UI_43_CUTOVER.md) · [Мини-план](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-mini-plan) · [История разработки и контрольные точки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Испытания](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results).
 
 ## Ветка и среды
 
 | Контур | Подтверждённое состояние |
 |---|---|
-| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), рабочий HEAD [527c5c3](https://github.com/MusicMeasurer/shopping-app/commit/527c5c3638be0a314fc7714407ae4b07ff9444dc) (GC guard и v2 Hosted). Перед новой задачей сверить HEAD. |
+| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), рабочий HEAD [5230ec5](https://github.com/MusicMeasurer/shopping-app/commit/5230ec5638be0a314fc7714407ae4b07ff9444dc) (GC guard и v2 Hosted). Перед новой задачей сверить HEAD. |
 | Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), контрольная сборка **49242d5**, migration-lab **052 (legacy, закрытая)**, IndexedDB **v21**. [Pages 46331169091](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46331169091) build/deploy success; [revision.txt](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=49242d5) 30.11 прямой HTTP подтвердил 49242d546006c4a1c00fb68e887aca772519d50c, ревизию установленной PWA сверять на iPhone. [ФТ-16 и связанная приёмка](08_IPHONE_ACCEPTANCE.md#ft-16-sync-workspace). |
 | Production | [Основная PWA](https://musicmeasurer.github.io/shopping-app/), исходники в main, БД **shoppingapp-security-lab**. Последнее зафиксированное изменение БД по инциденту A — 20261127223717, восстановлена видимость tombstones. Работоспособность восстановлена по сообщению пользователя. Повторный сбой и сценарии проверки открыты. Релиз и изменение рабочей БД требуют отдельного поручения. [Инцидент и остаток](archive/2026-W48/INCIDENTS.md#log-320-h3) · [инструкция 5](04_WORK_INSTRUCTIONS.md#инструкция-5--подготовка-выпуска). |
 
