@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3, 4.1, серверная 4.2 и ФТ-16 приняты. 048 установлена закрытой; Hosted attempt 2 выполняется. 4.3: сложный unknown/expired — Work, UX согласован. [Детали](archive/2026-W49/DEVELOPMENT.md#closed-048-install).
+3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX 478eb38, CI/Hosted открыты; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-close-workspace).
 
 ## 30.11 · Массовое удаление A на iPhone
 
