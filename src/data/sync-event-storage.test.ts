@@ -260,13 +260,13 @@ it('keeps a presented deletion during an incomplete feed after restart and accep
   const reopened = createStorage(db)
   try {
     const filler = Array.from({ length: 200 }, (_, i) => ({ event_position: String(12 + i),
-      entity: 'list', entity_id: c, list_id: c, deleted: false, snapshot: list(c) }))
+      entity: 'list', entity_id: c, list_id: c, deleted: false, snapshot: list(c, '2026-11-24T13:00:00Z') }))
     rpc.mockResolvedValueOnce(page(212, filler)).mockRejectedValueOnce(new Error('Interrupted page'))
     await expect(pullSemanticAccountFeed(api, reopened, account, active)).rejects.toThrow('Interrupted page')
     expect(await reopened.acknowledgeAccountSyncNotice(account, key)).toEqual({ kind: 'wait' })
     expect(noticeKey((await reopened.readAccountSemanticState(account))!.presented!)).toBe(key)
     rpc.mockResolvedValueOnce(page(212, [{ event_position: '212', entity: 'list', entity_id: c,
-      list_id: c, deleted: false, snapshot: list(c) }]))
+      list_id: c, deleted: false, snapshot: list(c, '2026-11-24T13:00:00Z') }]))
     await pullSemanticAccountFeed(api, reopened, account, active)
     expect(await reopened.acknowledgeAccountSyncNotice(account, key)).toEqual({ kind: 'navigate', nextListId: c, resetViewport: true })
     expect(await reopened.acknowledgeAccountSyncNotice(account, key)).toEqual({ kind: 'ignored' })
