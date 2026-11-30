@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { UI_TIMEOUT, LOCAL_SAVE_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice, expectCloudProfile, expectLocalProfile } from './auth-test-phases'
 import { test, expect, type Page } from '@playwright/test'
@@ -26,11 +27,7 @@ async function logout(page: Page) {
   await expectLocalProfile(page)
 }
 async function createList(page: Page, name: string) {
-  await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Создать список' })
-  await dialog.getByLabel('Название списка', { exact: true }).fill(name)
-  await dialog.getByRole('button', { name: 'Создать', exact: true }).click()
-  await expect(dialog).toBeHidden({ timeout: (await page.locator('.profile-menu-trigger').getAttribute('data-profile-mode')) === 'cloud' ? SERVER_WRITE_TIMEOUT : LOCAL_SAVE_TIMEOUT })
+  await createNamedList(page, name)
   await page.getByRole('button', { name, exact: true }).click()
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
 }

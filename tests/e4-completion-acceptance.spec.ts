@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { test, expect } from '@playwright/test'
 
 test('browser E4: cancelled completion leaves items unchanged, permanent list persists with archive after reload', async ({ page }) => {
@@ -37,10 +38,7 @@ test('browser E4: cancelled completion leaves items unchanged, permanent list pe
 
 test('browser E4: oneoff completion disappears from active lists but survives in archive after reload', async ({ page }) => {
   await page.goto('/shopping-app/')
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('dialog').getByLabel('Название списка').fill('Разовая проверка')
-  await page.getByRole('dialog').getByLabel('Тип списка').selectOption('oneoff')
-  await page.getByRole('dialog').getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Разовая проверка', 'oneoff')
   await expect(page.getByRole('dialog', { name: 'Создать список' })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Разовая проверка' })).toBeVisible()
   await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Сыр')
@@ -63,12 +61,7 @@ for (const kind of ['permanent', 'oneoff'] as const) {
   test(`partial archive keeps the ${kind} list and unmarked purchases after reload`, async ({ page }) => {
     test.setTimeout(90000)
     await page.goto('/shopping-app/')
-    await page.getByRole('button', { name: 'Новый список' }).click()
-    const create = page.getByRole('dialog', { name: 'Создать список' })
-    await create.getByLabel('Название списка').fill('Проверка покупок')
-    await create.getByLabel('Тип списка').selectOption(kind)
-    await create.getByRole('button', { name: 'Создать', exact: true }).click()
-    await expect(create).toBeHidden()
+    await createNamedList(page, 'Проверка покупок', kind)
     await expect(page.getByRole('heading', { name: 'Проверка покупок', exact: true })).toBeVisible()
     const input = page.getByLabel('Что нужно купить? (можно несколько строк)', { exact: true })
     await input.fill('Сыр\nМолоко')

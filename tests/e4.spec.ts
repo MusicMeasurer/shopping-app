@@ -1,11 +1,9 @@
+import { createNamedList, createDefaultList } from './quick-create-list'
 import { checkStandardCardLabels } from './card-label-layout'
 import { test, expect } from '@playwright/test'
 test('E4: completing a oneoff list archives edited quantities and removes the list', async ({ page }) => {
   await page.goto('/shopping-app/')
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('dialog').getByLabel('Название списка').fill('Для поездки')
-  await page.getByRole('dialog').getByLabel('Тип списка').selectOption('oneoff')
-  await page.getByRole('dialog').getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Для поездки', 'oneoff')
   await expect(page.getByRole('heading', { name: 'Для поездки', exact: true })).toBeVisible()
   await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Вода\nХлеб')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
@@ -44,10 +42,7 @@ test('E4: explicit quantities survive reload; ambiguous names remain intact', as
 
 test('E4: list type changes both ways, preserves items, persists and controls completion', async ({ page }) => {
   await page.goto('/shopping-app/')
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('dialog').getByLabel('Название списка').fill('Для ремонта')
-  await page.getByRole('dialog').getByLabel('Тип списка', { exact: true }).selectOption('oneoff')
-  await page.getByRole('dialog').getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Для ремонта', 'oneoff')
   await expect(page.getByRole('heading', { name: 'Для ремонта', exact: true })).toBeVisible()
   await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Краска 2 л')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
@@ -171,20 +166,29 @@ test('E4: card density setting persists and leaves list data unchanged', async (
   await expect(tile.locator('.list-name')).toHaveCSS('font-size', '24px')
 })
 
-test('E4: new-list tile opens a reversible creation dialog', async ({ page }) => {
+test('E4: one tap creates exactly one active permanent list and reuses the first free name', async ({ page }) => {
   await page.goto('/shopping-app/')
   await expect(page.locator('.list-create-control')).toHaveCount(1)
-  const active = page.locator('.list-select[aria-pressed="true"]')
-  await expect(active).toHaveCount(1)
-  const before = await active.locator('..').getAttribute('data-list-id')
-  expect(before).toBeTruthy()
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await expect(page.getByRole('dialog', { name: 'Создать список' })).toBeVisible()
-  await expect(page.getByRole('dialog').getByRole('button', { name: 'Создать' })).toBeDisabled()
-  await page.getByRole('dialog').getByRole('button', { name: 'Отмена' }).click()
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(active.locator('..')).toHaveAttribute('data-list-id', before!)
+  await expect(page.locator('.list-select')).toHaveCount(2)
+  const originalIcons = await page.locator('.list-symbol').allTextContents()
+  expect(await createDefaultList(page)).toBe('Список')
+  await expect(page.locator('.list-select')).toHaveCount(3)
+  const firstIcon = await page.locator('.list-tile').filter({ has: page.getByRole('button', { name: 'Список', exact: true }) }).locator('.list-symbol').textContent()
+  expect(originalIcons).not.toContain(firstIcon)
+  expect(await createDefaultList(page)).toBe('Список (2)')
+  await expect(page.locator('.list-select')).toHaveCount(4)
+  await page.getByRole('button', { name: 'Переименовать список', exact: true }).click()
+  const rename = page.getByRole('dialog', { name: 'Переименовать список' })
+  await rename.getByLabel('Название списка').fill('Список (3)')
+  await rename.getByRole('button', { name: 'Сохранить' }).click()
+  await expect(rename).toHaveCount(0)
+  expect(await createDefaultList(page)).toBe('Список (2)')
+  await expect(page.locator('.list-select')).toHaveCount(5)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Список (2)', exact: true })).toBeVisible()
+  await expect(page.locator('.list-select')).toHaveCount(5)
 })
+
 test('E4: archive navigation hides the card rail and returns to the main lists', async ({ page }) => {
   await page.goto('/shopping-app/')
   await expect(page.locator('nav.lists-grid')).toBeVisible()
@@ -247,10 +251,7 @@ test('E4: large cards scroll beyond four lists, reveal new cards and move the se
   const rail = page.getByRole('navigation', { name: 'Списки покупок' })
   const names = ['Ремонт', 'Дача', 'Поездка', 'Праздник']
   for (const name of names) {
-    await rail.getByRole('button', { name: 'Новый список', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: 'Создать список' })
-    await dialog.getByLabel('Название списка').fill(name)
-    await dialog.getByRole('button', { name: 'Создать', exact: true }).click()
+    await createNamedList(page, name)
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
   }
   const cards = rail.locator('.list-select')
@@ -321,9 +322,7 @@ test('E4 acceptance: editing preserves purchase state and optional fields can be
 
 test('E4 acceptance: deleting active list preserves its completed archive history', async ({ page }) => {
   await page.goto('/shopping-app/')
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('dialog').getByLabel('Название списка').fill('Список для удаления')
-  await page.getByRole('dialog').getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Список для удаления')
   await expect(page.getByRole('heading', { name: 'Список для удаления', exact: true })).toBeVisible()
   await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Кофе 2 уп')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
@@ -358,9 +357,7 @@ test('E4 acceptance: deleting active list preserves its completed archive histor
 test('E4: local deletion warns only when purchases are marked', async ({ page }) => {
   await page.goto('/shopping-app/')
   const create = async (name: string) => {
-    await page.getByRole('button', { name: 'Новый список' }).click()
-    await page.getByRole('dialog').getByLabel('Название списка').fill(name)
-    await page.getByRole('dialog').getByRole('button', { name: 'Создать', exact: true }).click()
+    await createNamedList(page, name)
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
   }
   const remove = async () => {
@@ -480,11 +477,7 @@ test('E4: an inactive card menu renames only its own list and header actions sta
 test('E4: list symbol is chosen at creation and saved from all edit entry points', async ({ page }) => {
   await page.goto('/shopping-app/')
   const select = (label: string) => page.getByRole('dialog').getByRole('button', { name: label, exact: true })
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await expect(select('Корзина')).toHaveAttribute('aria-pressed', 'true')
-  await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill('Уход')
-  await select('Флакон').click()
-  await select('Создать').click()
+  await createNamedList(page, 'Уход', 'permanent', 'Флакон')
 
   const symbol = page.locator('.list-tile').filter({ has: page.getByRole('button', { name: 'Уход', exact: true }) }).locator('.list-symbol')
   await expect(symbol).toHaveText('🧴')
@@ -638,9 +631,7 @@ test('E4: hides adding items until a list exists and offers piece and pack units
   await expect(page.getByPlaceholder('Добавьте покупку')).toHaveCount(0)
   await page.reload()
   await expect(page.getByText('Чтобы добавить товары, создайте список.')).toBeVisible()
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('dialog').getByLabel('Название списка').fill('Приёмка')
-  await page.getByRole('dialog').getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Приёмка')
   await page.getByPlaceholder('Добавьте покупку').fill('Чай 2 шт.')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
   await expect(page.getByRole('checkbox', { name: 'Чай · 2 шт.' })).toBeVisible()
@@ -761,12 +752,8 @@ test('E4: the standard rail scrolls and each local profile keeps its own card st
   await page.getByRole('radio', { name: 'Стандартный (горизонтальная лента)', exact: true }).check()
   await page.getByRole('dialog', { name: 'Настройки приложения' }).getByRole('button', { name: 'Сохранить' }).click()
   await expect(rail).toHaveClass(/standard.*list-rail/)
-  const add = rail.getByRole('button', { name: 'Новый список', exact: true })
   for (const name of ['Третья карточка', 'Четвёртая карточка', 'Пятая карточка']) {
-    await add.click()
-    const dialog = page.getByRole('dialog', { name: 'Создать список' })
-    await dialog.getByLabel('Название списка', { exact: true }).fill(name)
-    await dialog.getByRole('button', { name: 'Создать', exact: true }).click()
+    await createNamedList(page, name)
     await expect(rail.getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', 'true')
   }
   await expect.poll(() => rail.evaluate(element => element.scrollWidth - element.clientWidth)).toBeGreaterThan(0)
@@ -862,11 +849,7 @@ test('creates a list and queues and cancels completion in a signed-out account c
     } finally { db.close() }
   })
   await page.reload()
-  await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-  const create = page.getByRole('dialog', { name: 'Создать список' })
-  await create.getByLabel('Название списка').fill('На выходные')
-  await create.getByLabel('Тип списка').selectOption('oneoff')
-  await create.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'На выходные', 'oneoff')
   await expect(page.getByRole('heading', { name: 'На выходные', exact: true })).toBeVisible()
   await page.getByLabel('Что нужно купить?', { exact: false }).fill('Чай')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
@@ -987,7 +970,10 @@ test('touch and dialog autofocus avoid focus rings while keyboard focus remains 
   await page.goto('/shopping-app/')
   const create = page.getByRole('button', { name: 'Новый список', exact: true })
   await create.tap()
-  const dialog = page.getByRole('dialog', { name: 'Создать список' })
+  await expect(page.getByRole('heading', { name: 'Список', exact: true })).toBeVisible()
+  const pencil = page.getByRole('button', { name: 'Переименовать список', exact: true })
+  await pencil.tap()
+  const dialog = page.getByRole('dialog', { name: 'Переименовать список' })
   const cancel = dialog.getByRole('button', { name: 'Отмена', exact: true })
   await cancel.focus()
   await expect(cancel).toHaveCSS('outline-style', 'none')

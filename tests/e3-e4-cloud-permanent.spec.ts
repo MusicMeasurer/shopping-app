@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { UI_TIMEOUT, SERVER_WRITE_TIMEOUT, REMOTE_UPDATE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice } from './auth-test-phases'
 import { test, expect } from '@playwright/test'
@@ -318,16 +319,10 @@ test('account E3/E4: permanent list archives all or marked purchases and skips a
 
   tracePhase('renaming, changing type and reordering cloud list')
   const otherList = 'E4_ORDER_' + crypto.randomUUID()
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(otherList)
-  await page.getByRole('button', { name: 'Создать', exact: true }).click()
-  const newList = page.getByRole('dialog', { name: 'Создать список' })
-  await page.getByRole('button', { name: otherList, exact: true }).waitFor()
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await newList.getByLabel('Название списка').fill(' ' + otherList.toLowerCase() + ' ')
-  await newList.getByRole('button', { name: 'Создать', exact: true }).click()
-  await expect(newList.getByRole('alert')).toHaveText('Список с таким названием уже существует.')
-  await newList.getByRole('button', { name: 'Отмена' }).click()
+  await createNamedList(page, otherList)
+  // Real server name guard (the old creation dialog no longer accepts a name).
+  const duplicate = await client.rpc('create_e4_list', { p_operation: crypto.randomUUID(), p_name: ' ' + otherList.toLowerCase() + ' ', p_kind: 'permanent' })
+  expect(duplicate.error?.code).toBe('23505')
   await expect(page.getByRole('button', { name: otherList, exact: true })).toHaveCount(1)
   const renamed = name + '_RENAMED'
   const metadata = page.getByRole('region', { name: 'Проверенные метаданные облачных списков' })
@@ -415,9 +410,7 @@ test('account E3/E4: permanent list archives all or marked purchases and skips a
 
   tracePhase('deleting a cloud list without marked purchases')
   const unmarkedListName = 'E4_UNMARKED_LIST_' + crypto.randomUUID()
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(unmarkedListName)
-  await page.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, unmarkedListName)
   await page.getByRole('button', { name: unmarkedListName, exact: true }).click()
   const uncheckedName = 'E4_UNCHECKED_' + crypto.randomUUID()
   await page.getByLabel('Что нужно купить?').fill(uncheckedName)

@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { AUTH_TIMEOUT, UI_TIMEOUT } from './test-timeouts'
 import { expect, test, type Page } from '@playwright/test'
 
@@ -570,10 +571,7 @@ test('reopens a signed-out linked account on the first restart after offline loc
   // Edit the linked local copy, reload Safari once, then sign in immediately.
   // Before this fix the server could accept credentials while the local
   // controller remained in guest state until a second page restart.
-  await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-  const create = page.getByRole('dialog', { name: 'Создать список' })
-  await create.getByLabel('Название списка').fill('Локальный список после выхода')
-  await create.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Локальный список после выхода')
   await expect(page.getByRole('heading', { name: 'Локальный список после выхода', exact: true })).toBeVisible()
   await page.getByLabel('Что нужно купить?', { exact: false }).fill('Сохранить локально после выхода')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
@@ -880,10 +878,7 @@ test('linked local edits survive a delayed successful password response and retr
   await profile.click()
   await page.getByRole('button', { name: 'Выйти', exact: true }).click()
   await expect(profile).toHaveAttribute('data-profile-mode', 'linked')
-  await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-  const create = page.getByRole('dialog', { name: 'Создать список' })
-  await create.getByLabel('Название списка').fill('Локальные изменения')
-  await create.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Локальные изменения')
   await page.getByLabel('Что нужно купить?', { exact: false }).fill('Сохранить после тайм-аута')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
   const localItem = page.getByRole('checkbox', { name: 'Сохранить после тайм-аута' })

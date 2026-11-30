@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { UI_TIMEOUT, LOCAL_SAVE_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice, expectCloudProfile, expectLocalProfile } from './auth-test-phases'
@@ -63,9 +64,7 @@ test('real A → B → A isolates local purchases and preserves original guest a
   async function selectAccountList(name: string, create = false) {
     if (!integrated) return
     if (create) {
-      await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-      await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(name)
-      await page.getByRole('button', { name: 'Создать', exact: true }).click()
+      await createNamedList(page, name)
     }
     await selectListCard(page,name)
   }
@@ -128,13 +127,15 @@ test('real A → B → A isolates local purchases and preserves original guest a
   await page.reload()
   await expect(page.locator('nav.lists-grid')).toHaveClass(/standard/)
   await expect(page.locator('main.shopping-e4')).toHaveClass(/content-standard/)
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  const newListDialog = page.getByRole('dialog', { name: integrated ? 'Создать список' : 'Новый список' })
-  await expect(newListDialog).toBeVisible()
-  await newListDialog.getByLabel('Название списка', { exact: true }).fill(guestList)
-  await newListDialog.getByLabel('Тип списка', { exact: true }).selectOption('permanent')
-  if (integrated) await newListDialog.getByRole('button', { name: 'Инструменты', exact: true }).click()
-  await newListDialog.getByRole('button', { name: 'Создать', exact: true }).click()
+  if (integrated) await createNamedList(page, guestList, 'permanent', 'Инструменты')
+  else {
+    await page.getByRole('button', { name: 'Новый список' }).click()
+    const newListDialog = page.getByRole('dialog', { name: 'Новый список' })
+    await expect(newListDialog).toBeVisible()
+    await newListDialog.getByLabel('Название списка', { exact: true }).fill(guestList)
+    await newListDialog.getByLabel('Тип списка', { exact: true }).selectOption('permanent')
+    await newListDialog.getByRole('button', { name: 'Создать', exact: true }).click()
+  }
   await expect(page.getByRole('button', { name: guestList, exact: true })).toBeVisible()
   await page.getByRole('button', { name: integrated ? guestList : 'Продукты', exact: true }).click()
   if (integrated) {
@@ -381,11 +382,7 @@ test('E4: a list created and completed after sign-out is archived on re-entry', 
   await page.goto('/shopping-app/')
   await signIn(page, 1)
   await signOut(page)
-  await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-  const create = page.getByRole('dialog', { name: 'Создать список' })
-  await create.getByLabel('Название списка').fill(name)
-  await create.getByLabel('Тип списка').selectOption('oneoff')
-  await create.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, name, 'oneoff')
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
   await add(page, item)
   await page.getByRole('button', { name: 'Завершить список', exact: true }).click()
@@ -418,10 +415,7 @@ test('E4: signed-out cloud copy merges locally across restart and confirms once 
   await page.goto('/shopping-app/')
   await signIn(page, 1)
   for (const [name, item] of [[source, first], [target, second]]) {
-    await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-    const create = page.getByRole('dialog', { name: 'Создать список' })
-    await create.getByLabel('Название списка').fill(name)
-    await create.getByRole('button', { name: 'Создать', exact: true }).click()
+    await createNamedList(page, name)
     await card(name).click()
     await add(page, item)
     await expect(page.locator('.profile-menu-trigger')).toContainText('Синхронизировано', { timeout: SERVER_WRITE_TIMEOUT })

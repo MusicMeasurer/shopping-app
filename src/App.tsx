@@ -11,7 +11,7 @@ import { ListActionNotice, type ListActionMessage } from './ListActionNotice'
 import { duplicatedItems, itemNameKey, type ItemNameDecision } from './domain/item-names'
 import { ItemNameConflictDialog } from './ItemNameConflictDialog'
 import type { ItemDeletionConflict } from './data/item-conflict'
-import { defaultListSymbol, ListSymbolPicker } from './ListSymbolPicker'
+import { automaticListDefaults, defaultListSymbol, ListSymbolPicker } from './ListSymbolPicker'
 import { ListIndicators, listKindLabels, type ListKind, type CloudStatus } from './ListIndicators'
 import { version } from '../package.json'
 import { ListHeading } from './ListHeading'
@@ -475,8 +475,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [localNotice, setLocalNotice] = useState<ListActionMessage>()
   const notice = accountId === null ? localNotice : completionNotice
   const [listError, setListError] = useState<string | null>(null)
-  const [newListName, setNewListName] = useState('')
-  const [newListSymbol, setNewListSymbol] = useState(defaultListSymbol)
   const [editListSymbol, setEditListSymbol] = useState(defaultListSymbol)
   const [symbolOnly, setSymbolOnly] = useState(false)
   const [savingList, setSavingList] = useState(false)
@@ -492,8 +490,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     return () => { cancelled = true }
   }, [storage, accountId, cloudBoundLists])
   const [creatingList, setCreatingList] = useState(false)
-  const [newListDialog, setNewListDialog] = useState(false)
-  const [newListKind, setNewListKind] = useState<'permanent' | 'oneoff'>('permanent')
+  const creatingNewList = useRef(false)
+  const editingDraftOperation = useRef<string | undefined>(undefined)
   const [changingList, setChangingList] = useState(false)
   const [archives, setArchives] = useState<ArchivedListRecord[]>([])
   const [showArchive, setShowArchive] = useState(() => { try { return accountId !== null && localStorage.getItem(workspaceKey + ':archive') === 'true' } catch { return false } })
@@ -606,34 +604,49 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     } finally { setCreatingList(false) }
   }
 
-  async function submitNewList(event: FormEvent) {
-    if (accountId === null) return createLocalList(event)
-    event.preventDefault()
-    if (localCopy && accountId) {
-      if (creatingList) return
-      setCreatingList(true)
-      try {
+  async function createNewList() {
+    if (creatingNewList.current || creatingList || cloudListBusy ||
+        (accountId === null ? localLists === null : !draftsRead || (!localCopy && !onCreateCloudList))) return
+    creatingNewList.current = true
+    setCreatingList(true)
+    setListError(null)
+    try {
+      // Include known lists hidden by pending operations. Keep existing
+      // persistence and conflict handling; do not retry with another name.
+      const existing = accountId === null ? localLists! : [
+        ...accountCloudLists.map(row => ({ ...row, symbol: accountSymbols[row.id] ?? defaultListSymbol })),
+        ...drafts,
+      ]
+      const defaults = automaticListDefaults(existing)
+      if (accountId === null) {
+        const list: ShoppingListRecord = { id: crypto.randomUUID(), ...defaults, createdAt: Date.now(),
+          position: localLists!.reduce((last, row) => Math.max(last, row.position ?? row.createdAt), -1) + 1 }
+        if (guestProfileId) await storage.saveProfileList(guestProfileId, list)
+        else await storage.saveList(list)
+        setLocalLists(previous => previous ? [...previous, list] : [list])
+        selectExplicitList(list.id)
+        setRevealCard({ id: list.id })
+      } else if (localCopy) {
         const id = crypto.randomUUID()
-        await storage.saveAccountDraftList(accountId, { id, name: newListName, kind: newListKind, symbol: newListSymbol, createdAt: Date.now() })
-        const updated = await storage.readAccountDraftLists(accountId)
-        setDrafts(updated)
+        await storage.saveAccountDraftList(accountId, { id, ...defaults, createdAt: Date.now() })
+        setDrafts(await storage.readAccountDraftLists(accountId))
         selectExplicitList(id)
         setRevealCard({ id })
-        setListError(null)
-        setNewListDialog(false)
         refreshDrafts()
-      } catch (error) {
-        setListError(error instanceof Error ? error.message : 'Не удалось сохранить список.')
-      } finally { setCreatingList(false) }
-      return
+      } else {
+        const id = await onCreateCloudList?.(defaults.name, defaults.kind, defaults.symbol)
+        if (!id) return
+        selectExplicitList(id)
+        setRevealCard({ id })
+      }
+      setName(''); setItemNotice(''); setItemInputError('')
+      setMenuTarget(null)
+    } catch (error) {
+      setListError(error instanceof Error ? error.message : 'Не удалось создать список.')
+    } finally {
+      creatingNewList.current = false
+      setCreatingList(false)
     }
-    const id = await onCreateCloudList?.(newListName, newListKind, newListSymbol)
-    if (!id) return
-    // The callback returns the verified, bound list ID only after success.
-    // Background list refreshes must not independently change the selection.
-    selectExplicitList(id)
-    setNewListDialog(false)
-    setRevealCard({ id })
   }
 
   async function completeLocalList(id: ListId, mode: Exclude<CompletionMode, 'delete_list'>, confirmedItemIds?: readonly string[]) {
@@ -692,7 +705,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   function startSwipe(event:ReactTouchEvent<HTMLElement>){
     const target=event.target as HTMLElement
-    if((accountId!==null&&!cloudArchive)||event.touches.length!==1||target.closest('.list-rail,input,textarea,select,[role="dialog"],.list-menu,.menu-anchor,.settings-panel,.dialog-backdrop')||menuTarget||settingsOpen||newListDialog||renaming||editingId){swipe.current=null;return}
+    if((accountId!==null&&!cloudArchive)||event.touches.length!==1||target.closest('.list-rail,input,textarea,select,[role="dialog"],.list-menu,.menu-anchor,.settings-panel,.dialog-backdrop')||menuTarget||settingsOpen||renaming||editingId){swipe.current=null;return}
     swipe.current={x:event.touches[0].clientX,y:event.touches[0].clientY}
   }
   function endSwipe(event:ReactTouchEvent<HTMLElement>){
@@ -817,25 +830,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       setActive(current => applyListFallback(current, active, next))
     }
   }, [visibleLists, active, accountId, localLists, semanticEnabled, activeHiddenByIntent, semanticLoaded, semanticNavigation, semanticState, cloudBoundLists, cloudStatus])
-  async function createLocalList(event: FormEvent) {
-    event.preventDefault()
-    if (accountId !== null || !localLists || creatingList) return
-    const trimmed = newListName.trim()
-    if (!trimmed || trimmed.length > 120) { setListError('Введите название списка от 1 до 120 символов.'); return }
-    const list: ShoppingListRecord = { id: crypto.randomUUID(), name: trimmed, symbol: newListSymbol, kind: newListKind, createdAt: Date.now(), position: localLists.reduce((last, row) => Math.max(last, row.position ?? row.createdAt), -1) + 1 }
-    setCreatingList(true)
-    try {
-      if (guestProfileId) await storage.saveProfileList(guestProfileId, list)
-      else await storage.saveList(list)
-      setLocalLists(previous => previous ? [...previous, list] : [list])
-      selectExplicitList(list.id)
-      setRevealCard({ id: list.id })
-      setNewListName('')
-      setNewListDialog(false)
-      setListError(null)
-    } catch (error) { setListError(error instanceof Error ? error.message : 'Не удалось создать список') }
-    finally { setCreatingList(false) }
-  }
   const [name, setName] = useState('')
   const [itemNotice, setItemNotice] = useState('')
   const [itemInputError, setItemInputError] = useState('')
@@ -917,6 +911,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const canEditList = accountId === null || !!onChangeCloudList
   const operations = localCopy ? [] : listOperations
   const isDraft = (id: ListId) => drafts.some(draft => draft.id === id)
+  const canEditMetadata = (id: ListId) => isDraft(id) ? localCopy && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict) : canEditList
   const canWriteItems = (id: ListId) => accountId === null || !!cloudBoundLists[id] || isDraft(id)
   const listActionsBusy = changingList || cloudListBusy
   const listMutationBusy = shopping.loading || shopping.busy || listActionsBusy || creatingList
@@ -1241,10 +1236,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     }
     setActive(target ?? '')
     setName(''); setItemNotice(''); setItemInputError('')
-    if (target === null) {
-      setNewListName(''); setNewListKind('permanent'); setNewListSymbol(defaultListSymbol)
-      setNewListDialog(true)
-    }
+    // Never auto-create a list after remote deletion of the last one.
     setSemanticNavigation(undefined)
   }, [semanticNavigation, semanticLoaded, semanticPending, semanticPresented, semanticState, cloudBoundLists, contextLists])
   useLayoutEffect(() => {
@@ -1263,10 +1255,18 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const menuList = menuTarget && visibleLists.find(row => row.id === menuTarget.id)
   const renameList = renaming && visibleLists.find(row => row.id === renaming)
   async function selectListKind(id: ListId, kind: ListKind) {
-    if (typeSaving || !canEditList || listActionsBusy || listLocked(id)) return
+    if (typeSaving || !canEditMetadata(id) || listActionsBusy || listLocked(id)) return
     setTypeSaving(true)
     try {
-      if (await changeList('kind', id, kind)) {
+      const draft = drafts.find(row => row.id === id)
+      let changed: boolean
+      if (accountId && draft) {
+        await storage.editUnsentAccountDraft(accountId, id, draft.operationId, { kind })
+        setDrafts(await storage.readAccountDraftLists(accountId))
+        refreshDrafts()
+        changed = true
+      } else changed = await changeList('kind', id, kind)
+      if (changed) {
         setListError(null)
         setMenuTarget(current => current?.id === id ? null : current)
       }
@@ -1285,6 +1285,11 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       const name = symbolOnly ? renameList.name : renameName.trim()
       if (accountId === null) {
         if (!await updateLocalList('rename', renameList.id, symbolOnly ? null : name, editListSymbol)) return
+      } else if (editingDraftOperation.current !== undefined) {
+        await storage.editUnsentAccountDraft(accountId, renameList.id, editingDraftOperation.current,
+          { ...(symbolOnly ? {} : { name }), symbol: editListSymbol })
+        setDrafts(await storage.readAccountDraftLists(accountId))
+        refreshDrafts()
       } else {
         const savingSymbol = editListSymbol !== renameList.symbol
         const remoteId = cloudBoundLists[renameList.id]
@@ -1304,6 +1309,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   function openRename(row: (typeof visibleLists)[number], onlySymbol = false) {
     setListError(null)
+    editingDraftOperation.current = drafts.find(draft => draft.id === row.id)?.operationId
     setSymbolOnly(onlySymbol)
     setEditListSymbol(row.symbol)
     setRenameName(row.name)
@@ -1324,8 +1330,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     setMenuTarget(menuTarget?.id === id && menuTarget.source === source ? null : { id, source })
   }
   const createListTile = <button type="button" className="create-list-tile" aria-label="Новый список"
-    disabled={accountId !== null && !localCopy && !onCreateCloudList}
-    onClick={() => { setNewListName(''); setNewListKind('permanent'); setNewListSymbol(defaultListSymbol); setNewListDialog(true) }}>
+    disabled={creatingList || cloudListBusy || (accountId === null ? localLists === null : !draftsRead || (!localCopy && !onCreateCloudList))}
+    onClick={() => void createNewList()}>
     <span className="create-plus" aria-hidden="true">+</span><span className="list-name">Новый список</span>
   </button>
   function listIndicator(row: (typeof visibleLists)[number]) {
@@ -1371,7 +1377,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     }
   }
   return <WorkspaceViewport scope={JSON.stringify([workspaceKey, active, showArchive, sort, cardSize, contentSize])}
-    overlay={JSON.stringify([editingId, renaming, newListDialog, settingsOpen, mergeSourceId, deleteListId,
+    overlay={JSON.stringify([editingId, renaming, settingsOpen, mergeSourceId, deleteListId,
       completionListId, !!purchaseArchive, nameConflict, !!syncEntry])}
     layoutKey={JSON.stringify([refreshRevision, draftRevision, cloudStatus, visibleLists.map(row => [row.id, row.name, row.kind, row.symbol]),
       rows.map(row => [row.id, row.name, row.quantity, row.unit, row.purchased]), listConflicts.map(row => [row.operationId, row.item.name]),
@@ -1492,13 +1498,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           Завершить список
         </button>
       </div> :       <div className="list-menu" role="menu" aria-label="Действия со списком" style={{ ...menuPosition, maxHeight: `calc(100dvh - ${menuPosition.top + 8}px)` }}>
-        <button disabled={!canEditList || isDraft(menuList.id) || listActionsBusy || listLocked(menuList.id)} role="menuitem" onClick={() => openRename(menuList)}>✎ Переименовать</button>
-        <button disabled={!canEditList || isDraft(menuList.id) || listActionsBusy || listLocked(menuList.id)} role="menuitem"
+        <button disabled={!canEditMetadata(menuList.id) || listActionsBusy || listLocked(menuList.id)} role="menuitem" onClick={() => openRename(menuList)}>✎ Переименовать</button>
+        <button disabled={!canEditMetadata(menuList.id) || listActionsBusy || listLocked(menuList.id)} role="menuitem"
           onClick={() => openRename(menuList, true)}>Изменить пиктограмму</button>
         <div className="list-kind-menu-label" id="list-kind-menu-label">Изменить тип списка</div>
         <div className="list-kind-options" role="group" aria-labelledby="list-kind-menu-label">
           {(['oneoff', 'permanent'] as const).map(kind => <button key={kind} type="button" role="menuitemradio"
-            aria-checked={menuList.kind === kind} disabled={typeSaving || !canEditList || isDraft(menuList.id) || listActionsBusy || listLocked(menuList.id)}
+            aria-checked={menuList.kind === kind} disabled={typeSaving || !canEditMetadata(menuList.id) || listActionsBusy || listLocked(menuList.id)}
             onClick={() => {
               if (menuList.kind === kind) setMenuTarget(null)
               else void selectListKind(menuList.id, kind)
@@ -1549,22 +1555,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         setRevealCard({ id })
         setLocalNotice({ text: 'Списки объединены.', at: Date.now() })
       }}/>}
-    {newListDialog && <WorkspaceDialog label="Создать список" className="create-dialog"
-      onDismiss={() => { if (!creatingList && !cloudListBusy) setNewListDialog(false) }}>
-        <div className="account-dialog-heading"><h2 id="new-list-title">Создать список</h2><button type="button" aria-label="Закрыть создание списка" disabled={creatingList || cloudListBusy} onClick={() => setNewListDialog(false)}>×</button></div>
-        <form onSubmit={event => void submitNewList(event)}>
-          <label htmlFor="new-list-name">Название списка</label>
-          <input id="new-list-name" value={newListName} onChange={event => setNewListName(event.target.value)} maxLength={120} required disabled={creatingList || cloudListBusy || (accountId === null && localLists === null)}/>
-          <label htmlFor="new-list-kind">Тип списка</label>
-          <select id="new-list-kind" value={newListKind} onChange={event => setNewListKind(event.target.value as 'permanent' | 'oneoff')}>
-            <option value="permanent">Постоянный</option><option value="oneoff">Разовый</option>
-          </select>
-          <ListSymbolPicker value={newListSymbol} onChange={setNewListSymbol} disabled={creatingList || cloudListBusy}/>
-          <button disabled={creatingList || cloudListBusy || (accountId === null && localLists === null) || !newListName.trim()}>Создать</button>
-          <button type="button" disabled={creatingList || cloudListBusy} onClick={() => setNewListDialog(false)}>Отмена</button>
-          {(cloudListError || (localCopy && listError)) && <p role="alert">{cloudListError || listError}</p>}
-        </form>
-    </WorkspaceDialog>}
     {renameList && canEditList && <WorkspaceDialog
       label={symbolOnly ? 'Изменить пиктограмму' : 'Переименовать список'} className="create-dialog"
       onDismiss={() => { if (!savingList) setRenaming(null) }}>
@@ -1586,10 +1576,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         {(listError || (!symbolOnly && cloudListError)) && <p role="alert">{listError || cloudListError}</p>}
       </form>
     </WorkspaceDialog>}
-    {cloudListError && !newListDialog && !renaming && <p role="alert">{cloudListError}</p>}
+    {cloudListError && !renaming && <p role="alert">{cloudListError}</p>}
     {notice && <ListActionNotice key={notice.at} message={notice} />}
     {completionError && <p role="alert" className="error">{completionError}</p>}
-    {listError && !renaming && !draftRename && !(newListDialog && localCopy) && <p role="alert" className="error">{listError}</p>}
+    {listError && !renaming && !draftRename && <p role="alert" className="error">{listError}</p>}
     {!showArchive && localCopy && queuedMerges.some(row => row.target.localListId === active) &&
       <p role="status">Объединение будет отправлено при синхронизации аккаунта.</p>}
     {showArchive && accountId !== null && cloudArchive ? cloudArchive : showArchive && accountId === null ? <PurchaseHistory snapshots={archives} /> : visibleLists.length === 0 || (semanticEnabled && !list) ? <section aria-labelledby="list-title">
@@ -1599,7 +1589,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       <ListHeading name={list?.name ?? 'Списки покупок'} remaining={remaining}
         indicators={list && <ListIndicators kind={list.kind} cloudStatus={cloudStatus}/>}
         syncHint={!!list && cloudStatus === 'signed-out'}
-        rename={list ? { disabled: !canEditList || isDraft(list.id) || !!listActionsBusy || activeListLocked, open: () => openRename(list) } : undefined}
+        rename={list ? { disabled: !canEditMetadata(list.id) || !!listActionsBusy || activeListLocked, open: () => openRename(list) } : undefined}
         actions={list && <div className="list-toolbar" aria-label="Управление текущим списком">
           <span className="open-list-sync-slot">{openIndicator?.state && <SyncIndicator openList state={openIndicator.state}
             since={openIndicator.indicator?.since} name={list.name} onError={openIndicator.action} onWaiting={openIndicator.action} onConflict={openIndicator.action}/>}</span>

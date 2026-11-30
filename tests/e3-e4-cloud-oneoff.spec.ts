@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { checkStandardCardLabels } from './card-label-layout'
 import { UI_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT, REMOTE_UPDATE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
@@ -76,11 +77,7 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
   await closeSync.click()
   await expect(confirmedWorkspace).toHaveCount(0)
   await expect(page.locator('.profile-menu-trigger')).toHaveAttribute('aria-expanded', 'false')
-  await page.getByRole('button', { name: 'Новый список' }).click()
-  await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(name)
-  await page.locator('#new-list-kind').selectOption('oneoff')
-  await page.getByRole('dialog').getByRole('button', { name: 'Подарок', exact: true }).click()
-  await page.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, name, 'oneoff', 'Подарок')
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible()
   // Successful user creation selects the newly verified, bound list.
   // Do not click the card: that would hide a selection regression.
@@ -171,28 +168,23 @@ test.describe('queued cloud list operations', () => {
     const first = 'QUEUE_A_' + crypto.randomUUID()
     const second = 'QUEUE_B_' + crypto.randomUUID()
     for (const name of [first, second]) {
-      await page.getByRole('button', { name: 'Новый список' }).click()
-      await page.getByLabel('Название списка', { exact: true }).fill(name)
-      await page.getByRole('button', { name: 'Создать', exact: true }).click()
+      await createNamedList(page, name)
       await expect(page.getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', 'true')
       await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
     }
 
-    // Cancel and a server-rejected duplicate must not change the selected list.
+    // A concurrent name conflict must leave the selected list unchanged.
     const selected = page.getByRole('button', { name: second, exact: true })
-    const newList = page.getByRole('button', { name: 'Новый список' })
-    await newList.click()
-    const createDialog = page.getByRole('dialog', { name: 'Создать список' })
-    await createDialog.getByLabel('Название списка').fill(first)
-    await createDialog.getByRole('button', { name: 'Отмена', exact: true }).click()
-    await expect(selected).toHaveAttribute('aria-pressed', 'true')
-    await newList.click()
-    await createDialog.getByLabel('Название списка').fill(first)
-    await createDialog.getByRole('button', { name: 'Создать', exact: true }).click()
-    await expect(createDialog.getByRole('alert')).toBeVisible()
-    await expect(selected).toHaveAttribute('aria-pressed', 'true')
-    await createDialog.getByRole('button', { name: 'Отмена', exact: true }).click()
-    await expect(page.getByRole('heading', { name: second, exact: true })).toBeVisible()
+    const beforeCount = await page.locator('.list-select').count()
+    const createRpc = '**/rest/v1/rpc/create_e4_list'
+    await page.route(createRpc, route => route.fulfill({ status: 409, json: { code: '23505', message: 'List name already exists' } }))
+    try {
+      await page.getByRole('button', { name: 'Новый список', exact: true }).click()
+      await expect(page.getByRole('alert').filter({ hasText: 'Список с таким названием уже существует.' })).toBeVisible()
+      await expect(selected).toHaveAttribute('aria-pressed', 'true')
+      await expect(page.locator('.list-select')).toHaveCount(beforeCount)
+      await expect(page.getByRole('heading', { name: second, exact: true })).toBeVisible()
+    } finally { await page.unroute(createRpc) }
 
     await selectListCard(page, first)
     await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()

@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { pendingVisibility, selectListCard } from './sync-visibility-fixture'
 import { UI_TIMEOUT, LOCAL_SAVE_TIMEOUT, AUTH_TIMEOUT, SERVER_WRITE_TIMEOUT } from './test-timeouts'
 import { waitForAuthChoice, expectCloudProfile } from './auth-test-phases'
@@ -43,9 +44,7 @@ test('bound account queues an offline add across browser restart and syncs after
   if (await page.getByRole('button', { name: 'Не синхронизировать', exact: true }).isVisible()) await page.getByRole('button', { name: 'Не синхронизировать', exact: true }).click()
     await expectCloudProfile(page)
     if (integrated) {
-      await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-      await page.getByRole('textbox', { name: 'Название списка', exact: true }).fill(listName)
-      await page.getByRole('button', { name: 'Создать', exact: true }).click()
+      await createNamedList(page, listName)
       await selectListCard(page,listName)
       const { data, error } = await api.from('shopping_lists').select('id').eq('name', listName).single()
       if (error) throw error

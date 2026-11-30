@@ -1,3 +1,4 @@
+import { createNamedList } from './quick-create-list'
 import { expect, test } from '@playwright/test'
 
 test('opens one profile menu from settings and sorts two recent profiles before expanding', async ({ page }) => {
@@ -38,9 +39,7 @@ test('opens one profile menu from settings and sorts two recent profiles before 
     element.scrollHeight - element.clientHeight)).toBeGreaterThan(0)
   await otherProfiles.filter({ hasText: 'Домашние покупки' }).click()
   await expect(trigger).toContainText('Домашние покупки')
-  await page.getByRole('button', { name: 'Новый список', exact: true }).click()
-  await page.getByLabel('Название списка', { exact: true }).fill('Ручное изменение')
-  await page.getByRole('button', { name: 'Создать', exact: true }).click()
+  await createNamedList(page, 'Ручное изменение')
   await expect(page.getByRole('button', { name: 'Ручное изменение', exact: true })).toBeVisible()
   await trigger.click()
   await otherProfiles.first().click()

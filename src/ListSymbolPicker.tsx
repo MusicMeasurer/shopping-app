@@ -7,6 +7,16 @@ const symbols = [
   ['🎁', 'Подарок'], ['🎒', 'Рюкзак'], ['🪴', 'Растение'], ['💊', 'Лекарства'],
 ]
 
+/** Choose from the current profile's known lists; storage still validates uniqueness. */
+export function automaticListDefaults(existing: readonly { name: string; symbol: string }[], random = Math.random) {
+  const occupied = new Set(existing.map(row => row.name.trim().toLowerCase()))
+  let name = 'Список'
+  for (let suffix = 2; occupied.has(name.toLowerCase()); suffix++) name = 'Список (' + suffix + ')'
+  const used = new Set(existing.map(row => row.symbol))
+  const free = symbols.map(([symbol]) => symbol).filter(symbol => !used.has(symbol))
+  return { name, kind: 'permanent' as const, symbol: free.length ? free[Math.floor(random() * free.length)] : defaultListSymbol }
+}
+
 export function ListSymbolPicker({ value, onChange, disabled }: {
   value: string
   onChange: (symbol: string) => void
