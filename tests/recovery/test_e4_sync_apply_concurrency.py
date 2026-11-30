@@ -152,3 +152,5 @@ if __name__ == "__main__":
     check_execution_fence()
     from test_e4_fence_capacity import measure_fence_capacity
     measure_fence_capacity(fixture)
+    from test_e4_fence_admission import verify_fence_admission
+    verify_fence_admission(fixture)

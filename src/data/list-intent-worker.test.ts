@@ -633,3 +633,36 @@ it('projects exact saved partial outcomes and item conflicts across restart and 
     expect((await reopened.readAccountCompletionRequests(account))[0].v2?.saved).toEqual(prepared)
   }finally{await reopened.close()}
 })
+
+
+it('retains the claimed immutable queue and list lock when the server refuses a new fence for capacity',async()=>{
+  const {db,name,key,saved,item}=await fixture()
+  const rpc=vi.fn().mockRejectedValueOnce(new Error('lost apply reply'))
+  const worker=createListIntentWorker(db,{rpc} as never,key.accountId,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('lost apply reply')
+  rpc.mockResolvedValueOnce({data:{operation_id:saved.identity.operationId,state:'unknown'},error:null})
+  await worker.advance(key)
+  const before=(await db.readAccountCompletionRequests(key.accountId))[0].v2!
+  expect(before.unknown).toBe(true)
+  const rejection={code:'54000',message:'Fence account rate exhausted'}
+  rpc.mockResolvedValueOnce({data:null,error:rejection})
+  await expect(worker.fenceClaimed(key,before.generation)).rejects.toEqual(rejection)
+  expect((await db.readAccountCompletionRequests(key.accountId))[0].v2).toEqual(before)
+  await db.close()
+  const reopened=createStorage(name)
+  try{
+    expect(await reopened.hasAccountSyncWork(key.accountId)).toBe(true)
+    expect(await reopened.readAccountItems(key.accountId)).toEqual([item])
+    expect((await reopened.readAccountCompletionRequests(key.accountId))[0].v2).toEqual(before)
+    await expect(reopened.saveAccountItem(key.accountId,createItem(key.localListId,'Blocked'))).rejects.toThrow()
+    const worker=createListIntentWorker(reopened,{rpc} as never,key.accountId,()=>true)
+    const fencedAt=new Date().toISOString()
+    rpc.mockResolvedValueOnce({data:{status:'fenced',owner_id:key.accountId,operation_id:saved.identity.operationId,
+      source:saved.payload.source,target:null,fenced_at:fencedAt,receipt:{operation_id:saved.identity.operationId,state:'unknown'}},error:null})
+    expect(await worker.fenceClaimed(key,before.generation)).toMatchObject({kind:'saved',state:{saved,fence:{fencedAt}}})
+    expect(await reopened.hasAccountSyncWork(key.accountId)).toBe(true)
+    const calls=rpc.mock.calls.filter(call=>call[0]==='fence_e4_list_intent_v2')
+    expect(calls).toHaveLength(2);expect(calls[0]).toEqual(calls[1])
+    expect(rpc.mock.calls.filter(call=>call[0]==='apply_e4_list_intent_v2')).toHaveLength(1)
+  }finally{await reopened.close()}
+})
