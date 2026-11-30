@@ -49,6 +49,7 @@ def verify_guarded_gc():
             worker.result()
 
     owner,marker,pending,terminal=map(str,(uuid4(),uuid4(),uuid4(),uuid4()))
+    sql("UPDATE shoppingapp_sync.retention SET complete_since=clock_timestamp()-interval '120 days'")
     sql(f"""INSERT INTO auth.users(id) VALUES ('{owner}');
       INSERT INTO shoppingapp_sync.origin(owner_id,marker,list_id,snapshot,issued_at) VALUES
         ('{owner}','{marker}',gen_random_uuid(),'{{}}',clock_timestamp()-interval '91 days'),
