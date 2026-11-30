@@ -448,3 +448,68 @@ it('releases a fenced operation over an absent list only after independently rec
   expect(await db.hasAccountSyncWork(key.accountId)).toBe(false)
   await db.close()
 })
+
+
+// Exercise the actual workspace projection and action dispatcher on a durable
+// claimed row, not just a transport mock. No new destructive request is allowed.
+it.each(['done','cancelled','conflict'] as const)('adopts a discovered %s receipt after unknown without replay',async outcome=>{
+  const {createListIntentIntegration}=await import('./list-intent-integration')
+  const {projectIntentReview}=await import('../list-intent-workspace')
+  const {db,key,saved,item,envelope}=await fixture('none_purchased')
+  const account=key.accountId,list=key.remoteListId
+  const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+  const metadata={id:list,owner_id:account,name:'Groceries',kind:'permanent',position:0,revision:outcome==='done'?3:2}
+  const base={name:item.name,version:1,purchased:true,quantity:null,unit:null}
+  const conflictId=crypto.randomUUID()
+  const receipt=outcome==='cancelled'?envelope('cancelled',0):outcome==='conflict'?{
+    ...envelope('partial',0),state:'conflict',conflicts:[{conflict_id:conflictId,list_id:list,subject_kind:'item',
+      subject_id:item.id,revision:1,choices:['preserve','delete'],observed:{name:item.name}}]
+  }:{
+    ...envelope('done',1),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+      outcome:'deleted',provenance:'applied',base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},
+      archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}],
+    lists:[{list_id:list,base_revision:2,final_revision:3,outcome:'preserved',provenance:'applied',target_list_id:null,
+      final_snapshot:{available:true,deleted:false,revision:3,name:'Groceries',kind:'permanent',items:{}}}]
+  }
+  let serverReceipt:unknown=unknown
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2')throw new Error('lost')
+    if(method==='inspect_e4_list_receipt_v2')return {data:serverReceipt,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'active',list_id:list,item_id:null,expired:false,revision:metadata.revision,kind:'permanent'},error:null}
+    if(method==='snapshot_e4_account_changes')return {data:{position:'9',lists:[metadata],items:outcome==='done'?[]:[
+      {id:item.id,list_id:list,name:item.name,purchased:true,quantity:null,unit:null,version:1,created_at:new Date(item.createdAt).toISOString()}
+    ]},error:null}
+    throw new Error('Unexpected RPC '+method)
+  })
+  const integration=createListIntentIntegration(db,{rpc} as never,account,()=>true,()=>{})
+  const [first]=await db.readListSyncWork(account)
+  await expect(integration.process(key,first.listIds)).rejects.toThrow('lost')
+  await integration.process(key,first.listIds)
+  const [durable]=await db.readListSyncWork(account)
+  expect(durable.listIntent?.status).toBe('unknown')
+  serverReceipt=receipt
+  const view=await integration.actions.run(durable.listIntent!,first.listIds,'intent-review')
+  const row={id:key.operationId,listIds:first.listIds,state:'error' as const,counted:true,title:'Завершение списка',description:''}
+  expect(projectIntentReview(row,durable.listIntent!,view,true).actions?.map(a=>a.id)).toEqual(['intent-review','intent-accept-receipt'])
+  expect((await db.readAccountCompletionRequests(account))[0].v2?.unknown).toBe(true)
+  expect(await db.hasAccountSyncWork(account)).toBe(true)
+  // Evidence changing after the review must not be silently adopted.
+  serverReceipt=unknown
+  await expect(integration.actions.run(durable.listIntent!,first.listIds,'intent-accept-receipt',view)).rejects.toThrow('Квитанция изменилась')
+  expect(await db.hasAccountSyncWork(account)).toBe(true)
+  serverReceipt=receipt
+  await integration.actions.run(durable.listIntent!,first.listIds,'intent-accept-receipt',view)
+  if(outcome==='conflict'){
+    const [remaining]=await db.readListSyncWork(account)
+    expect(remaining.listIntent?.status).toBe('conflict')
+    const next=await integration.actions.run(remaining.listIntent!,first.listIds,'intent-review')
+    expect(projectIntentReview(row,remaining.listIntent!,next,true).actions?.some(a=>a.id==='intent-choice:'+conflictId+':preserve')).toBe(true)
+    expect(await db.hasAccountSyncWork(account)).toBe(true)
+  }else{
+    expect(await db.readAccountCompletionRequests(account)).toEqual([])
+    expect(await db.hasAccountSyncWork(account)).toBe(false)
+    expect(await db.readAccountItems(account)).toEqual(outcome==='done'?[]:[item])
+  }
+  expect(rpc.mock.calls.filter(([method])=>method==='apply_e4_list_intent_v2')).toHaveLength(1)
+  await db.close()
+})

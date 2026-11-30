@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { TerminalFeedEvidenceMissing,type Storage,type ListIntentQueueKey } from './storage'
 import { readSyncEventBatch } from './sync-event-feed'
 import { fetchReceiptArchives } from './cloud-archive'
-import { createListIntentTransport,inspectRemovalEvidence,type ListIntentDecision,type ListIntentQueueState } from './list-intent-origin'
+import { createListIntentTransport,inspectRemovalEvidence,type ListIntentDecision,type ListIntentQueueState,type ListIntentReceipt } from './list-intent-origin'
 
 type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readTerminalFeedBoundary'|'applyAccountFeed'|'readUnsentListIntentReview'|'discardUnsentListIntentReview'>
 type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
@@ -104,6 +104,25 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
   }
   return {
     reconcile,
+    /** Adopt newly discovered evidence using the original claimed key only.
+     * An explicit action is bound to the exact reviewed receipt and queue
+     * generation. Never substitute a different receipt or send apply/resolve. */
+    async acceptReviewedReceipt(key:ListIntentQueueKey,review:{generation:number;local:ListIntentQueueState['saved'];receipt:ListIntentReceipt}):Promise<Result>{
+      const presented=structuredClone(review),state=await current(key)
+      if(!state||state.delivery!=='claimed'||state.fence||state.generation!==presented.generation||
+        JSON.stringify(state.saved)!==JSON.stringify(presented.local)||presented.receipt.state==='unknown')
+        throw new Error('Операция изменилась. Повторите сверку.')
+      const receipt=await transport.inspect(state.saved)
+      assertActive(key)
+      if(receipt.state==='unknown'||JSON.stringify(receipt)!==JSON.stringify(presented.receipt))
+        throw new Error('Квитанция изменилась. Повторите сверку.')
+      const archives=await fetchReceiptArchives(client,receipt,ownerId,isActive)
+      assertActive(key)
+      const result=await storage.transitionListIntent(key,state.generation,{kind:'record',receipt,source:'inspect',archives})
+      assertActive(key)
+      if(result.kind==='stale')throw new Error('Операция изменилась. Повторите сверку.')
+      return result
+    },
     /** A claimed intention can be compared but cannot be discarded on
      * the strength of an absent receipt or an expired/missing marker.
      * The observations are sequential reads, not one server transaction. */

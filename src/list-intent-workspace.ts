@@ -12,7 +12,9 @@ const kindLabel=(kind:string)=>kind==='oneoff'?'разовый':'постоян�
 export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listIntent']>,view:ListIntentReviewView|undefined,online:boolean):SyncRow{
   const actions:NonNullable<SyncRow['actions']>[number][]=[]
   const {status}=work
-  if(status==='done'||status==='claimed'||status==='unsent'||status==='conflict'&&work.canRetryCommand)
+  const receiptNeedsAcceptance=view?.kind==='claimed'&&!view.review.fence&&view.review.receipt.state!=='unknown'&&
+    (status==='unknown'||JSON.stringify(view.review.receipt)!==JSON.stringify(view.review.previousReceipt))
+  if(!receiptNeedsAcceptance&&(status==='done'||status==='claimed'||status==='unsent'||status==='conflict'&&work.canRetryCommand))
     actions.push({id:'intent-retry',label:status==='done'?'Согласовать результат':'Повторить синхронизацию',disabled:!online})
   if(!online&&(status==='review'||status==='unsent'))
     actions.push({id:'intent-discard-local',label:'Снять неотправленную операцию'})
@@ -35,10 +37,11 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
         details.push({label:'Изменение товара',value:show(item.before)+' → '+show(item.current)})
       }
     }
-    if(!review.fence&&review.receipt.state!=='unknown'&&review.receipt.state!=='done'&&
+    if(receiptNeedsAcceptance)actions.push({id:'intent-accept-receipt',label:'Принять подтверждённый результат',disabled:!online})
+    if(!receiptNeedsAcceptance&&!review.fence&&review.receipt.state!=='unknown'&&review.receipt.state!=='done'&&
       review.receipt.state!=='cancelled'&&review.receipt.effects===0&&!work.canRetryCommand)
       actions.push({id:'intent-cancel',label:'Отменить операцию',disabled:!online})
-    if(!review.fence&&review.receipt.state!=='unknown')for(const conflict of review.receipt.conflicts){
+    if(!receiptNeedsAcceptance&&!review.fence&&review.receipt.state!=='unknown'&&!work.canRetryCommand)for(const conflict of review.receipt.conflicts){
       const label=conflict.subject_kind==='list'?'Список':'Товар'
       const snapshot=conflict.observed as {name?:unknown}
       for(const choice of conflict.choices as string[]){
@@ -47,7 +50,7 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
         actions.push({id:'intent-choice:'+String(conflict.conflict_id)+':'+choice,label:title+' · '+choiceLabels[choice],disabled:!online})
       }
     }
-    if(!review.fence&&(review.receipt.state==='unknown'||review.origins.some(origin=>origin.expired===true)))
+    if(!receiptNeedsAcceptance&&!review.fence&&(review.receipt.state==='unknown'||review.origins.some(origin=>origin.expired===true)))
       actions.push({id:'intent-fence',label:'Запретить исполнение прежней операции',disabled:!online})
     if(review.canAcceptCurrent)actions.push({id:'intent-accept',label:'Принять состояние из облака',disabled:!online})
   }

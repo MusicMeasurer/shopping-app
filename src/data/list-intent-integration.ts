@@ -49,6 +49,10 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
         return result?{kind:'claimed',review:result}:undefined
       }
       if(action==='intent-review')return review()
+      if(action==='intent-accept-receipt'&&view?.kind==='claimed'){
+        await process(key,listIds,()=>worker.acceptReviewedReceipt(key,view.review))
+        return
+      }
       if(action==='intent-retry'){
         await process(key,listIds,work.status==='unsent'?undefined:()=>worker.retry(key));return
       }
