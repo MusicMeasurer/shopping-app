@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты. f4a2e2a/v22, 049 legacy. [4.3.2, конкурентное восстановление](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-late-purchase-race).
+3/4.1/4.2/ФТ-16 приняты. 583a085/v22, 049 legacy. [A1: кандидат, CI/Hosted открыты](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-origin-refresh). [A2](archive/2026-W49/DEVELOPMENT.md#sync-ui-432-late-purchase-race).
 
 ## 30.11 · Массовое удаление A на iPhone
 
