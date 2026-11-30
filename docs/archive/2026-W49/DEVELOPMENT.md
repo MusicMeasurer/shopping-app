@@ -24,3 +24,57 @@
 ## 30.11 · SYNC-UI 4.1–4.2
 
 4.1 и серверная 4.2 приняты: [897f627](https://github.com/MusicMeasurer/shopping-app/commit/897f627d74aff676d21ffdf8e6aaf04adc9505f3), итоговая матрица SQL success; код b38b8b4. 4.3 открыта; 048 не применена. [4.3 СТОП до согласования плана](archive/2026-W49/INCIDENTS.md#planning-43). [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+
+
+<a name="release-49242d5"></a>
+
+## 30.11 · Контрольная клиентская публикация 49242d5/047
+
+Пользователь 30.11.2026 10:48 по календарю проекта ответил «Разрешаю 👍🏻» на предложение публикации exact 49242d5 на существующей 047. [Предварительная проверка и согласованный план](#interim-release). Не разрешена установка 048, активация v2, продолжение разработки или production.
+
+- В отдельном репозитории shopping-app-preview единственное изменение — pin исходника в .github/workflows/preview.yml с fb67450 на 49242d546006c4a1c00fb68e887aca772519d50c. [Коммит публикации 070f306](https://github.com/MusicMeasurer/shopping-app-preview/commit/070f3061cac3e4a32fb51565cffaf1fce6e03b08). Прежний pin и URL сохранены в истории для совместимого резерва. Рабочий HEAD 7d15cd4b8d0e5692c0c59b1eb33ad82fde99036d сохранён; код приложения не изменялся.
+- [Pages run 46331169091](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46331169091) completed/success, build 141561080901 и deploy 141561209091 completed/success, все steps success. Лог checkout 49242d5 exact; manifest/scope и service worker guards пройдены, revision.txt создан из git rev-parse HEAD и включён в Pages artifact. Deploy environment URL https://musicmeasurer.github.io/shopping-app-preview/. Прямые обращения исполнителя к /integration/ и /integration/revision.txt?v=49242d5 не доступны через web, фактическое получение новой сборки устройством не подтверждено; проверить на iPhone. Не объявлять физическую приёмку закрытой по Pages.
+- Exact CI [46314858103](https://github.com/MusicMeasurer/shopping-app/actions/runs/46314858103) и Hosted [46314858115](https://github.com/MusicMeasurer/shopping-app/actions/runs/46314858115) success, все jobs/steps. БД 047 подтверждена read-only при подготовке; никаких DB writes в этой сессии. 048 не установлена, новых grants/cron/активации нет; production не изменён. Не запускались повторные CI/Hosted на уже принятом клиенте.
+- [ФТ-16 и связанные старые проверки](../../08_IPHONE_ACCEPTANCE.md#ft-16-sync-workspace): один iPhone, сначала точная ревизия, затем 4 блока, ранее принятые сценарии не повторять. ФТ-01–15 сохранены, результаты открыты до ответа пользователя. До дальнейшей отдельной команды — контрольная точка, разработка на паузе.
+
+### Сохранение прежней точки входа
+
+Перед заменой устаревшего статуса START_HERE сохранена его полная предыдущая редакция ниже. Источник main cc57f8e1f6af486979bbd878c7a7cc7afdbbcd29, Git blob b98577b28c16356b71ed687c1b7354e633b2a341. Исходный журнал d4aecfc279ce3cb30abbbcbc4ef3fbe68e215315, прежний указатель сохранён в записи выше; изменение журнала только короткого указателя. Исторический чек-лист 08 не сокращён. Требования, архитектура, roadmap и инструкции не изменялись.
+
+<details><summary>Предыдущая редакция START_HERE.md</summary>
+
+# С чего начать работу над ShoppingApp
+
+**Задачи 3, 4.1 и серверная 4.2 приняты. 4.3 продолжается, не принята.** На [7d15cd4](https://github.com/MusicMeasurer/shopping-app/commit/7d15cd4b8d0e5692c0c59b1eb33ad82fde99036d) добавлены candidate late item/list evidence и read-only claimed unknown/expired review; unit/build success, 511 passed. Итоговый CI/Hosted уточнить. Активный UI/worker 047 ещё не переведён на новый протокол. [Точка 4.3](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-late-review) · [Итог 4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix) · [Контракт 4.3](archive/2026-W49/SYNC_UI_4_CONTRACT.md#передача-к-43).
+
+## Ветка и среды
+
+| Контур | Подтверждённое состояние |
+|---|---|
+| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), контрольный коммит [7d15cd4](https://github.com/MusicMeasurer/shopping-app/commit/7d15cd4b8d0e5692c0c59b1eb33ad82fde99036d). Перед новой задачей сверить HEAD. |
+| Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), опубликованная контрольная сборка **fb67450**, migration-lab **047**, IndexedDB **v21**. Источник публикации закреплён в отдельном [shopping-app-preview](https://github.com/MusicMeasurer/shopping-app-preview). [Прогон публикации](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46087533585) · [статус физической приёмки](08_IPHONE_ACCEPTANCE.md#2811--контрольная-ревизия-fb67450047--опубликована-физическая-приёмка-открыта). |
+| Production | [Основная PWA](https://musicmeasurer.github.io/shopping-app/), исходники в main, БД **shoppingapp-security-lab**. Последнее зафиксированное изменение БД по инциденту A — 20261127223717, восстановлена видимость tombstones. Работоспособность восстановлена по сообщению пользователя. Повторный сбой и сценарии проверки открыты. Релиз и изменение рабочей БД требуют отдельного поручения. [Инцидент и остаток](archive/2026-W48/INCIDENTS.md#log-320-h3) · [инструкция 5](04_WORK_INSTRUCTIONS.md#инструкция-5--подготовка-выпуска). |
+
+## Продолжение SYNC-UI
+
+1. Прочитать [план SYNC-UI 3–5](03_ROADMAP.md#2811--план-реализации-и-испытаний-sync-ui-35) вместе с [уточнением блокировки и старта задачи 3](03_ROADMAP.md#2811--уточнение-плана-и-старт-задачи-3), [согласованным интерфейсом](01_REQUIREMENTS.md#2026-11-28--sync-ui--согласованный-интерфейс-единого-режима) и [контрактом блокировки и отмены](01_REQUIREMENTS.md#2026-11-28--sync-ui--блокировка-товаров-и-отмена-операции-списка).
+2. Задача 3 автоматически принята на 3e84a45. [Итог и критерии](archive/2026-W49/TEST_RESULTS.md#sync-ui-task-3-final-acceptance) · [исправление INC-A1](archive/2026-W48/DEVELOPMENT-04.md#log-327-h8). Сохранять существующие защитные барьеры; прежний контракт совпадения имён при заблокированном списке требует учёта при проектировании 4.1, без обхода защит и без обещания новой серверной отмены.
+3. Продолжить ту же 4.3 по инструкции 1 с [7d15cd4](https://github.com/MusicMeasurer/shopping-app/commit/7d15cd4b8d0e5692c0c59b1eb33ad82fde99036d); сверить HEAD и [CI 46325624729](https://github.com/MusicMeasurer/shopping-app/actions/runs/46325624729), [Hosted 46325624687](https://github.com/MusicMeasurer/shopping-app/actions/runs/46325624687). Candidate durable queue, terminal reconciliation, dependencies, unsent review, late removal adapter and claimed read-only review implemented. Следующие шаги: безопасное закрытие claimed unknown/expired после explicit comparison (не выдавать за cancellation; existing cancel rejects absent expired marker; нужен доказанный необратимый server fence, например граница complete_since под parent lock, и атомарный local reconcile). Доработать explicit late list/add recovery и unknown/moved review, capture/save at confirmed boundary, active worker integration including skip legacy and dependency wait, UI/ledger with explicit compare/new confirmation/new nonce, draft route, old-client IndexedDB fence, end-to-end 048 acceptance. Late item proof path пока opt-in v2Removal=false; late list handler candidate не вызван активным UI. Не применять 048, не открывать grants, не публиковать, не менять production. [Детали](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-late-review).
+
+## Открытые задачи и ограничения
+
+- **Физическая приёмка.** Единый список ФТ-01–15, готовность среды и независимых устройств, результаты и исключения ведутся в [08_IPHONE_ACCEPTANCE](08_IPHONE_ACCEPTANCE.md#единый-список-открытой-физической-приёмки). Результат фиксируется с ФТ-номером и ревизией. Приоритетные связанные проверки включают ФТ-07.2, ФТ-11/12/13 и отдельный сценарий повторного production-сбоя на полигоне. Уже принятые сценарии повторяются при появлении основания.
+- **Восстановление сессии и сетевой повтор.** Это отдельные задачи. Обновление PWA без вмешательства CI остаётся открытой физической проверкой. Для повторного лабораторного сбоя сессии/feed требуется диагностика транспорта и ручного повтора. [Доказательства и статус](05_DEV_LOG.md#открытые-дефекты-и-ограничения).
+- **R4 и авторизация.** W01 частично проверена, W02 ждёт подтверждения контракта Supabase и предусловий согласованного эксперимента. У W03–05 сохраняются открытые сценарии, в том числе A1/ФТ-04 до появления контролируемого почтового аккаунта и М2/М3. Прямой публичный signup, почтовые действия в штатной сборке полигона и TRUST_PROXY остаются выключенными до соответствующей приёмки и разрешения. [Сводка R4](05_DEV_LOG.md#открытые-дефекты-и-ограничения) · [руководство по авторизации](07_AUTH_ACCEPTANCE_GUIDE.md).
+- **До выпуска.** Повторно оценить отложенный SEC-PWA-DEPS, завершить согласованные проверки безопасности и восстановления. OAuth и вариант удаления облачной копии с сохранением локальной отложены до отдельного решения. Для релиза действует инструкция 5. [Дорожная карта](03_ROADMAP.md) · [архитектура](02_ARCHITECTURE.md).
+
+## Рабочие документы
+
+- [Принципы](00_DEVELOPMENT_PRINCIPLES.md) · [Рабочие инструкции](04_WORK_INSTRUCTIONS.md) · [Инструкция 6 — журнал и архив](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала)
+- [Требования](01_REQUIREMENTS.md) · [Архитектура](02_ARCHITECTURE.md) · [Дорожная карта](03_ROADMAP.md) · [Физическая приёмка](08_IPHONE_ACCEPTANCE.md)
+- [Основной журнал](05_DEV_LOG.md) · [Оглавление недельного архива](archive/INDEX.md) · [Сохранённые ветки](BRANCH_ARCHIVE.md)
+
+Актуальная документация ведётся в main/docs/. Для нового чата начни с этого файла и открой документы по выбранной задаче.
+
+
+</details>
