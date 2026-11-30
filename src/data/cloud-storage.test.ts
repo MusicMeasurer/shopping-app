@@ -256,3 +256,66 @@ it('uses a fresh moved receipt to stage a separate purchase and atomically retir
   expect(await db.readAccountPending(crypto.randomUUID())).toEqual([])
   await db.close()
 })
+
+
+it.each(['equivalent','different','stale'] as const)('handles a %s same-name purchase during reviewed late recovery',async scenario=>{
+  const {createLateOperationActions}=await import('./late-operation-review')
+  const {duplicatedItems}=await import('../domain/item-names')
+  const accountId=crypto.randomUUID(),source=crypto.randomUUID(),target=crypto.randomUUID()
+  const db=createStorage('late-name-'+crypto.randomUUID())
+  const original={...createItem('source','Молоко'),quantity:2,unit:'л'}
+  const existing={...createItem('target','МОЛОКО'),quantity:scenario==='different'?3:2,unit:'л'}
+  await db.bindAccountList(accountId,'source',source)
+  await db.bindAccountList(accountId,'target',target)
+  const targetRow={id:target,ownerId:accountId,name:'Recipient',kind:'permanent' as const,position:0,revision:2}
+  await db.cacheAccountListMetadata(accountId,[{...targetRow,id:source,name:'Original',revision:1},targetRow])
+  await db.saveAccountItem(accountId,original)
+  await db.recordAccountItemVersion(accountId,source,original.id,1)
+  await db.saveAccountItem(accountId,existing)
+  await db.recordAccountItemVersion(accountId,target,existing.id,1)
+  await db.cacheAccountListOrigins(accountId,[{ownerId:accountId,listId:source,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:'Original',kind:'permanent',revision:1,items:[{
+      id:original.id,name:original.name,purchased:false,quantity:2,unit:'л',createdAt:new Date(original.createdAt).toISOString(),version:1}]}}])
+  const operationId=crypto.randomUUID()
+  await db.saveAccountEdit(accountId,{kind:'cloud-update',operationId,itemId:original.id,item:original,
+    localListId:'source',remoteListId:source,expectedVersion:1})
+  const [pending]=await db.readAccountPending(accountId)
+  if(pending.kind!=='cloud-update')throw new Error('Missing update')
+  const evidenceOperationId=crypto.randomUUID()
+  const proof={status:'moved' as const,listId:source,itemId:original.id,expired:false,version:2,evidenceOperationId,
+    destinationListId:target,destinationItemId:existing.id}
+  await db.reconcileRejectedEdit(accountId,pending,{defer:true,lateReview:proof})
+  const rpc=vi.fn(async(method:string)=>({error:null,data:method==='inspect_e4_removal_v2'?
+    {status:'moved',list_id:source,item_id:original.id,expired:false,version:2,evidence_operation_id:evidenceOperationId,
+      destination_list_id:target,destination_item_id:existing.id}:
+    {position:'6',lists:[{id:target,owner_id:accountId,name:'Recipient',kind:'permanent',position:0,revision:2}],
+      items:[{id:existing.id,list_id:target,name:existing.name,purchased:false,quantity:existing.quantity,unit:existing.unit,
+        version:scenario==='stale'?2:1,created_at:new Date(existing.createdAt).toISOString()}]}}))
+  const actions=createLateOperationActions(db,{rpc} as never,accountId,()=>true,()=>{})
+  const shown=await actions.run('item',operationId,'late-review')
+  if(scenario==='stale'){
+    await expect(actions.run('item',operationId,'late-copy',shown)).rejects.toThrow('изменились')
+    expect(await db.readAccountPending(accountId)).toEqual([pending])
+    expect(await db.readAccountItems(accountId)).toHaveLength(2)
+  }else{
+    await actions.run('item',operationId,'late-copy',shown)
+    const items=await db.readAccountItems(accountId)
+    expect(items).toContainEqual(existing)
+    expect(items.some(row=>row.id===original.id)).toBe(false)
+    if(scenario==='equivalent'){
+      expect(items).toEqual([existing])
+      expect(await db.readAccountPending(accountId)).toEqual([])
+      expect(duplicatedItems(items)).toEqual([])
+    }else{
+      const [next]=await db.readAccountPending(accountId)
+      expect(next).toMatchObject({kind:'cloud-add',remoteListId:target,item:{name:'Молоко',quantity:2,unit:'л'}})
+      expect(duplicatedItems(items)[0]).toHaveLength(2)
+      expect(items).toHaveLength(2)
+    }
+    await expect(actions.run('item',operationId,'late-copy',shown)).rejects.toThrow()
+    expect(await db.readAccountItems(accountId)).toEqual(items)
+  }
+  expect(await db.readAccountArchive(accountId)).toBeNull()
+  expect(await db.readAccountPending(crypto.randomUUID())).toEqual([])
+  await db.close()
+})

@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { inspectRemovalEvidence, type RemovalEvidence } from './list-intent-origin'
 import type { Storage } from './storage'
+import { itemNameKey } from '../domain/item-names'
 import { readSyncEventBatch } from './sync-event-feed'
 
 type ReviewStorage=Pick<Storage,'readLateItemReviews'|'readLocalListChanges'|'readAccountListOrigin'>
@@ -11,7 +12,7 @@ export function createLateOperationReview(storage:ReviewStorage,client:Pick<Supa
     if(!isActive())throw new Error('Аккаунт изменился')
   }
 
-  async function compare<T extends {evidence:RemovalEvidence;localListId:string;subjectId?:string}>(
+  async function compare<T extends {evidence:RemovalEvidence;localListId:string;subjectId?:string;recoveryName?:string}>(
     read:()=>Promise<T|undefined>,
   ){
     assertActive()
@@ -41,8 +42,12 @@ export function createLateOperationReview(storage:ReviewStorage,client:Pick<Supa
     const destinationId=evidence.status==='moved'?evidence.destinationListId:evidence.status==='merged'?evidence.targetListId:null
     const destinationItemId=evidence.status==='moved'?evidence.destinationItemId:null
     const subjectId=itemId??original.subjectId
+    const recoveryMatches=batch.changes.flatMap(change=>change.entity==='item'&&change.item&&
+      change.listId===(destinationId??listId)&&change.itemId!==subjectId&&original.recoveryName!==undefined&&
+      itemNameKey(change.item.name)===itemNameKey(original.recoveryName)?[change.item]:[])
+      .sort((a,b)=>a.id.localeCompare(b.id))
     return {original,evidence,serverPosition:batch.position,list:list(listId),
-      item:subjectId?item(listId,subjectId):null,
+      item:subjectId?item(listId,subjectId):null,recoveryMatches,
       destination:destinationId?{list:list(destinationId),item:destinationItemId?item(destinationId,destinationItemId):null}:null}
   }
 
@@ -53,7 +58,8 @@ export function createLateOperationReview(storage:ReviewStorage,client:Pick<Supa
       const {operation,evidence}=row
       if(evidence.listId!==operation.remoteListId||
         evidence.itemId!==(operation.kind==='cloud-add'?null:operation.itemId))return undefined
-      return {...row,localListId:operation.localListId,subjectId:operation.itemId}
+      return {...row,localListId:operation.localListId,subjectId:operation.itemId,
+        recoveryName:operation.kind==='cloud-delete'?undefined:(row.following??operation.item).name}
     }),
     list:(operationId:string)=>compare(async()=>{
       const change=(await storage.readLocalListChanges(accountId)).find(row=>row.operationId===operationId)
@@ -109,7 +115,7 @@ export function createLateOperationActions(storage:Storage,client:Pick<SupabaseC
     }else if(fresh.kind==='item'&&(action==='late-accept'||action==='late-copy')){
       const target=action==='late-copy'?lateReviewDestination(fresh):undefined
       if(target===null)throw new Error('Список для восстановления недоступен.')
-      await storage.reconcileLateItemReview(accountId,operationId,fresh.review.original,fresh.review.evidence,target,isActive)
+      await storage.reconcileLateItemReview(accountId,operationId,fresh.review.original,fresh.review.evidence,target,isActive,fresh.review.recoveryMatches)
     }else throw new Error('Действие недоступно.')
     if(isActive())onChanged()
   }}

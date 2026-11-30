@@ -1,5 +1,6 @@
 import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from './list-intent-recovery'
 import type { AccountFeedChange } from './account-feed'
+import type { RemoteItem } from './remote-snapshot'
 import { ListSyncLedger, type SyncWork } from './list-sync-ledger'
 import { newSemanticState, rememberContext, rememberOwnOperation, storeSemanticBatch, evaluateSemanticState, semanticReady, presentSemanticNotice, acknowledgeSemanticNotice, consumeSilentRecovery, type AccountSemanticState, type SemanticBatch } from './sync-event-state'
 import type { ReconciledSyncContext } from './sync-event-fate'
@@ -2946,7 +2947,7 @@ export function createStorage(name = 'shopping-app') {
     },
     async reconcileLateItemReview(accountId:string,operationId:string,review:{
       operation:PendingItemOperation;evidence:RemovalEvidence;following?:Item
-    },proof:RemovalEvidence,target?:CloudListMetadata,isActive:()=>boolean=()=>true){
+    },proof:RemovalEvidence,target?:CloudListMetadata,isActive:()=>boolean=()=>true,recoveryMatches?:readonly RemoteItem[]){
       const tx=(await database).transaction(['accountDeletions','accountListMappings','accountOperations','accountItems',
         'accountItemVersions','accountCompletionRequests','accountCompletions','localProfileRegistry'],'readwrite')
       try{
@@ -2984,11 +2985,34 @@ export function createStorage(name = 'shopping-app') {
             destination.cloudRevision!==target.revision||destination.pendingMetadata?.length||blocked(destination.localListId)||op.kind==='cloud-delete')
             throw new Error('Список для восстановления изменился или недоступен.')
           const item={...(old.following?.item??op.item),listId:destination.localListId,id:crypto.randomUUID(),createdAt:Date.now()}
-          checkItemNames((await items.index('byAccount').getAll(accountId)).filter(row=>row.key!==itemKey).map(row=>row.item),[item])
-          replacement={kind:'cloud-add',operationId:crypto.randomUUID(),itemId:item.id,item,localListId:item.listId,
-            remoteListId:target.id}
-          await items.add({key:accountKey(accountId,item.id),accountId,item})
-          await queue.add({key:accountKey(accountId,replacement.operationId),accountId,operation:replacement,neverDispatched:true})
+          const existing=(await items.index('byAccount').getAll(accountId)).filter(row=>row.key!==itemKey).map(row=>row.item)
+          // Only a freshly reviewed, version-matched purchase in this exact
+          // destination can satisfy the late intention without a new add.
+          // A different purchase with the same name follows the existing
+          // ordinary name-conflict path (two confirmed positions), not a suffix.
+          let equivalent=false
+          if(recoveryMatches!==undefined){
+            const matches=existing.filter(row=>row.listId===item.listId&&itemNameKey(row.name)===itemNameKey(item.name))
+            if(matches.length!==recoveryMatches.length||new Set(recoveryMatches.map(row=>row.id)).size!==recoveryMatches.length)
+              throw new Error('Совпадающие товары изменились. Повторите сверку.')
+            for(const remote of recoveryMatches){
+              const cached=matches.find(row=>row.id===remote.id)
+              const version=await versions.get(accountKey(accountId,remote.id))
+              if(remote.listId!==target.id||!cached||itemNameKey(remote.name)!==itemNameKey(item.name)||
+                !version||version.remoteListId!==target.id||version.version!==remote.version||
+                !sameItemSnapshot(cached,{...remote,listId:item.listId,createdAt:Date.parse(remote.createdAt)})||
+                other.some(row=>(row.operation.kind==='upsert'?row.operation.item.id:row.operation.itemId)===remote.id))
+                throw new Error('Совпадающие товары изменились. Повторите сверку.')
+              if(cached.quantity===item.quantity&&cached.unit===item.unit&&cached.purchased===item.purchased)
+                equivalent=true
+            }
+          }else checkItemNames(existing,[item])
+          if(!equivalent){
+            replacement={kind:'cloud-add',operationId:crypto.randomUUID(),itemId:item.id,item,localListId:item.listId,
+              remoteListId:target.id}
+            await items.add({key:accountKey(accountId,item.id),accountId,item})
+            await queue.add({key:accountKey(accountId,replacement.operationId),accountId,operation:replacement,neverDispatched:true})
+          }
         }
         await items.delete(itemKey)
         if(itemGone)await versions.put({key:itemKey,accountId,itemId:op.itemId,remoteListId:op.remoteListId,version:proof.version})
