@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 и A1–A4 приняты в проверенном объёме. 55a0dd1/v22, 049 legacy. [A5: замеры, решение открыто](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-fence-capacity).
+3/4.1/4.2/ФТ-16 и A1–A4 приняты в проверенном объёме. 7afecc0/v22, 049 legacy. [A5: 052, проверки открыты](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-fence-admission).
 
 ## 30.11 · Массовое удаление A на iPhone
 

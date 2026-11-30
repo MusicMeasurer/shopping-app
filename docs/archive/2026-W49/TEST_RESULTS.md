@@ -421,3 +421,10 @@ Read-only аудит 047: перечень 32 доступных функций,
 - Read-only managed 049: legacy, 90d, 0 fence rows, all nine closed RPC ACL and private schema checks OK, 0 GC jobs, 050/051 not installed; no persistent changes. Capacity policy and managed v2 remain open. [Evidence, limitations and proposal](DEVELOPMENT.md#sync-ui-433-fence-capacity).
 
 - [CI 46510156749](https://github.com/MusicMeasurer/shopping-app/actions/runs/46510156749) exact 55a0dd1 completed/success, 3/3 (unit/build, E4, account-email). Hosted для измерительной порции отдельно не запускался.
+
+
+<a name="sync-ui-433-fence-admission-results"></a>
+
+### 01.12 · A5 — 052 admission candidate
+
+- [7afecc0](https://github.com/MusicMeasurer/shopping-app/commit/7afecc052f8cda71afe6c2e3adb5b4cc6df9cdf2): [CI 46511372811](https://github.com/MusicMeasurer/shopping-app/actions/runs/46511372811) unit-and-build success (564 passed/4 skipped; list-intent-worker 22/22), E4/account-email в процессе. Worker regression: 54000, immutable state unchanged, restart, blocked edits, exact replay, no duplicate apply. [SQL 46511372810](https://github.com/MusicMeasurer/shopping-app/actions/runs/46511372810) и [Hosted 46511372854](https://github.com/MusicMeasurer/shopping-app/actions/runs/46511372854) pending/in progress. Static 46511372846, disposable 46511372834, inventory 46511372871 success. [Расчёт/контракт](DEVELOPMENT.md#sync-ui-433-fence-admission). A5 не принят до targeted SQL/CI/Hosted.
