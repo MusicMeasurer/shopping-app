@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 и A1–A4 приняты в проверенном объёме. 60f769f/v22, 049 legacy. [A5: SQL/CI success, Hosted открыт](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-fence-admission).
+3/4.1/4.2/ФТ-16 и A1–A5 приняты в проверенном объёме. 60f769f/v22, 052 legacy. [050–052, Hosted после установки открыт](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-managed-050-052-installed).
 
 ## 30.11 · Массовое удаление A на iPhone
 

@@ -442,3 +442,12 @@ Read-only аудит 047: перечень 32 доступных функций,
 - 01.12 · [Preflight 050–052](DEVELOPMENT.md#sync-ui-433-managed-050-052-preflight) read-only: exact 60f769f, migration-lab 049 legacy, guard success, 16 RLS/9 closed public RPC, 8 exact bodies + 5 exact legacy bodies/ACL, 0 origin/intent/fence и GC jobs; 050/051/052 отсутствуют. SHA-256 и Git blob всех трёх зафиксированы; postflight SELECT синтаксически проверен на 049 (negative state). Exact Hosted 46512323312: первая job success, вторая in progress. Не считать установкой/активацией, пользовательские очереди не проверены.
 
 - Дополнительный read-only срез 049: 242 active lists, max 2 items, max origin JSON 580 B (не representative large list); item_operations 8 829 rows/2 965 504 B, e4_list_operations 3 762/1 474 560 B; synthetic 051 equivalent receipt result 370 B, composite tuple 462 B без индексов/физической накладной. Реальный бюджет 051 ранее открыт и остаётся до открытия RPC. [Preflight](DEVELOPMENT.md#sync-ui-433-managed-050-052-preflight).
+
+
+<a name="sync-ui-433-managed-050-052-results"></a>
+
+### 01.12 · A5 и закрытые 050–052
+
+- [46512323312 attempt 1](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323312/attempts/1) exact 60f769f completed/success, 2/2, jobs 142182060252 и 142184957709, все steps success. Exact CI 46512323307 3/3 и isolated SQL 46512323316 success ранее подтверждены. A5 принята в проверенном объёме.
+- Managed migration-lab 050/051/052 applied последовательно по явному поручению, history 20261130220131 / 20261130220155 / 20261130220219. Read-only preflight и postflight after each success: 18/18 private RLS, 10/10 closed v2 RPC, 13/13 exact bodies, 5/5 exact legacy ACL/bodies, оба triggers, counter=actual=0 и warning=false, valid FK, legacy/90d, no GC jobs. [Детали установки](DEVELOPMENT.md#sync-ui-433-managed-050-052-installed).
+- [46512323312 attempt 2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323312/attempts/2) exact 60f769f после установки выполняется; compatibility pending. Managed v2/physical acceptance not run, no publication/production changes.
