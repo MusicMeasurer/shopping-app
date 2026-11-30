@@ -1455,7 +1455,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           ]
           for(const {key,ids,state} of rows){
             if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state.fence||
-              state.unknown||state.receipt?.conflicts.length)continue
+              (!state.unknown&&state.receipt?.conflicts.length))continue
             if(!stillActive()||!navigator.onLine)return
             attempted.add(key.operationId)
             try{

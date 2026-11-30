@@ -30,6 +30,7 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
         ledger.confirm(accountId,key.operationId,listIds,Date.now(),'lists')
       }else if(result.kind==='cancelled')ledger.discard(accountId,key.operationId,[])
       else ledger.cancel(accountId,key.operationId)
+      return result
     }catch(error){
       if(isActive())ledger.fail(accountId,key.operationId)
       else ledger.cancel(accountId,key.operationId)
@@ -46,13 +47,20 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
           return result?{kind:'unsent',review:result}:undefined
         }
         const result=await worker.reviewClaimed(key)
-        return result?{kind:'claimed',review:result}:undefined
+        if(!result)return undefined
+        // Confirmed server outcomes are facts, not a new user decision.
+        // Automatically record the exact rechecked evidence during the
+        // existing review, preserving the original operation and barrier.
+        if(!result.fence&&result.receipt.state!=='unknown'&&
+          (work.status==='unknown'||JSON.stringify(result.receipt)!==JSON.stringify(result.previousReceipt))){
+          const adopted=await process(key,listIds,()=>worker.acceptReviewedReceipt(key,result))
+          if(adopted.kind!=='saved'||adopted.state.receipt?.state==='done')return undefined
+          return {kind:'claimed',review:{...result,generation:adopted.state.generation,
+            previousReceipt:adopted.state.receipt}}
+        }
+        return {kind:'claimed',review:result}
       }
       if(action==='intent-review')return review()
-      if(action==='intent-accept-receipt'&&view?.kind==='claimed'){
-        await process(key,listIds,()=>worker.acceptReviewedReceipt(key,view.review))
-        return
-      }
       if(action==='intent-retry'){
         await process(key,listIds,work.status==='unsent'?undefined:()=>worker.retry(key));return
       }
