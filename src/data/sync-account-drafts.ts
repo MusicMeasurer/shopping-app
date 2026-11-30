@@ -8,9 +8,13 @@ export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseC
   const promoted: { draftId: string; localListId: string; remote: CloudListMetadata }[] = []
   let failed = false
   let nameConflict = false
-  for (const draft of await storage.readAccountDraftLists(accountId)) {
+  for (const candidate of await storage.readAccountDraftLists(accountId)) {
     if (!isActive()) break
-    if ((onlyListId && draft.id !== onlyListId) || draft.nameConflict || attempted.has(draft.operationId)) continue
+    if ((onlyListId && candidate.id !== onlyListId) || candidate.nameConflict || attempted.has(candidate.operationId)) continue
+    // Claim and persist before transport; a concurrent edit replaces the
+    // operation ID, so a stale snapshot cannot be sent.
+    const draft = await storage.claimAccountDraft(candidate)
+    if (!draft || !isActive()) continue
     attempted.add(draft.operationId)
     try {
       storage.listSyncLedger?.begin(accountId, draft.operationId, [draft.id], 'lists')

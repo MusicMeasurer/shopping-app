@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto'
 import { expect, it, vi } from 'vitest'
+import { openDB } from 'idb'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createStorage } from './storage'
 import { syncAccountDrafts } from './sync-account-drafts'
@@ -83,4 +84,73 @@ it('cancels an unsent completion and unlocks the saved list without creating arc
   expect(await storage.readAccountItems(accountA)).toEqual([])
   expect(await storage.readAccountArchive(accountA)).toBeNull()
   await storage.close()
+})
+
+
+it('edits a provably unsent draft and sends only the final payload, preserving its items', async () => {
+  const { storage, list } = await fixture()
+  try {
+    const [original] = await storage.readAccountDraftLists(accountA)
+    const item = createItem(list.id, 'Сыр')
+    await cloudAwareItemStore(storage, accountA).saveMany([item])
+    await storage.editUnsentAccountDraft(accountA, list.id, original.operationId, { name: 'Поездка', kind: 'permanent', symbol: '🎁' })
+    const [edited] = await storage.readAccountDraftLists(accountA)
+    expect(edited).toMatchObject({ id: list.id, name: 'Поездка', kind: 'permanent', symbol: '🎁', neverDispatched: true })
+    expect(edited.operationId).not.toBe(original.operationId)
+    expect(await storage.claimAccountDraft(original)).toBeUndefined()
+    expect(await storage.readAccountItems(accountA)).toEqual([item])
+    const rpc = vi.fn().mockImplementation(async (_name, args) => ({ ...receipt(args), data: { ...receipt(args).data, kind: 'permanent' } }))
+    expect((await syncAccountDrafts(storage, client(rpc), accountA, () => true)).promoted).toHaveLength(1)
+    expect(rpc).toHaveBeenCalledWith('create_e4_list', { p_operation: edited.operationId, p_name: 'Поездка', p_kind: 'permanent' })
+    expect(await storage.readAccountListMappings(accountA)).toMatchObject([{ symbol: '🎁' }])
+  } finally { await storage.close() }
+})
+
+it('claim wins against edits across connections and stays locked after restart and transport failure', async () => {
+  const { storage, dbName, list } = await fixture()
+  const second = createStorage(dbName)
+  const [draft] = await storage.readAccountDraftLists(accountA)
+  try {
+    expect(await storage.claimAccountDraft(draft)).toMatchObject({ neverDispatched: false })
+    await expect(second.editUnsentAccountDraft(accountA, list.id, draft.operationId, { name: 'Другой' })).rejects.toThrow()
+    await storage.close()
+    const rpc = vi.fn().mockRejectedValue(new Error('Lost response'))
+    expect((await syncAccountDrafts(second, client(rpc), accountA, () => true)).failed).toBe(true)
+    await expect(second.editUnsentAccountDraft(accountA, list.id, draft.operationId, { kind: 'permanent' })).rejects.toThrow()
+    expect(await second.readAccountDraftLists(accountA)).toMatchObject([{ operationId: draft.operationId, name: list.name, kind: list.kind, neverDispatched: false }])
+  } finally { await second.close() }
+})
+
+it('rejects unknown legacy delivery, a foreign account, and a pending completion without changing the draft', async () => {
+  const { storage, dbName, list } = await fixture()
+  const [draft] = await storage.readAccountDraftLists(accountA)
+  try {
+    await expect(storage.editUnsentAccountDraft(accountB, list.id, draft.operationId, { name: 'Другой' })).rejects.toThrow()
+    const item = createItem(list.id, 'Чай')
+    await cloudAwareItemStore(storage, accountA).saveMany([item])
+    const request = { accountId: accountA, localListId: list.id, remoteListId: list.id, name: list.name,
+      operationId: crypto.randomUUID(), createdAt: 10, mode: 'all_purchased' as const }
+    await storage.queueAccountCompletion(request, true)
+    await expect(storage.editUnsentAccountDraft(accountA, list.id, draft.operationId, { kind: 'permanent' })).rejects.toThrow()
+    expect(await storage.cancelUnsentAccountCompletion(request)).toBe(true)
+    const raw = await openDB(dbName)
+    const key = JSON.stringify([accountA, list.id])
+    const row = await raw.get('accountDraftLists', key)
+    delete row.neverDispatched
+    await raw.put('accountDraftLists', row)
+    raw.close()
+    await expect(storage.editUnsentAccountDraft(accountA, list.id, draft.operationId, { name: 'Другой' })).rejects.toThrow()
+    expect(await storage.readAccountDraftLists(accountA)).toMatchObject([{ operationId: draft.operationId, name: list.name, kind: list.kind }])
+    expect(await storage.claimAccountDraft(draft)).toMatchObject({ neverDispatched: false })
+  } finally { await storage.close() }
+})
+
+it('keeps the existing unique-name guard for unsent draft edits', async () => {
+  const { storage, list } = await fixture()
+  try {
+    const [draft] = await storage.readAccountDraftLists(accountA)
+    await storage.saveAccountDraftList(accountA, { ...list, id: crypto.randomUUID(), name: 'Занято' })
+    await expect(storage.editUnsentAccountDraft(accountA, list.id, draft.operationId, { name: '  ЗАНЯТО ' })).rejects.toThrow('уже существует')
+    expect((await storage.readAccountDraftLists(accountA)).find(row => row.id === list.id)).toMatchObject({ name: list.name, operationId: draft.operationId })
+  } finally { await storage.close() }
 })

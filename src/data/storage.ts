@@ -97,6 +97,8 @@ export interface AccountDraftList extends ShoppingListRecord {
   accountId: string
   operationId: string
   nameConflict?: boolean
+  /** Only explicit true proves that this creation has never been claimed. */
+  neverDispatched?: boolean
 }
 interface ScopedDraftList extends AccountDraftList { key: string }
 type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt'>
@@ -382,8 +384,9 @@ export function createStorage(name = 'shopping-app') {
   const listSyncLedger = new ListSyncLedger()
   const blockedListeners = new Set<() => void>()
   let upgradeBlocked = false
-  // v21 prevents a pre-successor client from opening and dropping durable follow-up edits.
-  const database = openDB<ShoppingDB>(name, 21, {
+  // v22 fences older senders which could dispatch drafts without a durable claim.
+  // Existing drafts without explicit neverDispatched are conservatively immutable.
+  const database = openDB<ShoppingDB>(name, 22, {
     upgrade(db, oldVersion, _newVersion, tx) {
       if (!db.objectStoreNames.contains('installationIdentity')) db.createObjectStore('installationIdentity')
       if (!db.objectStoreNames.contains('accountDeletions')) db.createObjectStore('accountDeletions', { keyPath: 'accountId' })
@@ -1840,7 +1843,69 @@ export function createStorage(name = 'shopping-app') {
           tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
         ])
         assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : [])], list.id, name)
-        await store.put({ ...list, name, key, accountId, updatedAt: Date.now(), operationId: crypto.randomUUID(), nameConflict: undefined })
+        await store.put({ ...list, name, key, accountId, updatedAt: Date.now(), operationId: crypto.randomUUID(), nameConflict: undefined, neverDispatched: true })
+        await markListsChanged(registry, { accountId })
+        await done
+      } catch (error) {
+        try { tx.abort() } catch { /* already closed */ }
+        await done.catch(() => {})
+        throw error
+      }
+    },
+    /** Freeze the creation payload before any network call. Old drafts remain
+     * replayable, but never become editable merely because delivery is unknown. */
+    async claimAccountDraft(draft: AccountDraftList): Promise<AccountDraftList | undefined> {
+      const tx = (await database).transaction(['accountDeletions', 'accountDraftLists'], 'readwrite')
+      const store = tx.objectStore('accountDraftLists')
+      const key = accountKey(draft.accountId, draft.id)
+      const current = await store.get(key)
+      if (await tx.objectStore('accountDeletions').get(draft.accountId) ||
+          !current || current.operationId !== draft.operationId || current.nameConflict) {
+        await tx.done
+        return undefined
+      }
+      const claimed = { ...current, neverDispatched: false }
+      await store.put(claimed)
+      await tx.done
+      const { key: _key, ...record } = claimed
+      return record
+    },
+    /** Edit only a creation which provably has not been dispatched. The same
+     * transaction excludes concurrent claims, deletion and completion. */
+    async editUnsentAccountDraft(accountId: string, id: string, expectedOperation: string,
+      changes: Partial<Pick<ShoppingListRecord, 'name' | 'kind' | 'symbol'>>): Promise<void> {
+      const tx = (await database).transaction(['accountDeletions', 'accountDraftLists', 'accountListMappings',
+        'localProfileRegistry', 'accountCompletionRequests', 'accountCompletions'], 'readwrite')
+      const done = tx.done
+      void done.catch(() => {})
+      try {
+        const registry = tx.objectStore('localProfileRegistry')
+        if (await tx.objectStore('accountDeletions').get(accountId) ||
+            !(await registry.get('device'))?.registry.profiles.some(row => row.cloudAccountId === accountId))
+          throw new Error('Локальная копия аккаунта недоступна.')
+        const key = accountKey(accountId, id)
+        const store = tx.objectStore('accountDraftLists')
+        const current = await store.get(key)
+        if (!current || current.operationId !== expectedOperation ||
+            current.neverDispatched !== true || current.nameConflict)
+          throw new Error('Создание списка уже могло быть отправлено. Дождитесь синхронизации.')
+        const [drafts, bindings, requests, intents] = await Promise.all([
+          store.index('byAccount').getAll(accountId),
+          tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
+          tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),
+          tx.objectStore('accountCompletions').index('byAccount').getAll(accountId),
+        ])
+        if (bindings.some(row => row.localListId === id || mergeTouches(row.pendingMerge, id)) ||
+            requests.some(row => row.localListId === id) || intents.some(row => row.intent.localListId === id))
+          throw new Error('Сначала дождитесь завершения операции со списком.')
+        const name = (changes.name ?? current.name).trim()
+        const kind = changes.kind ?? current.kind
+        const symbol = changes.symbol ?? current.symbol
+        if (!name || name.length > 120 || (kind !== 'permanent' && kind !== 'oneoff') || !symbol.trim())
+          throw new Error('Недопустимые параметры списка.')
+        assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : []),
+          ...[...projectListMetadata(bindings)].map(([id, row]) => ({ id, name: row.name }))], id, name)
+        await store.put({ ...current, name, kind, symbol, updatedAt: Date.now(), operationId: crypto.randomUUID() })
         await markListsChanged(registry, { accountId })
         await done
       } catch (error) {
