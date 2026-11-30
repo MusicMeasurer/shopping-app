@@ -44,7 +44,11 @@ export async function applyCloudListMerge(client: Pick<SupabaseClient, 'rpc'>, s
     p_operation: operationId, p_source: source.remoteListId, p_target: target.remoteListId,
     p_source_revision: sourceRevision, p_target_revision: targetRevision, p_items,
   })
-  if (error?.code === '40001' || error?.code === '42501') throw new ListMergeConflict()
+  // Only an explicit legacy domain rejection proves that the server checked
+  // the operation and found no prior receipt. A generic ACL/serialization
+  // failure or protocol transition must retain the immutable pending merge.
+  if ((error?.code === '40001' && error.message === 'List merge revision conflict') ||
+      (error?.code === '42501' && error.message === 'Personal list unavailable')) throw new ListMergeConflict()
   if (error?.code === '22023') throw new Error('Проверьте названия, количество и единицы измерения.')
   if (error || data?.operation_id !== operationId || data?.source_id !== source.remoteListId || data?.target_id !== target.remoteListId)
     throw new Error('Объединение не подтверждено. Проверьте результат повторно.')

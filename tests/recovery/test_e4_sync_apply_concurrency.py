@@ -93,8 +93,9 @@ def main():
     EXCEPTION WHEN SQLSTATE '55000' THEN
       IF sqlerrm<>'Incompatible synchronization protocol' THEN RAISE; END IF;
     END $$;
-    UPDATE shoppingapp_sync.protocol SET phase='v2' WHERE singleton;
     """)
+    from test_e4_legacy_receipt_replay import verify_legacy_replay
+    verify_legacy_replay()
     # Same immutable operation delivered concurrently: exactly one archive.
     l, item, marker, expected = fixture("same")
     op, rpc, _ = command(l, marker, expected, "all_purchased")

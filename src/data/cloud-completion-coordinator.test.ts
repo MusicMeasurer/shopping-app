@@ -95,3 +95,16 @@ it('unlocks a completion after explicit revision rejection, but preserves it aft
   expect(f.storage.discardRejectedCompletion).toHaveBeenCalledWith(intent)
   expect(f.getIntents()).toEqual([])
 })
+
+
+it('retains the original legacy completion on protocol transition denial and recovers a known replay',async()=>{
+  const f=fixture()
+  await f.storage.beginAccountCompletion(intent)
+  f.rpc.mockResolvedValueOnce({data:null,error:{code:'55000',message:'Legacy operation cannot execute after protocol transition'}} as never)
+  await expect(f.coordinator.resume(intent)).rejects.toMatchObject({code:'55000'})
+  expect(f.getIntents()).toEqual([intent])
+  expect(f.storage.discardRejectedCompletion).not.toHaveBeenCalled()
+  await f.coordinator.resume(intent)
+  expect(f.getIntents()).toEqual([])
+  expect(f.rpc.mock.calls[0]).toEqual(f.rpc.mock.calls[1])
+})

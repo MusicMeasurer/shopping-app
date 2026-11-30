@@ -4,6 +4,8 @@ import { createListIntentWorker } from './list-intent-worker'
 import { createStorage } from './storage'
 import { createItem } from '../domain/shopping'
 import { makeSavedListIntent, type ListOrigin } from './list-intent-origin'
+import { applyCloudListMerge } from './cloud-list-merge'
+import { ListMergeConflict } from '../domain/list-merge'
 
 const accountId = 'account-a'
 async function fixture() {
@@ -185,4 +187,47 @@ it('preserves both offline merge snapshots without an origin and cannot send a l
   expect(await db.readQueuedListMerges(accountId)).toEqual([])
   expect(await db.readAccountItems(accountId)).toEqual(expect.arrayContaining([sourceItem,targetItem]))
   await db.close()
+})
+
+
+it('keeps an uncertain legacy merge across access/protocol rejection and restart, replaying the same prepared tuple', async () => {
+  const {db,name,source,target,expected,operationId,sourceItem,targetItem}=await fixture()
+  await db.queueLocalListMerge(accountId,expected,new Map(),operationId)
+  const [pending]=await db.readQueuedListMerges(accountId)
+  const prepared=await db.prepareQueuedListMerge(accountId,pending,{sourceRevision:2,targetRevision:4})
+  expect(prepared).toBeDefined()
+  const rpc=vi.fn().mockResolvedValueOnce({data:null,error:{code:'42501',message:'permission denied for function merge_e4_personal_lists'}})
+    .mockResolvedValueOnce({data:null,error:{code:'55000',message:'Legacy operation cannot execute after protocol transition'}})
+    .mockResolvedValueOnce({data:{operation_id:operationId,source_id:source.id,target_id:target.id},error:null})
+  const invoke=(row:NonNullable<typeof prepared>)=>applyCloudListMerge({rpc} as never,{...row.expected,...row.revisions},
+    row.source,row.target,new Map(row.choices),row.operationId)
+  await expect(invoke(prepared!)).rejects.not.toBeInstanceOf(ListMergeConflict)
+  await db.close()
+  const reopened=createStorage(name)
+  try {
+    const [persisted]=await reopened.readQueuedListMerges(accountId)
+    expect(persisted).toEqual(prepared)
+    await expect(invoke(persisted)).rejects.not.toBeInstanceOf(ListMergeConflict)
+    expect(await reopened.readQueuedListMerges(accountId)).toEqual([prepared])
+    expect(await reopened.readAccountItems(accountId)).toEqual(expect.arrayContaining([sourceItem,targetItem]))
+    await expect(reopened.saveAccountItemsToSync(accountId,[createItem(target.id,'Blocked')])).rejects.toThrow(/Объединение/)
+    await invoke(persisted)
+    expect(rpc.mock.calls[0]).toEqual(rpc.mock.calls[1])
+    expect(rpc.mock.calls[0]).toEqual(rpc.mock.calls[2])
+    const moved={...sourceItem,id:crypto.randomUUID(),listId:target.id}
+    await reopened.finishQueuedListMerge(accountId,persisted,[{item:moved,version:1},{item:targetItem,version:3}])
+    expect(await reopened.hasAccountSyncWork(accountId)).toBe(false)
+    expect(await reopened.readAccountItems(accountId)).toEqual(expect.arrayContaining([moved,targetItem]))
+  }finally{await reopened.close()}
+})
+
+it('still recognizes an explicit legacy domain conflict rather than generic access denial', async()=>{
+  const {db,source,target,expected,operationId}=await fixture()
+  const rpc=vi.fn().mockResolvedValueOnce({data:null,error:{code:'40001',message:'List merge revision conflict'}})
+    .mockResolvedValueOnce({data:null,error:{code:'42501',message:'Personal list unavailable'}})
+  const snapshot={...expected,sourceRevision:2,targetRevision:4}
+  const a={localListId:source.id,remoteListId:source.id},b={localListId:target.id,remoteListId:target.id}
+  try {
+    for(let i=0;i<2;i++)await expect(applyCloudListMerge({rpc} as never,snapshot,a,b,new Map(),operationId)).rejects.toBeInstanceOf(ListMergeConflict)
+  }finally{await db.close()}
 })
