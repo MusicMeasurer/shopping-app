@@ -3410,7 +3410,14 @@ export function createStorage(name = 'shopping-app') {
         const updates:ScopedListMapping[]=[]
         for(const origin of copies){
           const row=rows.find(r=>r.remoteListId===origin.listId)
-          if(!row||!row.metadata||row.cloudRevision!==origin.snapshot.revision||
+          // An acknowledged ordinary mutation can carry a newer list
+          // revision than the last cached list-feed metadata. These steps
+          // were validated when their receipts were committed; never use
+          // prospective pending steps here. The exact local items below
+          // must still match the fresh server snapshot.
+          const confirmedRevision=row?.originSteps?.reduce((latest,step)=>Math.max(latest,step.listRevision),
+            row.cloudRevision??-1)??row?.cloudRevision
+          if(!row||!row.metadata||confirmedRevision!==origin.snapshot.revision||
             row.metadata.name!==origin.snapshot.name||row.metadata.kind!==origin.snapshot.kind||
             hasOriginWork(row,rows,operations,versions,requests,completions)||
             (row.origin&&Date.parse(row.origin.issuedAt)>Date.parse(origin.issuedAt))){
@@ -3424,7 +3431,7 @@ export function createStorage(name = 'shopping-app') {
               remote.purchased!==item.purchased||remote.quantity!==(item.quantity??null)||remote.unit!==(item.unit??null)||
               Date.parse(remote.createdAt)!==item.createdAt
           })){await tx.done;return false}
-          updates.push({...row,origin,originSteps:[]})
+          updates.push({...row,origin,originSteps:[],cloudRevision:origin.snapshot.revision})
         }
         if(!isActive()){await tx.done;return false}
         for(const row of updates)await mappings.put(row)

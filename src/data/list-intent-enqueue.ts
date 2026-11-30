@@ -15,7 +15,8 @@ export async function primeListIntentOrigin(storage:Storage,accountId:string,loc
   // the server when a new online intention is actually confirmed.
   if(previous?.ownerId===accountId&&previous.listId===mapping.remoteListId&&
     previous.snapshot.name===mapping.metadata.name&&previous.snapshot.kind===mapping.metadata.kind&&
-    mapping.cloudRevision===Math.max(previous.snapshot.revision,...(mapping.originSteps??[]).map(step=>step.listRevision)))return
+    mapping.cloudRevision!==undefined&&mapping.cloudRevision<=(mapping.originSteps??[]).reduce(
+      (latest,step)=>Math.max(latest,step.listRevision),previous.snapshot.revision))return
   if(!await storage.canRefreshAccountListOrigins(accountId,[localListId])||!server.isActive())return
   const origin=await captureListOrigin(server.client,accountId,mapping.remoteListId,server.isActive)
   if(server.isActive())await storage.cacheAccountListOrigins(accountId,[origin],server.isActive)

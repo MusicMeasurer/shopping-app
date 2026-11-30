@@ -153,3 +153,54 @@ it.each([true,false])('captures both merge origins atomically; target matches: %
     }
   }finally{await db.close()}
 })
+
+it('refreshes an unused chain after its ordinary receipt even before list-feed metadata catches up',async()=>{
+  const db=createStorage('origin-ack-'+crypto.randomUUID()),accountId=crypto.randomUUID()
+  try{
+    const {remoteListId,item,origin}=await list(db,accountId,'source','Groceries','Milk')
+    const edited={...item,name:'Green tea'},operationId=crypto.randomUUID()
+    await db.saveAccountEdit(accountId,{kind:'cloud-update',operationId,itemId:item.id,item:edited,base:item,
+      localListId:'source',remoteListId,expectedVersion:1})
+    await db.claimAccountPending(accountId,operationId)
+    await db.commitAccountReceipt(accountId,operationId,remoteListId,item.id,2,2)
+    expect(await db.readAccountPending(accountId)).toEqual([])
+    expect((await db.readAccountListMappings(accountId))[0]).toMatchObject({
+      cloudRevision:1,originSteps:[{operationId,listRevision:2,afterVersion:2}]})
+    const next=fresh(origin,{...origin.snapshot,revision:2,items:[{...origin.snapshot.items[0],name:edited.name,version:2}]})
+    const rpc=vi.fn().mockResolvedValue({data:wire(next),error:null})
+    await primeListIntentOrigin(db,accountId,'source',server(rpc))
+    expect(rpc).not.toHaveBeenCalled()
+    await enqueueCandidateCompletion(db,request(accountId,'source',remoteListId,'Groceries'),false,[edited],server(rpc))
+    const [queued]=await db.readAccountCompletionRequests(accountId)
+    expect(queued.v2?.saved.identity.marker).toBe(next.marker)
+    expect(queued.v2?.saved.payload.item_dependencies).toEqual({})
+    expect((await db.readAccountListMappings(accountId))[0]).toMatchObject({cloudRevision:2,originSteps:[]})
+  }finally{await db.close()}
+})
+
+it('rejects a delayed older capture and preserves the newer marker for the same snapshot',async()=>{
+  const db=createStorage('origin-delayed-'+crypto.randomUUID()),accountId=crypto.randomUUID()
+  try{
+    const {origin}=await list(db,accountId,'source','Groceries','Milk')
+    const next=fresh(origin)
+    expect(await db.cacheAccountListOrigins(accountId,[next])).toBe(true)
+    expect(await db.cacheAccountListOrigins(accountId,[origin])).toBe(false)
+    expect(await db.readAccountListOrigin(accountId,'source')).toEqual(next)
+  }finally{await db.close()}
+})
+
+it('does not refresh or enqueue after the account changes during capture',async()=>{
+  const db=createStorage('origin-account-change-'+crypto.randomUUID()),accountId=crypto.randomUUID()
+  try{
+    const {origin,item,remoteListId}=await list(db,accountId,'source','Groceries','Milk')
+    let active=true
+    const rpc=vi.fn().mockImplementationOnce(async()=>{
+      active=false
+      return {data:wire(fresh(origin)),error:null}
+    })
+    await expect(enqueueCandidateCompletion(db,request(accountId,'source',remoteListId,'Groceries'),false,[item],
+      {client:{rpc} as never,isActive:()=>active})).rejects.toThrow('Аккаунт изменился')
+    expect(await db.readAccountListOrigin(accountId,'source')).toEqual(origin)
+    expect(await db.readAccountCompletionRequests(accountId)).toEqual([])
+  }finally{await db.close()}
+})
