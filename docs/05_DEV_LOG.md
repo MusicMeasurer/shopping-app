@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 (fix tests), CI/Hosted открыты; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-account-email-fix).
+3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 принят; создание списка — ограничение офлайн; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-create-scope).
 
 ## 30.11 · Массовое удаление A на iPhone
 
