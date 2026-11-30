@@ -49,7 +49,6 @@ def verify_guarded_gc():
             worker.result()
 
     owner,marker,pending,terminal=map(str,(uuid4(),uuid4(),uuid4(),uuid4()))
-    sql("UPDATE shoppingapp_sync.retention SET complete_since=clock_timestamp()-interval '120 days'")
     sql(f"""INSERT INTO auth.users(id) VALUES ('{owner}');
       INSERT INTO shoppingapp_sync.origin(owner_id,marker,list_id,snapshot,issued_at) VALUES
         ('{owner}','{marker}',gen_random_uuid(),'{{}}',clock_timestamp()-interval '91 days'),
@@ -60,7 +59,9 @@ def verify_guarded_gc():
       INSERT INTO shoppingapp_sync.origin(owner_id,list_id,snapshot,issued_at)
         SELECT '{owner}',gen_random_uuid(),'{{}}',clock_timestamp()-interval '91 days' FROM generate_series(1,1000);
       INSERT INTO shoppingapp_sync.origin(owner_id,list_id,snapshot,issued_at)
-        VALUES ('{owner}',gen_random_uuid(),'{{}}',clock_timestamp()-interval '89 days');""")
+        SELECT '{owner}',gen_random_uuid(),'{{}}',
+        greatest(clock_timestamp()-interval '89 days',complete_since+interval '1 millisecond')
+      FROM shoppingapp_sync.retention;""")
     # Account deletion keeps its own lock order. If it has an uncommitted
     # cascade, the collector must roll back rather than advance its watermark.
     watermark=sql("SELECT complete_since FROM shoppingapp_sync.retention")
