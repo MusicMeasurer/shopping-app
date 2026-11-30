@@ -317,3 +317,13 @@ SELECT
     JOIN pg_proc p ON p.oid = to_regprocedure(signature)) AS bodies_match;
 ROLLBACK;
 ```
+
+<a name="sync-ui-43-managed-049-installed"></a>
+
+### 30.11 · 4.3 · Закрытая установка 049 на полигоне
+
+Илья отдельно подтвердил закрытую установку. Supabase `shoppingapp-migration-lab` (`gmrqeubhotjpmtwokfeq`), PostgreSQL 17.11. Исходник 049 взят из [e4f84d1](https://github.com/MusicMeasurer/shopping-app/commit/e4f84d1521041eb8c38389eaec3f8e1141b119ea). Git blob `1960848e5d5abd1ab670a4e43235659fabe06227` и SHA-256 `c5ab77d429ef4922dbffb401294a503f9be2a37c213f6c32fad3f9cca6da556f` совпали с [предварительной проверкой](#sync-ui-43-managed-049-preflight). Перед установкой фаза legacy, 049 отсутствовала, снимок показывал 0 других клиентских транзакций. Точный SQL применён целиком, запись Supabase `20261130094416 e4_049_list_intent_execution_fence_closed`.
+
+После commit фаза legacy, 16 таблиц закрытой схемы с RLS. Подтверждены закрытые EXECUTE всех девяти RPC для `anon`, `authenticated` и `service_role`, свойства нового RPC и хэши пяти функций. Пять прежних RPC сохранили доступ только `authenticated` среди этих трёх ролей. На момент проверки в origin, intent и intent_fence по 0 строк, заданий cron для `shoppingapp_sync` нет. Advisor добавил одно INFO о RLS без policy (27, было 26). Категории и количества предупреждений остались прежними. Опубликованная сборка полигона 49242d5/v21. Фаза v2, открытие RPC и публикация в этой порции не выполнялись.
+
+Повторный [Hosted, attempt 2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46383623205/attempts/2) запущен на точном e4f84d1 после установки. Результат ожидается.

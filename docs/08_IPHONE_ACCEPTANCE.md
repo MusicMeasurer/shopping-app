@@ -6,7 +6,7 @@
 
 ### С чего начать сегодня
 
-**30.11 · Текущая контрольная сборка 49242d5 на полигоне с закрытой 048, фаза legacy.** [Публикация success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46331169091); IndexedDB v21. Сначала [ФТ-16 и связанные непринятые проверки](#ft-16-sync-workspace) на одном iPhone. Прежняя сводка ниже сохраняется как историческая; ФТ-01–16 и результаты не перенумеровывать. Исторические результаты на 047 относятся к состоянию до установки 048.
+**30.11 · Текущая контрольная сборка 49242d5 на полигоне с закрытой 049, фаза legacy.** [Публикация success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46331169091); IndexedDB v21. Сначала [ФТ-16 и связанные непринятые проверки](#ft-16-sync-workspace) на одном iPhone. Прежняя сводка ниже сохраняется как историческая; ФТ-01–16 и результаты не перенумеровывать. Исторические результаты на 047 относятся к состоянию до установки 048.
 
 **[Открыть тестовое приложение](https://musicmeasurer.github.io/shopping-app-preview/integration/)** · [ревизия опубликованной сборки](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt).
 
