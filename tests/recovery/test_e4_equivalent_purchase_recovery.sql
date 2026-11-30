@@ -49,7 +49,7 @@ begin
    then raise exception 'Recovery evidence changed % %',scenario,receipt; end if;
    if scenario='equal' then
      if decision->'result'->>'equivalent_item_id' is distinct from existing::text
-       or decision->'result'->'equivalent_snapshot'->>'quantity' is distinct from '2'
+       or (decision->'result'->'equivalent_snapshot'->>'quantity')::numeric is distinct from 2::numeric
        or exists(select from public.shopping_items where id=(decision->>'new_item_id')::uuid)
        or (select count(*) from public.shopping_items where list_id=l and deleted_at is null)<>1
      then raise exception 'Equivalent recovery created a duplicate %',receipt; end if;
