@@ -271,3 +271,49 @@
 Коммит [e4f84d1](https://github.com/MusicMeasurer/shopping-app/commit/e4f84d1521041eb8c38389eaec3f8e1141b119ea). В тесте WebKit версия 21 получает VersionError при попытке открыть IndexedDB v22 после сохранения операции. Клиент v22 после перезапуска повторно получает доказательство и проводит явную сверку через экран синхронизации. Старый ключ сохраняет серверный запрет. [Матрица проверки](TEST_RESULTS.md#sync-ui-43-integrated-candidate-results).
 
 До переключения среды остаются отдельное согласование закрытой установки 049, проверка ACL/перехода и ёмкости хранения запретов, сквозной проход через управляемый RPC и физическая приёмка iPhone. Если удаление доказано, а получатель недоступен, можно явно принять актуальное состояние. Если судьба исходного объекта неизвестна, намерение остаётся в очереди. Новый товар или список появляется только после отдельного выбора. Производственные контуры в эту порцию не входят.
+
+<a name="sync-ui-43-managed-049-preflight"></a>
+
+### 30.11 · 4.3 · Предварительная проверка закрытой установки 049
+
+Основа [e4f84d1](https://github.com/MusicMeasurer/shopping-app/commit/e4f84d1521041eb8c38389eaec3f8e1141b119ea). Последняя запись Supabase `20261130031308 e4_048_sync_intent_foundation_closed`. Проверялся только `shoppingapp-migration-lab` (`gmrqeubhotjpmtwokfeq`), PostgreSQL 17.11. В транзакции только для чтения подтверждены фаза legacy, 15/15 таблиц с RLS, закрытая схема и восемь закрытых RPC 048, сохранённые полномочия пяти legacy RPC, отсутствие таблицы и RPC 049, ноль origin/intent и заданий cron для `shoppingapp_sync`. `assert_cutover_ready()` успешно завершился. Хэши его тела и тел `lock_intent`, `lock_existing_intent` и `collect` совпали с SQL 048. При снимке активности клиентских транзакций не было. Повторить снимок непосредственно перед установкой, поскольку он отражает только момент наблюдения. Нулевой серверный счётчик v2 не гарантирует пустую очередь IndexedDB на устройствах.
+
+Точный [SQL 049](https://github.com/MusicMeasurer/shopping-app/blob/e4f84d1521041eb8c38389eaec3f8e1141b119ea/cloud/drafts/049_e4_list_intent_execution_fence.sql) имеет Git blob `1960848e5d5abd1ab670a4e43235659fabe06227` и SHA-256 `c5ab77d429ef4922dbffb401294a503f9be2a37c213f6c32fad3f9cca6da556f`. Он устанавливается целиком в транзакции. Штатный проверяющий RPC-перечень 048 охватывает восемь функций. Девятый RPC 049 и таблица запретов проверяются отдельно. Существующий запрет перехода v2 → legacy сохраняется.
+
+| Шаг | Что проверить |
+|---|---|
+| Закрытая установка 049 после отдельного поручения | Сверить project ref, SHA исходника, последнюю миграцию и фазу legacy. Снять свежий снимок активных транзакций. Применить только точный SQL 049. После commit прочитать запись миграции, фазу legacy, отсутствие cron, закрытые ACL восьми RPC 048 и девятого RPC 049, RLS и полномочия таблицы. Сопоставить тела пяти функций с ожидаемыми хэшами. Затем подтвердить Hosted совместимости на e4f84d1. |
+| Подготовка отдельного перехода v2 | Подтвердить завершение старых очередей и согласовать окно. Использовать точный предохранитель 048 и отдельную проверку 049. Фаза и полномочия рассматриваются вместе. Для испытания v2 нужен отдельный сценарий с тестовыми аккаунтами, исходными маркерами и квитанциями. Штатный Hosted нацелен на legacy и включает вызовы старых RPC. |
+| Публикация для ФТ-17 после отдельного поручения | Репозиторий preview сейчас закреплён на 49242d5, его workflow собирается без флага нового протокола. Для будущей публикации нужен точный кандидат и `VITE_LIST_INTENTS_V2=true` на том же URL и с прежними manifest ID и scope. Изменение main в preview запускает публикацию, поэтому подготовка проверяется локальной сборкой. После выкладки сверить revision.txt и ревизию на iPhone. |
+
+Предохранители после закрытой установки 049 проверены в одноразовом PostgreSQL 17.12 без перехода v2. Штатный guard прошёл, пять дополнительных результатов положительны: legacy, RLS, свойства RPC, закрытые EXECUTE и совпадение тел. Ожидаемые MD5 тел в порядке `require_unfenced_intent`, `lock_intent`, `lock_existing_intent`, `collect`, `fence_e4_list_intent_v2`: `542ea08a23822b5df6868f5c637b1911`, `19bcc0a9c7302b6ee47035d16b5a4de4`, `3119c63832216cae28f164f0c28f23d7`, `1c35de3b344dc0ced98948aadb1cae6b`, `c7867dda85f32feaaba1e2a54efcb6b6`. Ошибка до commit оставляет прежнюю схему. Расхождение после commit блокирует переход и требует отдельного разбора с сохранением данных и истории миграций.
+
+Локальная сборка e4f84d1 с путём preview и флагом v2 прошла проверку manifest ID, start_url, scope и сервис-воркера. По HTTP полигон отдаёт 49242d546006c4a1c00fb68e887aca772519d50c. [ФТ-17](../../08_IPHONE_ACCEPTANCE.md#ft-17-sync-intent-v2) подготовлен, запуск ждёт перехода и публикации. Advisor полигона сохранил 26 INFO RLS без policy и прежние категории предупреждений о доступных SECURITY DEFINER и проверке утечек паролей. Закрытое состояние RPC сверялось по фактическим полномочиям ролей. [Документация Supabase по полномочиям](https://supabase.com/docs/guides/api/securing-your-api).
+
+Проверка только для чтения после закрытой установки 049. Ожидаемые значения в итоговой строке — пять `true`.
+
+```sql
+BEGIN READ ONLY;
+SELECT shoppingapp_sync.assert_cutover_ready();
+WITH target AS (
+  SELECT to_regprocedure('public.fence_e4_list_intent_v2(uuid,uuid,jsonb)') AS rpc,
+         to_regclass('shoppingapp_sync.intent_fence') AS rel
+), roles(role) AS (VALUES ('anon'), ('authenticated'), ('service_role')),
+expected(signature, body_md5) AS (VALUES
+  ('shoppingapp_sync.require_unfenced_intent(uuid,uuid)','542ea08a23822b5df6868f5c637b1911'),
+  ('shoppingapp_sync.lock_intent(uuid,uuid,jsonb)','19bcc0a9c7302b6ee47035d16b5a4de4'),
+  ('shoppingapp_sync.lock_existing_intent(uuid,uuid,uuid)','3119c63832216cae28f164f0c28f23d7'),
+  ('shoppingapp_sync.collect()','1c35de3b344dc0ced98948aadb1cae6b'),
+  ('public.fence_e4_list_intent_v2(uuid,uuid,jsonb)','c7867dda85f32feaaba1e2a54efcb6b6')
+)
+SELECT
+  (SELECT phase = 'legacy' FROM shoppingapp_sync.protocol WHERE singleton) AS legacy,
+  EXISTS (SELECT FROM target JOIN pg_class c ON c.oid = rel WHERE c.relrowsecurity) AS fence_rls,
+  EXISTS (SELECT FROM target JOIN pg_proc p ON p.oid = rpc JOIN pg_namespace n ON n.nspname = 'shoppingapp_sync'
+          WHERE p.prosecdef AND p.proowner = n.nspowner AND p.proconfig = ARRAY['search_path=""']) AS fence_rpc_properties,
+  (SELECT count(*) = 3 AND bool_and(NOT has_function_privilege(role,rpc,'EXECUTE')) FROM target CROSS JOIN roles
+    WHERE rpc IS NOT NULL) AS fence_rpc_closed,
+  (SELECT count(*) = 5 AND bool_and(md5(p.prosrc) = body_md5) FROM expected
+    JOIN pg_proc p ON p.oid = to_regprocedure(signature)) AS bodies_match;
+ROLLBACK;
+```
