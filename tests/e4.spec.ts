@@ -1067,3 +1067,124 @@ test('marks and clears all items in the active local list without completing it'
   await expect(tea).not.toBeChecked()
   await expect(coffee).not.toBeChecked()
 })
+
+
+test('E4 v2 projection: partial outcomes and exact item conflict survive visibility changes and reload',async({page})=>{
+  await page.goto('/shopping-app/')
+  await expect(page.getByRole('heading',{name:'Продукты',exact:true})).toBeVisible()
+  // Presentation fixture at a durable receipt boundary. Worker/receipt
+  // validation is tested separately; this tests the actual application UI.
+  await page.evaluate(async()=>{
+    const db=await new Promise<IDBDatabase>((resolve,reject)=>{
+      const request=indexedDB.open('shopping-app')
+      request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)
+    })
+    const accountId=crypto.randomUUID(),profileId=crypto.randomUUID(),remoteListId=crypto.randomUUID(),
+      marker=crypto.randomUUID(),operationId=crypto.randomUUID(),localListId='groceries'
+    const key=(id:string)=>JSON.stringify([accountId,id])
+    const createdAt=Date.now()
+    const item=(name:string,listId=localListId)=>({id:crypto.randomUUID(),listId,name,purchased:false,createdAt})
+    const [deleted,preserved,disputed,pending,added]=['Удалённая покупка','Сохранённая покупка','Спорная покупка','Ожидающая покупка','Новая спорная покупка'].map(name=>item(name))
+    const original=[deleted,preserved,disputed,pending]
+    const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(
+      ['shoppingapp-list-v2',accountId,marker,operationId].join(':'))))
+    const hex=Array.from(digest.subarray(0,16),x=>x.toString(16).padStart(2,'0')).join('')
+    const serverId=[hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+    const fields=(i:typeof deleted)=>({name:i.name,purchased:false,quantity:null,unit:null,version:1})
+    const result=(i:typeof deleted,outcome:'deleted'|'preserved')=>({item_id:i.id,list_id:remoteListId,base_version:1,
+      final_version:outcome==='deleted'?2:1,outcome,provenance:'applied',base_snapshot:fields(i),
+      final_snapshot:{...fields(i),version:outcome==='deleted'?2:1,deleted:outcome==='deleted'},
+      archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null})
+    const conflicts=[disputed,added].map(i=>({conflict_id:crypto.randomUUID(),list_id:remoteListId,subject_kind:'item',
+      subject_id:i.id,revision:1,choices:['preserve','delete'],observed:{name:i.name}}))
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        const tx=db.transaction(['localProfileRegistry','accountListMappings','accountItems','accountItemVersions','accountCompletionRequests'],'readwrite')
+        tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error)
+        const profiles=tx.objectStore('localProfileRegistry'),profile=profiles.get('device')
+        profile.onsuccess=()=>{
+          const record=profile.result
+          record.registry.profiles.push({id:profileId,cloudAccountId:accountId,login:'partial@example.test',createdAt})
+          record.registry.activeProfileId=profileId;profiles.put(record)
+        }
+        const mappings=tx.objectStore('accountListMappings')
+        mappings.put({key:key(localListId),accountId,localListId,remoteListId,cloudRevision:1,
+          metadata:{name:'Частичное завершение',kind:'permanent',position:0}})
+        const independent='independent',otherRemote=crypto.randomUUID(),other=item('Независимая покупка',independent)
+        mappings.put({key:key(independent),accountId,localListId:independent,remoteListId:otherRemote,cloudRevision:1,
+          metadata:{name:'Другой список',kind:'permanent',position:1}})
+        for(const i of [preserved,disputed,pending,added,other])
+          tx.objectStore('accountItems').put({key:key(i.id),accountId,item:i})
+        for(const i of [...original,added,other])
+          tx.objectStore('accountItemVersions').put({key:key(i.id),accountId,itemId:i.id,
+            remoteListId:i.id===other.id?otherRemote:remoteListId,version:i.id===deleted.id?2:1})
+        tx.objectStore('accountCompletionRequests').put({key:key(remoteListId),accountId,localListId,remoteListId,
+          operationId,name:'Частичное завершение',mode:'none_purchased',fromLocalCopy:true,localKind:'permanent',createdAt,
+          items:JSON.stringify(original.map(i=>[i.id,i.name,i.purchased,null,null])),
+          v2:{delivery:'claimed',generation:2,saved:{identity:{ownerId:accountId,listId:remoteListId,marker,nonce:operationId,operationId:serverId},
+            payload:{mode:'none_purchased',nonce:operationId,source:{list_id:remoteListId,marker},item_dependencies:{},
+              expected:{source:{name:'Частичное завершение',kind:'permanent',items:Object.fromEntries(original.map(i=>[i.id,fields(i)]))}}}},
+            receipt:{operationId:serverId,state:'partial',effects:1,terminalAt:null,
+              objects:[result(deleted,'deleted'),result(preserved,'preserved')],lists:[],conflicts,decisions:[]}}})
+      })
+    }finally{db.close()}
+  })
+  await page.reload()
+  const nav=page.getByRole('navigation',{name:'Списки покупок'})
+  const card=nav.getByRole('button',{name:'Частичное завершение',exact:true})
+  const cardConflict=nav.getByRole('button',{name:'Конфликт синхронизации — Частичное завершение',exact:true})
+  const openedConflict=page.locator('.open-list-sync[data-sync-state="conflict"]')
+  const workspace=page.getByRole('dialog',{name:'Синхронизация',exact:true})
+  const row=workspace.getByRole('button',{name:/Завершение списка.*Частичное завершение/})
+  const checkWorkspace=async()=>{
+    await expect(workspace.getByRole('group',{name:'Конфликты',exact:true})).toBeVisible()
+    await expect(row).toHaveAttribute('aria-expanded','true')
+    for(const [name,status] of [['Удалённая покупка','Удалён без архива'],['Сохранённая покупка','Сохранён'],
+      ['Спорная покупка','Требуется решение'],['Ожидающая покупка','Ожидает удаления без архива'],
+      ['Новая спорная покупка','Требуется решение']]){
+      await expect(row.locator('..').locator('.sync-workspace-child').filter({hasText:name})).toContainText(status)
+    }
+    await expect(workspace.getByLabel('Незавершённые операции')).toHaveText('1')
+    await expect(workspace.getByRole('button',{name:'Отменить операцию',exact:true})).toHaveCount(0)
+    await expect(workspace.getByRole('button',{name:'Сверить с облаком',exact:true})).toBeDisabled()
+    await workspace.getByRole('button',{name:'Закрыть синхронизацию'}).click()
+    await expect(workspace).toHaveCount(0)
+  }
+  await expect(cardConflict).toBeVisible()
+  await cardConflict.click();await checkWorkspace()
+  await card.locator('.list-name').click()
+  await expect(card).toHaveAttribute('aria-pressed','true')
+  await expect(openedConflict).toBeVisible()
+  await openedConflict.click();await checkWorkspace()
+  const added=page.getByRole('button',{name:'Конфликт синхронизации — Новая спорная покупка',exact:true})
+  const disputed=page.getByRole('button',{name:'Конфликт синхронизации — Спорная покупка',exact:true})
+  const waiting=page.getByRole('button',{name:'Ожидание синхронизации — Ожидающая покупка',exact:true})
+  await expect(added).toBeVisible()
+  await added.click();await checkWorkspace()
+  await expect(disputed).toHaveCount(0);await expect(waiting).toHaveCount(0)
+  await expect(page.getByRole('checkbox',{name:'Сохранённая покупка',exact:true})).toBeDisabled()
+  await expect(page.getByText('Удалённая покупка',{exact:true})).toHaveCount(0)
+  await expect(page.getByLabel('Что нужно купить?',{exact:false})).toBeDisabled()
+  await page.locator('.profile-menu-trigger').click()
+  await page.getByRole('button',{name:'Синхронизация (1)',exact:true}).click()
+  await checkWorkspace()
+  // Both card geometries; click the actual indicator, not the underlying card.
+  await page.getByRole('button',{name:'Настройки',exact:true}).click()
+  const settings=page.getByRole('dialog',{name:'Настройки приложения'})
+  const visibility=settings.getByRole('checkbox',{name:/Отображать удаляемые/})
+  await expect(visibility).not.toBeChecked()
+  await visibility.check()
+  await settings.getByRole('group',{name:'Размер карточек списков'}).getByRole('radio',{name:/Стандартный/}).check()
+  await settings.getByRole('group',{name:'Размер содержимого списка покупок'}).getByRole('radio',{name:'Стандартный',exact:true}).check()
+  await settings.getByRole('button',{name:'Сохранить',exact:true}).click()
+  await expect(disputed).toBeVisible();await expect(waiting).toBeVisible()
+  await expect(page.getByRole('button',{name:'Конфликт синхронизации — Ожидающая покупка',exact:true})).toHaveCount(0)
+  await disputed.click();await checkWorkspace()
+  await waiting.click();await checkWorkspace()
+  await page.reload()
+  await card.locator('.list-name').click()
+  await expect(disputed).toBeVisible();await expect(waiting).toBeVisible()
+  await expect(openedConflict).toBeVisible()
+  await nav.getByRole('button',{name:'Другой список',exact:true}).locator('.list-name').click()
+  await expect(page.getByRole('checkbox',{name:'Независимая покупка',exact:true})).toBeEnabled()
+})
