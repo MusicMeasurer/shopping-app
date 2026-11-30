@@ -394,3 +394,13 @@ Read-only аудит 047: перечень 32 доступных функций,
 - Exact SHA [583a085](https://github.com/MusicMeasurer/shopping-app/commit/583a085f1eebfabaf3ca00ce5826e742a555fa89), [CI 46480348613](https://github.com/MusicMeasurer/shopping-app/actions/runs/46480348613) 3/3 completed/success. Unit-and-build job 142065670056: list-intent-enqueue.test.ts 14 tests passed, 78 test files passed, 2 skipped, build success. E4 acceptance и account-email completed/success.
 - [Hosted 46480348698](https://github.com/MusicMeasurer/shopping-app/actions/runs/46480348698) на том же SHA: Hosted legacy pending при сверке. Итоговая hosted-приёмка открыта. Managed v2 и физическая проверка не выполнялись; истечение marker моделировалось клиентским тестом.
 - Локальный checkout не выполнен из-за DNS github.com; проверка изменений выполнена через GitHub Actions. Подробности: [разработка A1](DEVELOPMENT.md#sync-ui-432-origin-refresh). 
+
+
+**Итог A1:** exact 583a085 [Hosted 46480348698](https://github.com/MusicMeasurer/shopping-app/actions/runs/46480348698) 2/2 completed/success, все обязательные шаги success. В сочетании с CI 3/3 — A1 принят в проверенном объёме.
+
+<a name="sync-ui-432-item-projection-results"></a>
+
+### 01.12 · A3/A4 — подтверждённые и спорные позиции, индикаторы
+
+- [44cdbf2](https://github.com/MusicMeasurer/shopping-app/commit/44cdbf2a009da43c1c6fbd7f74576f6dfb8a927b): [CI 46507675602](https://github.com/MusicMeasurer/shopping-app/actions/runs/46507675602) completed/success 3/3, unit 563 passed/4 skipped, build и обе browser jobs success. 11/11 sync-workspace-model и 21/21 list-intent-worker. Расширена регрессия partial archive, добавлены partial receipt+unknown после restart, приоритеты, предметные статусы и отрицательные проверки сохранения блокировки. [Hosted 46507675297](https://github.com/MusicMeasurer/shopping-app/actions/runs/46507675297) ещё выполняется.
+- [7a19b1a](https://github.com/MusicMeasurer/shopping-app/commit/7a19b1a8810b3c114648549086d013572851d517): дополнительный целевой WebKit тест в tests/e4.spec.ts, [CI 46508118440](https://github.com/MusicMeasurer/shopping-app/actions/runs/46508118440) выполняется. Итог A3/A4 открыт, Hosted не зачтён заранее. [Разработка](DEVELOPMENT.md#sync-ui-432-item-projection). 
