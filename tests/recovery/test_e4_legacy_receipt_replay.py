@@ -69,6 +69,8 @@ def verify_legacy_replay():
     sql(Path("cloud/drafts/035_e4_completion_tombstones.sql").read_text())
     sql(Path("cloud/drafts/054_e4_legacy_receipt_replay.sql").read_text())
     sql("SELECT shoppingapp_sync.assert_cutover_ready();")
+    from test_e4_guarded_gc import rehearse_cutover
+    rehearse_cutover()
     for role in ("anon","service_role","authenticated"):
         assert sql(f"SELECT has_function_privilege('{role}','shoppingapp_sync.legacy_replay_phase()','execute');")=="f"
         for sig in ("public.complete_e4_list(uuid,uuid,bigint,text)","public.merge_e4_personal_lists(uuid,uuid,uuid,bigint,bigint,jsonb)"):

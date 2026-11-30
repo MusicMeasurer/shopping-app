@@ -161,3 +161,6 @@ if __name__ == "__main__":
 
     from test_e4_late_purchase_admission import verify_late_admission
     verify_late_admission(fixture)
+
+    from test_e4_guarded_gc import verify_guarded_gc
+    verify_guarded_gc()
