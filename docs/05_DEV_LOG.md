@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI 4.1–4.2
 
-4.1 и серверная 4.2 приняты; 4.3 открыта, 048 не применена; полигон 49242d5/047. [UX](archive/2026-W49/DEVELOPMENT.md#ux-1130). [Детали](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+4.1 и серверная 4.2 приняты; 4.3 открыта, 048 не применена; полигон 49242d5/047. ФТ-16.1 ✓. [UX](archive/2026-W49/DEVELOPMENT.md#ux-1130). [Детали](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
 
 ## 30.11 · Массовое удаление A на iPhone
 
