@@ -348,3 +348,22 @@ Read-only аудит 047: перечень 32 доступных функций,
 **GitHub Actions на c5f3d22.** [CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46373243712) 3/3, [SQL recovery](https://github.com/MusicMeasurer/shopping-app/actions/runs/46373243748) success, [SQL static](https://github.com/MusicMeasurer/shopping-app/actions/runs/46373243600) success. [Hosted](https://github.com/MusicMeasurer/shopping-app/actions/runs/46373243668) 2/2, все шаги успешны. Auth A/B, RLS, RPC, offline и квитанции (141694730147), облачные архив, восстановление, конфликт двух устройств и диагностическая регрессия (141696451687). Hosted проверяет совместимость с закрытой 048, 049 проходила в изоляции.
 
 Пользовательская приёмка и работа RPC через управляемый полигон открыты. Миграция 049 проверялась только на одноразовой базе. Состояние полигона 048 legacy, сборка 49242d5/IndexedDB v21. Опубликованный [revision.txt](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=49242d5) по HTTP вернул 49242d546006c4a1c00fb68e887aca772519d50c. Изменений публикации и production в рамках порции нет.
+
+<a name="sync-ui-43-integrated-candidate-results"></a>
+
+### 30.11 · 4.3 · Итог проверки интегрированного кандидата
+
+Основа c5f3d22. Кандидат [e4f84d1](https://github.com/MusicMeasurer/shopping-app/commit/e4f84d1521041eb8c38389eaec3f8e1141b119ea), IndexedDB v22. Детализация по подзадачам: [worker](DEVELOPMENT.md#sync-ui-43-connect-worker), [исходные снимки и черновики](DEVELOPMENT.md#sync-ui-43-origin-draft), [поздние операции](DEVELOPMENT.md#sync-ui-43-late-integration), [старый клиент](DEVELOPMENT.md#sync-ui-43-integrated-verification).
+
+| Проверка | Подтверждено |
+|---|---|
+| Локальная сборка | Стандартная и сборка с явным включением кандидата и семантического feed успешны. |
+| Vitest | 532 прошли, 4 hosted-only пропущены. |
+| iPhone WebKit | 42/42 локально. |
+| WebKit + PostgreSQL 17.12 | 1/1 с реальным IndexedDB и тестовым RPC-адаптером. v21 закрыт VersionError; v22 продолжил после перезапуска, UI показал неизвестный прошлый исход и запросил явное подтверждение; старый apply отклонён сервером. |
+| PostgreSQL | Изолированная матрица 048/049, обе очередности apply/fence, архив, merge, GC, ACL и удаление аккаунта успешны. Локальный Docker-этап восстановления снимка не повторялся; код SQL совпадает с принятым корпусом c5f3d22. |
+| Хранение fence | 10 000 синтетических строк без связанных receipts заняли 1 728 512 байт таблицы и индексов, около 173 байт на ключ в одноразовом PostgreSQL. Линейная оценка для 100 000 — около 16,5 МиБ до фрагментации. Перед открытием RPC проверяются доступное место и рост по аккаунту. Удаление записи запрета как способ освободить место не используется. |
+
+[CI 46383623054](https://github.com/MusicMeasurer/shopping-app/actions/runs/46383623054) и [Hosted 46383623205](https://github.com/MusicMeasurer/shopping-app/actions/runs/46383623205) запущены на e4f84d1. Итог обоих запусков в этой контрольной точке ожидается.
+
+Схемы 048/049 в Git не менялись. Управляемый полигон остаётся 048 legacy и 49242d5/v21. Сборка с включённым новым протоколом на полигон не выкладывалась. Полный Hosted на кандидате проверяет прежнюю совместимость; сквозной v2 сценарий остаётся изолированным до отдельной команды.
