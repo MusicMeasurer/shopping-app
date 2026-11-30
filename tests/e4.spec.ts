@@ -1142,7 +1142,7 @@ test('E4 v2 projection: partial outcomes and exact item conflict survive visibil
     for(const [name,status] of [['Удалённая покупка','Удалён без архива'],['Сохранённая покупка','Сохранён'],
       ['Спорная покупка','Требуется решение'],['Ожидающая покупка','Ожидает удаления без архива'],
       ['Новая спорная покупка','Требуется решение']]){
-      await expect(row.locator('..').locator('.sync-workspace-child').filter({hasText:name})).toContainText(status)
+      await expect(row.locator('..').locator('.sync-workspace-child').filter({has:page.getByText(name,{exact:true})})).toContainText(status)
     }
     await expect(workspace.getByLabel('Незавершённые операции')).toHaveText('1')
     await expect(workspace.getByRole('button',{name:'Отменить операцию',exact:true})).toHaveCount(0)
