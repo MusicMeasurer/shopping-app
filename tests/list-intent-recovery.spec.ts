@@ -4,6 +4,7 @@ import { test, expect } from '@playwright/test'
 import { build } from 'vite'
 import type { createStorage } from '../src/data/storage'
 import type { createListIntentWorker } from '../src/data/list-intent-worker'
+import type { mountListIntentWorkspace } from './support/list-intent-workspace'
 import type { makeSavedListIntent, captureListOrigin } from '../src/data/list-intent-origin'
 
 declare global {
@@ -13,6 +14,7 @@ declare global {
       createListIntentWorker: typeof createListIntentWorker
       makeSavedListIntent: typeof makeSavedListIntent
       captureListOrigin: typeof captureListOrigin
+      mountListIntentWorkspace: typeof mountListIntentWorkspace
     }
     recoveryRpc(method:string,args:Record<string,unknown>):Promise<{data:unknown;error:null|string}>
   }
@@ -63,13 +65,14 @@ test('a claimed operation stays locked after a lost fence reply until reviewed i
   })
 
   const bundle=await build({
-    configFile:false, logLevel:'error',
+    configFile:false,logLevel:'error',esbuild:{jsx:'automatic'},define:{'process.env.NODE_ENV':'"production"'},
     plugins:[{name:'list-intent-recovery-test',resolveId(id){if(id==='recovery-test'||id.endsWith('/recovery-test'))return '\0recovery-test'},
       load(id){if(id==='\0recovery-test')return `
         import {createStorage} from '/src/data/storage'
         import {createListIntentWorker} from '/src/data/list-intent-worker'
         import {makeSavedListIntent,captureListOrigin} from '/src/data/list-intent-origin'
-        window.recovery={createStorage,createListIntentWorker,makeSavedListIntent,captureListOrigin}
+        import {mountListIntentWorkspace} from '/tests/support/list-intent-workspace'
+        window.recovery={createStorage,createListIntentWorker,makeSavedListIntent,captureListOrigin,mountListIntentWorkspace}
       `}}],
     build:{write:false,lib:{entry:'recovery-test',name:'RecoveryTest',formats:['iife']}},
   })
@@ -106,22 +109,40 @@ test('a claimed operation stays locked after a lost fence reply until reviewed i
     revision=2
     if(realSQL)sql(`UPDATE public.shopping_lists SET name='Renamed',revision=revision+1 WHERE id='${listId}';`)
     const recovered=await page.evaluate(async({key,dbName,generation})=>{
+      const oldClient=await new Promise<string>((resolve,reject)=>{
+        const request=indexedDB.open(dbName,21)
+        request.onerror=()=>resolve(request.error?.name??'unknown')
+        request.onsuccess=()=>{request.result.close();reject(new Error('Old client opened the new database'))}
+        request.onblocked=()=>reject(new Error('Unexpected upgrade block'))
+      })
       const storage=window.recovery.createStorage(dbName)
       const worker=window.recovery.createListIntentWorker(storage,{rpc:window.recoveryRpc} as never,key.accountId,()=>true)
       const result=await worker.fenceClaimed(key,generation)
       const review=await worker.reviewClaimed(key)
       if(!review)throw new Error('Missing fenced review')
       const lockedBefore=await storage.hasAccountSyncWork(key.accountId)
-      const accepted=await worker.confirmClaimedReview(key,review,'accept-current')
+      window.recovery.mountListIntentWorkspace(storage,{rpc:window.recoveryRpc} as never,key.accountId)
+      return {oldClient,result,review,lockedBefore}
+    },{key,dbName,generation:staged.generation})
+    expect(recovered).toMatchObject({oldClient:'VersionError',result:{kind:'saved',state:{fence:{operationId:staged.saved.identity.operationId}}},
+      review:{receipt:{state:'unknown'},comparison:[{current:{name:'Renamed'}}]},lockedBefore:true})
+    const workspace=page.getByRole('dialog',{name:'Синхронизация'})
+    await expect(workspace.getByRole('button',{name:'Принять состояние из облака'})).toHaveCount(0)
+    await workspace.getByRole('button',{name:'Сверить с облаком'}).click()
+    await expect(workspace.getByText('Неизвестен',{exact:true})).toBeVisible()
+    await expect(workspace.getByText('Renamed · постоянный',{exact:true})).toBeVisible()
+    await workspace.getByRole('button',{name:'Принять состояние из облака'}).click()
+    await expect(workspace.getByText('Все данные синхронизированы')).toBeVisible()
+    const after=await page.evaluate(async({key,dbName,review})=>{
+      const storage=window.recovery.createStorage(dbName)
+      const worker=window.recovery.createListIntentWorker(storage,{rpc:window.recoveryRpc} as never,key.accountId,()=>true)
       const acceptedTwice=await worker.confirmClaimedReview(key,review,'accept-current')
       const mappings=await storage.readAccountListMappings(key.accountId)
       const lockedAfter=await storage.hasAccountSyncWork(key.accountId)
       await storage.close()
-      return {result,review,lockedBefore,lockedAfter,accepted,acceptedTwice,mappings}
-    },{key,dbName,generation:staged.generation})
-    expect(recovered).toMatchObject({result:{kind:'saved',state:{fence:{operationId:staged.saved.identity.operationId}}},
-      review:{receipt:{state:'unknown'},comparison:[{current:{name:'Renamed'}}]},lockedBefore:true,lockedAfter:false,
-      accepted:true,acceptedTwice:false,mappings:[{metadata:{name:'Renamed'}}]})
+      return {acceptedTwice,mappings,lockedAfter}
+    },{key,dbName,review:recovered.review})
+    expect(after).toMatchObject({acceptedTwice:false,lockedAfter:false,mappings:[{metadata:{name:'Renamed'}}]})
     expect(requests.filter(method=>method==='apply_e4_list_intent_v2')).toHaveLength(1)
     if(realSQL){
       const identity=staged.saved.identity
