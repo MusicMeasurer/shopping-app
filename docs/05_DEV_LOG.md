@@ -4,7 +4,7 @@
 
 ## 30.11 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 принят; создание списка — ограничение офлайн; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-create-scope).
+3/4.1/4.2/ФТ-16 приняты; закрытая 048, Hosted success. 4.3: UX eada257 принят; draft fence db827cb/v22, CI открыт; unknown/expired — Work. [Детали](archive/2026-W49/DEVELOPMENT.md#ux-1130-draft-edit-fence).
 
 ## 30.11 · Массовое удаление A на iPhone
 
