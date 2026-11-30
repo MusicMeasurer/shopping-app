@@ -656,6 +656,18 @@ it('retains the claimed immutable queue and list lock when the server refuses a 
     expect((await reopened.readAccountCompletionRequests(key.accountId))[0].v2).toEqual(before)
     await expect(reopened.saveAccountItem(key.accountId,createItem(key.localListId,'Blocked'))).rejects.toThrow()
     const worker=createListIntentWorker(reopened,{rpc} as never,key.accountId,()=>true)
+    // An actual read-only review is still available at capacity, but cannot
+    // release the queue solely on the strength of the current snapshot.
+    const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+    rpc.mockResolvedValueOnce({data:unknown,error:null})
+      .mockResolvedValueOnce({data:{status:'active',list_id:key.remoteListId,item_id:null,expired:true,revision:3,kind:'permanent'},error:null})
+      .mockResolvedValueOnce({data:{position:'9',lists:[{id:key.remoteListId,owner_id:key.accountId,name:'New name',
+        kind:'permanent',position:0,revision:3}],items:[]},error:null})
+      .mockResolvedValueOnce({data:unknown,error:null})
+    const review=(await worker.reviewClaimed(key))!
+    expect(review).toMatchObject({canAcceptCurrent:false,canDiscard:false,local:saved})
+    expect(await worker.confirmClaimedReview(key,review,'accept-current')).toBe(false)
+    expect((await reopened.readAccountCompletionRequests(key.accountId))[0].v2).toEqual(before)
     const fencedAt=new Date().toISOString()
     rpc.mockResolvedValueOnce({data:{status:'fenced',owner_id:key.accountId,operation_id:saved.identity.operationId,
       source:saved.payload.source,target:null,fenced_at:fencedAt,receipt:{operation_id:saved.identity.operationId,state:'unknown'}},error:null})

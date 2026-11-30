@@ -51,6 +51,28 @@ def old_intent(owner, fixture):
     return req
 
 
+def partial_intent(owner, fixture):
+    origin = fixture("partial verified recovery", owner=owner)
+    list_id, archived, _, _ = origin
+    disputed = str(uuid.uuid4())
+    marker, snapshot = actor(owner, f"""
+      UPDATE public.shopping_lists SET kind='oneoff' WHERE id='{list_id}';
+      DO $$ BEGIN PERFORM public.apply_item_change(gen_random_uuid(),'{list_id}','add','{disputed}','Tea',true,null); END $$;
+      WITH s AS (SELECT shoppingapp_sync.capture_list('{list_id}') AS o)
+      SELECT (o).marker,(o).snapshot FROM s;
+    """).split("|", 1)
+    original = json.loads(snapshot)
+    expected = {"name": original["name"], "kind": original["kind"], "items": {
+        x["id"]: {k: v for k, v in x.items() if k not in {"id", "created_at"}} for x in original["items"]
+    }}
+    req = request(owner, (list_id, archived, marker, expected))
+    actor(owner, f"SELECT public.apply_e4_item_change(gen_random_uuid(),'{list_id}','update','{disputed}','Tea',true,1,2,'l');")
+    receipt = json.loads(actor(owner, f"SELECT public.apply_e4_list_intent_v2({req[1]});"))
+    assert receipt["state"] == "partial"
+    sql(f"UPDATE shoppingapp_sync.origin SET issued_at=clock_timestamp()-interval '91 days' WHERE marker='{marker}';")
+    return req, receipt, archived, disputed
+
+
 def race_limit(first_owner, first, second_owner, second, reason):
     # Separate lists/operation locks: the capacity row is the only shared
     # exclusive lock on the new fence path, even for one account.
@@ -59,7 +81,7 @@ def race_limit(first_owner, first, second_owner, second, reason):
         if not hold:
             expression = f"""DO $$ BEGIN PERFORM public.fence_e4_list_intent_v2({req[1]});
               RAISE EXCEPTION 'unexpected success'; EXCEPTION WHEN SQLSTATE '54000' THEN
-              IF sqlerrm<>'{reason}' THEN RAISE; END IF; END $; SELECT 'blocked';"""
+              IF sqlerrm<>'{reason}' THEN RAISE; END IF; END $$; SELECT 'blocked';"""
         return sql(f"""SET statement_timeout='10s'; BEGIN;
           DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{owner}',true); END $$;
           {expression} {"SELECT pg_sleep(2.5);" if hold else ""} COMMIT;""", app).splitlines()[0]
@@ -119,8 +141,11 @@ def verify_fence_admission(fixture):
         sql(f"UPDATE shoppingapp_sync.intent_fence SET fenced_at=clock_timestamp()-interval '25 hours' WHERE owner_id='{a}' AND operation_id IN ('{first[0]}','{second[0]}');")
         # Rolling rate resets; regular lifetime cap still preserves reserve.
         denied(a, third, "Fence account capacity exhausted")
-        retained2 = old_intent(a, fixture)
-        assert fence(a, retained2)["status"] == "fenced"
+        retained2, partial, archived, disputed = partial_intent(a, fixture)
+        partial_proof = fence(a, retained2)
+        assert partial_proof["status"] == "fenced" and partial_proof["receipt"] == partial
+        assert sql(f"SELECT count(*) FROM public.e4_archive_items WHERE source_item_id='{archived}';") == "1"
+        assert sql(f"SELECT count(*) FROM public.e4_archive_items WHERE source_item_id='{disputed}';") == "0"
         denied(a, old_intent(a, fixture), "Fence account capacity exhausted")
         assert status()["used_count"] == initial + 4
         assert status()["warning"] is True
@@ -159,19 +184,27 @@ def verify_fence_admission(fixture):
         sql("SELECT shoppingapp_sync.collect();")
         assert status()["used_count"] == initial + 6
         assert fence(a, retained)["status"] == "fenced"
+        assert fence(a, retained2)["receipt"] == partial
+        assert sql(f"SELECT count(*) FROM public.e4_archive_items WHERE source_item_id='{archived}';") == "1"
         delete_owner(a)
         assert status()["used_count"] == initial + 2
         assert fence(b, br)["status"] == "fenced"
         # The exact rejected key can be retried after capacity is available.
         assert fence(c, cr)["status"] == "fenced"
         assert status()["used_count"] == initial + 3
+        # The rolling time limit alone must recover for the exact key.
+        retry_rate = request(c, co)
+        denied(c, retry_rate, "Fence account rate exhausted")
+        sql(f"UPDATE shoppingapp_sync.intent_fence SET fenced_at=clock_timestamp()-interval '25 hours' WHERE owner_id='{c}';")
+        assert fence(c, retry_rate)["status"] == "fenced"
+        assert status()["used_count"] == initial + 4
         # A failed transaction cannot leak a capacity slot.
         rollback = request(b, bo)
         sql(f"""BEGIN; DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{b}',true); END $$;
           SELECT public.fence_e4_list_intent_v2({rollback[1]}); ROLLBACK;""")
-        assert status()["used_count"] == initial + 3
+        assert status()["used_count"] == initial + 4
         assert sql(f"SELECT count(*) FROM shoppingapp_sync.intent_fence WHERE operation_id='{rollback[0]}';") == "0"
-        print("A5_FENCE_ADMISSION preexisting/ACL/rate/account/reserve/global race/replay/GC/deletion/rollback verified", flush=True)
+        print("A5_FENCE_ADMISSION preexisting/ACL/rate/reset/account/reserve/partial/owner+global races/replay/GC/deletion/rollback verified", flush=True)
     finally:
         for owner in owners:
             if sql(f"SELECT count(*) FROM auth.users WHERE id='{owner}';") == "1":
