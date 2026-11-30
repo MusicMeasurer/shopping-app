@@ -1,3 +1,4 @@
+import { readSyncEventBatch } from './sync-event-feed'
 import { traceSync } from './sync-diagnostics'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { ListId, Item } from '../domain/shopping'
@@ -352,18 +353,23 @@ export function createAccountSync(
       const proof=await removalEvidence(operation.itemId)
       if((proof.status!=='archived'&&proof.status!=='deleted')||JSON.stringify(proof)!==JSON.stringify(conflict.lateRemoval))
         throw new Error('Состояние товара изменилось. Повторите сверку.')
-      let replacement
+      let replacement,lateMatches
       if(keepItem){
-        const list=await removalEvidence(null)
-        if(list.status!=='active')throw new Error('Исходный список недоступен. Требуется отдельное восстановление.')
         const name=replacementName===undefined?conflict.item.name:replacementName.trim()
         if(!name||name.length>120)throw new Error('Введите название товара.')
+        const batch=await readSyncEventBatch(client,accountId,undefined,isActive)
+        if(batch.kind!=='snapshot')throw new Error('Не удалось получить актуальный снимок для сверки.')
+        const current=batch.changes.find(change=>change.entity==='list'&&change.listId===remoteListId)
+        if(current?.entity!=='list'||!current.metadata)throw new Error('Исходный список недоступен. Требуется отдельное восстановление.')
+        const items=batch.changes.flatMap(change=>change.entity==='item'&&change.listId===remoteListId&&change.item?[change.item]:[])
+        if(items.some(item=>item.id===operation.itemId))throw new Error('Состояние товара изменилось. Повторите сверку.')
+        lateMatches={revision:current.metadata.revision,items:items.filter(item=>itemNameKey(item.name)===itemNameKey(name)),isActive}
         const item={...conflict.item,name,id:crypto.randomUUID(),createdAt:Date.now()}
         replacement={kind:'cloud-add' as const,operationId:crypto.randomUUID(),localListId,remoteListId,itemId:item.id,item,
           preserveCreatedAt:true as const}
       }
       assertActive()
-      await storage.reconcileRejectedEdit(accountId,operation,{serverVersion:proof.version,lateResolution:proof,replacement})
+      await storage.reconcileRejectedEdit(accountId,operation,{serverVersion:proof.version,lateResolution:proof,replacement,lateMatches})
       options.onReconciled?.()
       return
     }

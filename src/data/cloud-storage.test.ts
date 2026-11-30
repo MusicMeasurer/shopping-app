@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto'
 import { describe, expect, it, vi } from 'vitest'
 import { openDB } from 'idb'
 import { createStorage } from './storage'
+import { parseRemovalEvidence } from './list-intent-origin'
 import { createItem } from '../domain/shopping'
 
 const remoteListId = '123e4567-e89b-42d3-a456-426614174000'
@@ -318,4 +319,57 @@ it.each(['equivalent','different','stale'] as const)('handles a %s same-name pur
   expect(await db.readAccountArchive(accountId)).toBeNull()
   expect(await db.readAccountPending(crypto.randomUUID())).toEqual([])
   await db.close()
+})
+
+it.each(['equivalent','different','stale'] as const)('resolves an archived-item conflict with a %s same-name purchase',async scenario=>{
+  const {createAccountSync}=await import('./account-sync')
+  const {duplicatedItems}=await import('../domain/item-names')
+  const accountId=crypto.randomUUID(),storage=createStorage('archive-name-'+crypto.randomUUID())
+  const localListId='groceries',list={id:remoteListId,ownerId:accountId,name:'Groceries',kind:'permanent' as const,position:0,revision:1}
+  const intended={...createItem(localListId,'Milk'),quantity:2,unit:'l'}
+  const existing={...createItem(localListId,'MILK'),quantity:scenario==='different'?3:2,unit:'l'}
+  await storage.bindAccountList(accountId,localListId,remoteListId)
+  await storage.cacheAccountListMetadata(accountId,[list])
+  await storage.saveAccountItem(accountId,intended)
+  await storage.recordAccountItemVersion(accountId,remoteListId,intended.id,1)
+  await storage.cacheAccountListOrigins(accountId,[{ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:list.name,kind:list.kind,revision:1,items:[intended].map(item=>({
+      ...item,version:1,createdAt:new Date(item.createdAt).toISOString()}))}}])
+  const operationId=crypto.randomUUID()
+  await storage.saveAccountEdit(accountId,{kind:'cloud-update',operationId,itemId:intended.id,item:intended,
+    localListId,remoteListId,expectedVersion:1})
+  const operation=await storage.claimAccountPending(accountId,operationId)
+  if(operation.kind!=='cloud-update')throw new Error('fixture')
+  const wireProof={status:'archived',list_id:remoteListId,item_id:intended.id,version:2,expired:false,
+    evidence_operation_id:crypto.randomUUID(),archive_id:crypto.randomUUID(),archive_ordinal:0}
+  const lateRemoval=parseRemovalEvidence(wireProof,remoteListId,intended.id)
+  if(lateRemoval.status!=='archived')throw new Error('fixture')
+  const conflict={operationId,localListId,remoteListId,item:intended,remoteVersion:2,deleted:'cloud' as const,lateRemoval}
+  await storage.reconcileRejectedEdit(accountId,operation,{conflict})
+  await storage.importRemoteOnlyBatch(accountId,remoteListId,[{item:existing,version:1}])
+  const rpc=vi.fn(async(method:string)=>({error:null,data:method==='inspect_e4_removal_v2'?wireProof:
+    {position:'8',lists:[{...list,owner_id:accountId}],items:[{...existing,list_id:remoteListId,
+      version:scenario==='stale'?2:1,created_at:new Date(existing.createdAt).toISOString()}]}}))
+  const sync=createAccountSync(storage,{rpc} as never,{accountId,localListId,remoteListId,isActive:()=>true,v2Removal:true})
+  if(scenario==='stale'){
+    await expect(sync.resolveItemDeletion(conflict,true)).rejects.toThrow('изменились')
+    expect(await storage.readItemDeletionConflicts(accountId)).toEqual([conflict])
+    expect(await storage.readAccountPending(accountId)).toEqual([operation])
+  }else{
+    await sync.resolveItemDeletion(conflict,true)
+    const items=await storage.readAccountItems(accountId)
+    expect(items).toContainEqual(existing)
+    expect(items.some(item=>item.id===intended.id)).toBe(false)
+    expect(await storage.readItemDeletionConflicts(accountId)).toEqual([])
+    if(scenario==='equivalent'){
+      expect(items).toEqual([existing])
+      expect(await storage.readAccountPending(accountId)).toEqual([])
+    }else{
+      expect(duplicatedItems(items)[0]).toHaveLength(2)
+      expect(await storage.readAccountPending(accountId)).toMatchObject([{kind:'cloud-add',item:{name:'Milk',quantity:2}}])
+    }
+    await expect(sync.resolveItemDeletion(conflict,true)).rejects.toThrow('no longer available')
+  }
+  expect(await storage.readAccountArchive(accountId)).toBeNull()
+  await storage.close()
 })

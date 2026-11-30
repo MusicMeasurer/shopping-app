@@ -308,6 +308,25 @@ function mergePendingUpdate(row: ScopedOperation & { operation: Extract<CloudPen
     editTimes: recordEditTimes(following?.item ?? row.operation.item, item, following?.editTimes) } }
 }
 interface ScopedVersion { key: string; accountId: string; itemId: string; remoteListId: string; version: number }
+async function hasEquivalentRecovery(item:Item,remoteListId:string,existing:readonly Item[],
+  reviewed:readonly RemoteItem[],pending:readonly ScopedOperation[],readVersion:(id:string)=>Promise<ScopedVersion|undefined>){
+  const matches=existing.filter(row=>row.listId===item.listId&&itemNameKey(row.name)===itemNameKey(item.name))
+  const changed=()=>new Error('Совпадающие товары изменились. Повторите сверку.')
+  if(matches.length!==reviewed.length||new Set(reviewed.map(row=>row.id)).size!==reviewed.length)throw changed()
+  let equivalent=false
+  for(const remote of reviewed){
+    const cached=matches.find(row=>row.id===remote.id)
+    const version=await readVersion(remote.id)
+    if(remote.listId!==remoteListId||!cached||!version||version.remoteListId!==remoteListId||version.version!==remote.version||
+      !sameItemSnapshot(cached,{...remote,listId:item.listId,createdAt:Date.parse(remote.createdAt)})||
+      pending.some(({operation})=>(operation.kind==='upsert'?operation.item.id:operation.itemId)===remote.id))
+      throw changed()
+    if((cached.quantity??null)===(item.quantity??null)&&(cached.unit??null)===(item.unit??null)&&cached.purchased===item.purchased)
+      equivalent=true
+  }
+  return equivalent
+}
+
 interface ScopedItem { key: string; accountId: string; item: Item }
 // Only a full account snapshot needs this local fence. A server write
 // confirmed during the network read could otherwise look absent in the
@@ -2996,20 +3015,8 @@ export function createStorage(name = 'shopping-app') {
           // ordinary name-conflict path (two confirmed positions), not a suffix.
           let equivalent=false
           if(recoveryMatches!==undefined){
-            const matches=existing.filter(row=>row.listId===item.listId&&itemNameKey(row.name)===itemNameKey(item.name))
-            if(matches.length!==recoveryMatches.length||new Set(recoveryMatches.map(row=>row.id)).size!==recoveryMatches.length)
-              throw new Error('Совпадающие товары изменились. Повторите сверку.')
-            for(const remote of recoveryMatches){
-              const cached=matches.find(row=>row.id===remote.id)
-              const version=await versions.get(accountKey(accountId,remote.id))
-              if(remote.listId!==target.id||!cached||itemNameKey(remote.name)!==itemNameKey(item.name)||
-                !version||version.remoteListId!==target.id||version.version!==remote.version||
-                !sameItemSnapshot(cached,{...remote,listId:item.listId,createdAt:Date.parse(remote.createdAt)})||
-                other.some(row=>(row.operation.kind==='upsert'?row.operation.item.id:row.operation.itemId)===remote.id))
-                throw new Error('Совпадающие товары изменились. Повторите сверку.')
-              if(cached.quantity===item.quantity&&cached.unit===item.unit&&cached.purchased===item.purchased)
-                equivalent=true
-            }
+            equivalent=await hasEquivalentRecovery(item,target.id,existing,recoveryMatches,other,
+              id=>versions.get(accountKey(accountId,id)))
           }else checkItemNames(existing,[item])
           if(!equivalent){
             replacement={kind:'cloud-add',operationId:crypto.randomUUID(),itemId:item.id,item,localListId:item.listId,
@@ -3037,6 +3044,7 @@ export function createStorage(name = 'shopping-app') {
       decision: { conflict: ItemDeletionConflict } | { defer: true; lateReview?:RemovalEvidence } | {
         serverVersion: number; serverItem?: Item; replacement?: CloudPendingOperation; fieldChangedAt?: EditTimes;
         lateResolution?:Extract<RemovalEvidence,{status:'archived'|'deleted'}>
+        lateMatches?:{revision:number;items:readonly RemoteItem[];isActive:()=>boolean}
       },
     ): Promise<void> {
       const tx = (await database).transaction(['accountDeletions', 'accountOperations', 'accountItems', 'accountItemVersions', 'accountListMappings'], 'readwrite')
@@ -3080,7 +3088,16 @@ export function createStorage(name = 'shopping-app') {
             if(!mapping?.metadata||await queue.get(accountKey(accountId,replacement.operationId))||
               await tx.objectStore('accountItemVersions').get(accountKey(accountId,replacement.itemId))||
               rows.some(r=>r.item.id===replacement.itemId))throw new Error('Invalid independent purchase')
-            checkItemNames(rows.filter(r=>r.item.id!==operation.itemId).map(r=>r.item),[replacement.item])
+            const existing=rows.filter(r=>r.item.id!==operation.itemId).map(r=>r.item)
+            if(decision.lateMatches){
+              const {revision,items,isActive}=decision.lateMatches
+              if(!isActive()||mapping.cloudRevision!==revision||mapping.pendingMetadata?.length)
+                throw new Error('Список для восстановления изменился или недоступен.')
+              const pending=await queue.index('byAccount').getAll(accountId)
+              const versions=tx.objectStore('accountItemVersions')
+              if(await hasEquivalentRecovery(replacement.item,operation.remoteListId,existing,items,pending,
+                id=>versions.get(accountKey(accountId,id))))decision={...decision,replacement:undefined}
+            }else checkItemNames(existing,[replacement.item])
           }
         }
         if ('conflict' in decision) {
@@ -3119,6 +3136,7 @@ export function createStorage(name = 'shopping-app') {
               key: accountKey(accountId, replacement.itemId), accountId, item: replacement.item,
             })
           }
+          if(decision.lateMatches&&!decision.lateMatches.isActive())throw new Error('Аккаунт изменился.')
           await queue.delete(key)
         }
         await tx.done
