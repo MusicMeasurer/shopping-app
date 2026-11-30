@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 и A1–A5 приняты в проверенном объёме. 63fb9b9/v22, 052 legacy; 053/054 auto, GC preflight. [Детали](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-gc-preflight).
+3/4.1/4.2/ФТ-16 и A1–A5 приняты в проверенном объёме. 63fb9b9/v22, 052 legacy; 053/054 auto, GC preflight OK. [Детали](archive/2026-W49/DEVELOPMENT.md#sync-ui-433-gc-preflight).
 
 ## 30.11 · Массовое удаление A на iPhone
 
