@@ -386,3 +386,11 @@ Read-only аудит 047: перечень 32 доступных функций,
 - iPhone WebKit + локальный PostgreSQL 2/2. В новой проверке RPC успешно выполняется, ответ отбрасывается, страница перезагружается, а повтор идентичного запроса оставляет одну покупку в БД и IndexedDB. Прежняя проверка fence прошла. Это связка приложения, браузерного IndexedDB и PostgreSQL через тестовый мост, полноценный hosted v2 открыт.
 - Дополнительная локальная проверка PostgreSQL 17 в транзакции с rollback: после эквивалентного восстановления физически удалён исходный список и вызван shoppingapp_sync.collect(). Тот же запрос вернул исходную квитанцию, изменённый список при прежнем ID отклонён, временный UUID отсутствует.
 - [CI 46440341979](https://github.com/MusicMeasurer/shopping-app/actions/runs/46440341979) 3/3 и [SQL recovery 46440342221](https://github.com/MusicMeasurer/shopping-app/actions/runs/46440342221) прошли на точном f4a2e2a. Шаг Verify real v2 completion races and account cleanup завершён успешно. [Hosted legacy 46440342212](https://github.com/MusicMeasurer/shopping-app/actions/runs/46440342212) 2/2 на том же SHA. Прошли Auth A/B, RLS, RPC, очередь и WebKit-сценарии архива, восстановления и конфликта между устройствами, включая диагностическую регрессию.
+
+<a name="sync-ui-432-origin-refresh-results"></a>
+
+### 01.12 — 4.3.2/A1: актуальный origin нового намерения
+
+- Exact SHA [583a085](https://github.com/MusicMeasurer/shopping-app/commit/583a085f1eebfabaf3ca00ce5826e742a555fa89), [CI 46480348613](https://github.com/MusicMeasurer/shopping-app/actions/runs/46480348613) 3/3 completed/success. Unit-and-build job 142065670056: list-intent-enqueue.test.ts 14 tests passed, 78 test files passed, 2 skipped, build success. E4 acceptance и account-email completed/success.
+- [Hosted 46480348698](https://github.com/MusicMeasurer/shopping-app/actions/runs/46480348698) на том же SHA: Hosted legacy pending при сверке. Итоговая hosted-приёмка открыта. Managed v2 и физическая проверка не выполнялись; истечение marker моделировалось клиентским тестом.
+- Локальный checkout не выполнен из-за DNS github.com; проверка изменений выполнена через GitHub Actions. Подробности: [разработка A1](DEVELOPMENT.md#sync-ui-432-origin-refresh). 
