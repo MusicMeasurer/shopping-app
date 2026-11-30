@@ -150,3 +150,5 @@ if __name__ == "__main__":
     main()
     from test_e4_list_intent_fence import main as check_execution_fence
     check_execution_fence()
+    from test_e4_fence_capacity import measure_fence_capacity
+    measure_fence_capacity(fixture)
