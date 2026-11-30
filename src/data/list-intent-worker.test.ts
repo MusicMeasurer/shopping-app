@@ -250,3 +250,119 @@ it('compares a claimed unknown expired operation without retrying, clearing the 
     'inspect_e4_list_receipt_v2','inspect_e4_removal_v2','snapshot_e4_account_changes','inspect_e4_list_receipt_v2'])
   await db.close()
 })
+
+it('persists an idempotent execution fence after a lost reply and commits only the freshly confirmed snapshot',async()=>{
+  const {db,name,key,saved,item}=await fixture()
+  const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+  const proof={status:'fenced',owner_id:key.accountId,operation_id:saved.identity.operationId,source:saved.payload.source,
+    target:null,fenced_at:new Date().toISOString(),receipt:unknown}
+  const lists=[{id:key.remoteListId,owner_id:key.accountId,name:'Renamed',kind:'oneoff',position:0,revision:3}]
+  const snapshot={position:'10',lists,items:[]}
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2')throw new Error('apply response lost')
+    if(method==='fence_e4_list_intent_v2')return {data:proof,error:null}
+    if(method==='inspect_e4_list_receipt_v2')return {data:unknown,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'unknown'},error:null}
+    if(method==='snapshot_e4_account_changes')return {data:snapshot,error:null}
+    throw new Error('Unexpected RPC '+method)
+  })
+  let worker=createListIntentWorker(db,{rpc} as never,key.accountId,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('apply response lost')
+  const before=(await worker.reviewClaimed(key))!
+  expect(before.canAcceptCurrent).toBe(false)
+  expect(await worker.confirmClaimedReview(key,before,'accept-current')).toBe(false)
+  rpc.mockRejectedValueOnce(new Error('fence response lost'))
+  await expect(worker.fenceClaimed(key,before.generation)).rejects.toThrow('fence response lost')
+  await db.close()
+
+  const reopened=createStorage(name)
+  worker=createListIntentWorker(reopened,{rpc} as never,key.accountId,()=>true)
+  expect(await worker.fenceClaimed(key,before.generation)).toMatchObject({kind:'saved',state:{fence:{fencedAt:proof.fenced_at}}})
+  expect(await worker.cancel(key)).toEqual({kind:'stale'})
+  const reviewed=(await worker.reviewClaimed(key))!
+  expect(reviewed).toMatchObject({canAcceptCurrent:true,comparison:[{before:{name:'Groceries',kind:'permanent'},
+    current:{name:'Renamed',kind:'oneoff'},items:[{itemId:item.id,current:null}]}]})
+  lists[0].revision=4
+  expect(await worker.confirmClaimedReview(key,reviewed,'accept-current')).toBe(false)
+  expect(await reopened.readAccountItems(key.accountId)).toEqual([item])
+  expect(await reopened.readAccountFeedPosition(key.accountId)).toBeUndefined()
+  expect(await worker.confirmClaimedReview(key,(await worker.reviewClaimed(key))!,'accept-current')).toBe(true)
+  expect(await reopened.readAccountCompletionRequests(key.accountId)).toEqual([])
+  expect(await reopened.readAccountItems(key.accountId)).toEqual([])
+  expect(await reopened.readAccountFeedPosition(key.accountId)).toBe('10')
+  expect(await reopened.readAccountListOrigin(key.accountId,key.localListId)).toBeUndefined()
+  expect(await worker.retry(key)).toEqual({kind:'stale'})
+  expect(await worker.confirmClaimedReview(key,reviewed,'accept-current')).toBe(false)
+  expect(rpc.mock.calls.filter(([method])=>method==='apply_e4_list_intent_v2')).toHaveLength(1)
+  await reopened.close()
+})
+
+it('rejects another account fence and retains a fenced but unavailable list',async()=>{
+  const {db,key,saved}=await fixture()
+  const unknown={operation_id:saved.identity.operationId,state:'unknown'}
+  const proof={status:'fenced',owner_id:crypto.randomUUID(),operation_id:saved.identity.operationId,source:saved.payload.source,
+    target:null,fenced_at:new Date().toISOString(),receipt:unknown}
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2')throw new Error('lost')
+    if(method==='fence_e4_list_intent_v2')return {data:proof,error:null}
+    if(method==='inspect_e4_list_receipt_v2')return {data:unknown,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'unknown'},error:null}
+    return {data:{position:'9',lists:[],items:[]},error:null}
+  })
+  const worker=createListIntentWorker(db,{rpc} as never,key.accountId,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('lost')
+  const state=(await db.readAccountCompletionRequests(key.accountId))[0].v2!
+  await expect(worker.fenceClaimed(key,state.generation)).rejects.toThrow()
+  proof.owner_id=key.accountId
+  await worker.fenceClaimed(key,state.generation)
+  const review=(await worker.reviewClaimed(key))!
+  expect(review.comparison[0].current).toBeNull()
+  expect(await worker.confirmClaimedReview(key,review,'accept-current')).toBe(false)
+  expect(await db.hasAccountSyncWork(key.accountId)).toBe(true)
+  await db.close()
+})
+
+it('reconciles a fenced partial archive without restoring its item or modifying the confirmed archive',async()=>{
+  const {db,key,saved,item,envelope}=await fixture()
+  const account=key.accountId,list=key.remoteListId,archiveId=crypto.randomUUID(),completedAt=new Date().toISOString()
+  const version={name:item.name,purchased:true,quantity:null,unit:null}
+  const receipt={...envelope('partial',1),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'archived',provenance:'applied',base_snapshot:{...version,version:1},
+    final_snapshot:{...version,version:2,deleted:true},archive_id:archiveId,archive_ordinal:0,
+    destination_list_id:null,destination_item_id:null}]}
+  const proof={status:'fenced',owner_id:account,operation_id:saved.identity.operationId,source:saved.payload.source,
+    target:null,fenced_at:completedAt,receipt}
+  const items:{id:string;list_id:string;name:string;purchased:boolean;quantity:null;unit:null;version:number;created_at:string}[]=[]
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2')throw new Error('lost')
+    if(method==='fence_e4_list_intent_v2')return {data:proof,error:null}
+    if(method==='inspect_e4_list_receipt_v2')return {data:receipt,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'unknown'},error:null}
+    return {data:{position:'5',lists:[{id:list,owner_id:account,name:'Groceries',kind:'permanent',position:0,revision:3}],
+      items},error:null}
+  })
+  const from=(table:string)=>{
+    const data=table==='e4_archive_completions'?[{id:archiveId,owner_id:account,source_list_id:list,
+      source_list_name:'Groceries',operation_id:saved.identity.operationId,completed_at:completedAt}]:
+      [{completion_id:archiveId,source_item_id:item.id,name:item.name,ordinal:0,quantity:null,unit:null}]
+    const query={select:()=>query,eq:()=>query,in:()=>query,order:()=>query,range:async()=>({data,error:null})}
+    return query
+  }
+  const worker=createListIntentWorker(db,{rpc,from} as never,account,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('lost')
+  await worker.fenceClaimed(key,1)
+  const archives=await db.readAccountArchive(account)
+  expect(archives).toMatchObject([{id:archiveId,items:[{name:item.name}]}])
+  items.push({id:item.id,list_id:list,name:item.name,purchased:true,quantity:null,unit:null,
+    version:2,created_at:new Date(item.createdAt).toISOString()})
+  const contradictory=(await worker.reviewClaimed(key))!
+  await expect(worker.confirmClaimedReview(key,contradictory,'accept-current')).rejects.toThrow()
+  expect(await db.hasAccountSyncWork(account)).toBe(true)
+  items.pop()
+  const verified=(await worker.reviewClaimed(key))!
+  expect(await worker.confirmClaimedReview(key,verified,'accept-current')).toBe(true)
+  expect(await db.readAccountArchive(account)).toEqual(archives)
+  expect(await db.readAccountItems(account)).toEqual([])
+  expect(await db.hasAccountSyncWork(account)).toBe(false)
+  await db.close()
+})

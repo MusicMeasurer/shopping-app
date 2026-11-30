@@ -475,3 +475,28 @@ it('retains a late list type change with proven deletion and blocks legacy resen
   expect(rpc.mock.calls).toEqual([['inspect_e4_removal_v2',{p_marker:origin.marker,p_list:remoteListId,p_item:null}]])
   await again.close()
 })
+
+it('compares a retained list type change with the proven merge recipient without rewriting either list',async()=>{
+  const {createLateOperationReview}=await import('./late-operation-review')
+  const accountId=crypto.randomUUID(),db=createStorage('late-review-'+crypto.randomUUID())
+  const source=crypto.randomUUID(),dest=crypto.randomUUID(),marker=crypto.randomUUID()
+  await db.bindAccountList(accountId,'source',source)
+  await db.cacheAccountListMetadata(accountId,[{id:source,ownerId:accountId,name:'Source',kind:'oneoff',position:0,revision:1}])
+  await db.cacheAccountListOrigins(accountId,[{ownerId:accountId,listId:source,marker,issuedAt:new Date().toISOString(),
+    snapshot:{name:'Source',kind:'oneoff',revision:1,items:[]}}])
+  await db.queueLocalListChange(accountId,'source','kind','permanent')
+  const [change]=await db.readLocalListChanges(accountId)
+  const proof={status:'merged',list_id:source,item_id:null,expired:false,revision:2,
+    evidence_operation_id:crypto.randomUUID(),target_list_id:dest}
+  const rpc=vi.fn(async(method:string)=>({data:method==='inspect_e4_removal_v2'?proof:{
+    position:'5',lists:[{id:dest,owner_id:accountId,name:'Recipient',kind:'oneoff',position:0,revision:8}],items:[],
+  },error:null}))
+  await retainLateCloudListChange(db,{rpc} as never,accountId,change,()=>true)
+  const review=createLateOperationReview(db,{rpc} as never,accountId,()=>true)
+  await expect(review.list(change.operationId)).resolves.toMatchObject({
+    original:{change:{change:{action:'kind',kind:'permanent'}}},list:null,
+    destination:{list:{id:dest,name:'Recipient',kind:'oneoff'}}})
+  expect(await db.readSyncableLocalListChanges(accountId)).toEqual([])
+  expect(await db.readAccountListMappings(accountId)).toHaveLength(1)
+  await db.close()
+})

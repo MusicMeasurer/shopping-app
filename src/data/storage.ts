@@ -1,3 +1,4 @@
+import { canAcceptFencedSnapshot, compareListIntent } from './list-intent-recovery'
 import type { AccountFeedChange } from './account-feed'
 import { ListSyncLedger, type SyncWork } from './list-sync-ledger'
 import { newSemanticState, rememberContext, rememberOwnOperation, storeSemanticBatch, evaluateSemanticState, semanticReady, presentSemanticNotice, acknowledgeSemanticNotice, consumeSilentRecovery, type AccountSemanticState, type SemanticBatch } from './sync-event-state'
@@ -13,7 +14,7 @@ import { verifyReceiptArchives,mergeVerifiedArchive,type CloudArchiveCompletion,
 import type { CloudListChange } from './e4-cloud-list-operations'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { CompletionMode } from './cloud-completion-rpc'
-import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListOrigin, type RemovalEvidence, type OriginItemStep, projectOriginItems, makeSavedListIntent, type ListIntentMode } from './list-intent-origin'
+import { initialListIntentQueue, stageListIntentCommand, recordListIntentReceipt, type ListIntentQueueState, type SavedListIntent, type ListIntentDecision, type ListIntentReceipt, type ListIntentFence, type ListOrigin, type RemovalEvidence, type OriginItemStep, projectOriginItems, makeSavedListIntent, type ListIntentMode } from './list-intent-origin'
 import { PendingOperationMissingError, type PendingItemOperation, type CloudPendingOperation } from './pending-operations'
 import type { ItemCancellation, ItemCancellationReceipt } from './item-cancellation'
 
@@ -134,13 +135,14 @@ export type ListIntentReview = Readonly<{
   target?:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
   mergeChoices?:readonly [string,MergeChoice][]
 }>
-export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string}>
+export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string;executionFence?:ListIntentFence}>
 export class TerminalFeedEvidenceMissing extends Error {
   constructor(){super('Недостаточно подтверждённых данных для завершения синхронизации')}
 }
 export type ListIntentQueueTransition =
   | {kind:'stage';action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}
   | {kind:'record';receipt:ListIntentReceipt;source:'inspect'|'apply'|'cancel'|'resolve';archives?:readonly ReceiptArchiveProof[]}
+  | {kind:'fence';receipt:ListIntentReceipt;proof:ListIntentFence;archives?:readonly ReceiptArchiveProof[]}
   | {kind:'cancel-unsent'}
 
 function intentSnapshotMatches(saved:SavedListIntent,scope:'source'|'target',metadata:ListMetadata|undefined,
@@ -2174,6 +2176,8 @@ export function createStorage(name = 'shopping-app') {
           (request&&request.localListId!==key.localListId)||(merge&&merge.source.localListId!==key.localListId)){
           await tx.done;return {kind:'stale'}
         }
+        if(state.fence){await tx.done;return {kind:'stale'}}
+        const recordsReceipt=transition.kind==='record'||transition.kind==='fence'
         let next:ListIntentQueueState|undefined
         if(transition.kind==='cancel-unsent'){
           if(state.delivery!=='unsent'){await tx.done;return {kind:'stale'}}
@@ -2200,6 +2204,12 @@ export function createStorage(name = 'shopping-app') {
             }
           }
           next=stageListIntentCommand(state,transition.action,transition.decision)
+        }else if(transition.kind==='fence'){
+          if(transition.proof.operationId!==state.saved.identity.operationId||
+            !Number.isFinite(Date.parse(transition.proof.fencedAt))||
+            transition.receipt.state==='done'||transition.receipt.state==='cancelled')throw new Error('Invalid execution fence')
+          next={...recordListIntentReceipt(state,transition.receipt,'inspect'),
+            fence:structuredClone(transition.proof),command:undefined}
         }else next=recordListIntentReceipt(state,transition.receipt,transition.source)
         if(!next||next.receipt?.state==='cancelled'){
           if(request)await requests.delete(request.key)
@@ -2210,7 +2220,7 @@ export function createStorage(name = 'shopping-app') {
         // Partial results keep the parent locked. Never reconstruct active
         // purchases or archive rows from a historical operation snapshot.
         // Merge needs an atomic two-list snapshot and is reconciled separately.
-        if(transition.kind==='record'&&transition.receipt.state!=='unknown'&&next.receipt){
+        if(recordsReceipt&&transition.receipt.state!=='unknown'&&next.receipt){
           const confirmed=verifyReceiptArchives(next.receipt,key.accountId,transition.archives??[])
           if(confirmed.length){
             const cache=tx.objectStore('accountArchiveCache'),old=await cache.get(key.accountId)
@@ -2225,7 +2235,7 @@ export function createStorage(name = 'shopping-app') {
               awaitingRefresh:old?.awaitingRefresh?.filter(id=>!verified.has(id)),verifiedReceiptIds:[...verified]})
           }
         }
-        if(request&&transition.kind==='record'&&transition.receipt.state!=='unknown'&&next.receipt){
+        if(request&&recordsReceipt&&transition.receipt.state!=='unknown'&&next.receipt){
           const bound=await mappings.get(accountKey(key.accountId,key.localListId))
           if(!bound||bound.remoteListId!==key.remoteListId)throw new Error('List mapping changed')
           const items=tx.objectStore('accountItems'),versions=tx.objectStore('accountItemVersions')
@@ -2253,7 +2263,7 @@ export function createStorage(name = 'shopping-app') {
               itemId:id,remoteListId:key.remoteListId,version})
           }
         }
-        if(transition.kind==='record'&&transition.receipt.state!=='unknown'){
+        if(recordsReceipt&&transition.receipt.state!=='unknown'){
           // Both completion and merge use the derived server key in feed.
           const semantic=tx.objectStore('accountSyncEvents')
           await semantic.put(rememberOwnOperation(await semantic.get(key.accountId)??newSemanticState(key.accountId),
@@ -2547,7 +2557,11 @@ export function createStorage(name = 'shopping-app') {
           terminalMapping=key.kind==='merge'?accountMappings.find(r=>r.pendingMerge?.operationId===key.operationId&&
             r.localListId===key.localListId&&r.remoteListId===key.remoteListId):undefined
           terminalState=terminalRequest?.v2??terminalMapping?.pendingMerge?.v2
-          if(!terminalState||terminalState.generation!==generation||terminalState.receipt?.state!=='done'||
+          const fence=terminal.executionFence
+          if(!terminalState||terminalState.generation!==generation||
+            (fence?(stableIntentJson(terminalState.fence)!==stableIntentJson(fence)||!snapshot||
+              !canAcceptFencedSnapshot(terminalState,compareListIntent(terminalState.saved,changes))):
+              terminalState.receipt?.state!=='done')||
             terminalState.saved.identity.ownerId!==accountId||terminalState.saved.identity.listId!==key.remoteListId){
             await done;return false
           }
@@ -2586,11 +2600,31 @@ export function createStorage(name = 'shopping-app') {
               add({ entity: 'item', listId: version.remoteListId, itemId: version.itemId, item: null })
           }
         }
+        if(terminal?.executionFence){
+          // This snapshot can release only the exact reviewed parent. A
+          // live row older than local evidence must not be silently skipped.
+          if([...terminalScopes].some(id=>busyLists.has(id)||editedLists.has(id)))throw new TerminalFeedEvidenceMissing()
+          for(const {operation} of operations){
+            if(operation.kind==='delete'&&!await versions.get(accountKey(accountId,operation.itemId)))
+              throw new TerminalFeedEvidenceMissing()
+          }
+          for(const change of changes){
+            if(!terminalScopes.has(change.listId))continue
+            if(change.entity==='list'){
+              if(!change.metadata||change.metadata.revision<(byRemote.get(change.listId)?.cloudRevision??0))
+                throw new TerminalFeedEvidenceMissing()
+            }else if(change.item){
+              const key=accountKey(accountId,change.itemId),known=await versions.get(key)
+              if(known&&(known.remoteListId!==change.listId||known.version>change.item.version||
+                known.version===change.item.version&&!await items.get(key)))throw new TerminalFeedEvidenceMissing()
+            }
+          }
+        }
         // A terminal receipt is historical proof, not the current snapshot.
         // Validate that the bounded feed (including previously deferred
         // changes) establishes every result, or request a fresh snapshot.
         const terminalVersions=new Map<string,{listId:string;version:number}>()
-        if(terminalState?.receipt?.state==='done'){
+        if(terminalState?.receipt){
           const receipt=terminalState.receipt
           const saved=terminalState.saved
           const missing=()=>{throw new TerminalFeedEvidenceMissing()}
@@ -2600,7 +2634,7 @@ export function createStorage(name = 'shopping-app') {
           for(const {operation:op} of operations)if(op.kind==='delete'&&
             !(await versions.get(accountKey(accountId,op.itemId))))invalid()
           const envelope=saved.payload.expected as Record<string,{items:Record<string,{purchased:boolean}>}>
-          for(const scope of saved.payload.mode==='merge'?['source','target']:['source']){
+          for(const scope of receipt.state!=='done'?[]:saved.payload.mode==='merge'?['source','target']:['source']){
             const id=(saved.payload[scope] as {list_id:string}).list_id
             if(!terminalScopes.has(id)||!receipt.lists.some(r=>r.list_id===id))invalid()
             for(const [itemId,item] of Object.entries(envelope[scope].items)){
@@ -2673,6 +2707,7 @@ export function createStorage(name = 'shopping-app') {
             if(result.outcome==='moved')await independentItem(String(result.destination_item_id),String(result.destination_list_id))
           }
           for(const decision of receipt.decisions){
+            if(decision.result===null)continue
             if(decision.new_list_id!==null){
               const id=String(decision.new_list_id)
               if(terminalScopes.has(id)||newLists.has(id)||busyLists.has(id)||editedLists.has(id))invalid()
@@ -2744,7 +2779,7 @@ export function createStorage(name = 'shopping-app') {
             createdAt: Date.parse(createdAt) } })
           await versions.put({ key, accountId, itemId: id, remoteListId: change.listId, version })
         }
-        if(terminalState?.receipt?.state==='done'){
+        if(terminalState){
           // Retain tombstone versions from the receipt, even for an item
           // not previously cached. A deferred older live row cannot revive it.
           for(const [id,result] of terminalVersions){
@@ -2758,7 +2793,7 @@ export function createStorage(name = 'shopping-app') {
             if(!row)throw new Error('Terminal list mapping missing')
             const {origin:_origin,originSteps:_steps,pendingMerge:_merge,...rest}=row
             // Clear only the matched merge parent; other scopes were fenced.
-            const result=terminalState.receipt.lists.find(r=>r.list_id===id)
+            const result=terminalState.receipt?.lists.find(r=>r.list_id===id)
             const confirmed={...rest,cloudRevision:Math.max(rest.cloudRevision??0,Number(result?.final_revision??0))}
             await mappings.put(confirmed)
             byRemote.set(id,confirmed)

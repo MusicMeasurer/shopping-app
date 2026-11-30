@@ -244,10 +244,42 @@ export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIn
   return {...status,objects,lists,conflicts,decisions}
 }
 
+export type ListIntentFence = Readonly<{operationId:string;fencedAt:string}>
+type ListIntentFenceResponse = Readonly<{receipt:ListIntentReceipt;fence?:ListIntentFence}>
+
+function parseListIntentFence(raw:unknown,saved:SavedListIntent):ListIntentFenceResponse{
+  const row=obj(raw),receipt=parseListIntentReceipt(row.receipt,saved)
+  if(row.status==='receipt'&&receipt.state!=='unknown')return {receipt}
+  const sameScope=(actual:unknown,expected:unknown)=>{
+    const scope=obj(actual),wanted=obj(expected)
+    return Object.keys(scope).length===2&&scope.list_id===wanted.list_id&&scope.marker===wanted.marker
+  }
+  if(row.status!=='fenced'||row.owner_id!==saved.identity.ownerId||row.operation_id!==saved.identity.operationId||
+    !sameScope(row.source,saved.payload.source)||
+    (saved.payload.target===undefined?row.target!==null:!sameScope(row.target,saved.payload.target))||
+    receipt.state==='done'||receipt.state==='cancelled')throw error()
+  return {receipt,fence:{operationId:saved.identity.operationId,fencedAt:stamp(row.fenced_at)}}
+}
+
 export type ListIntentDecision=Readonly<{conflictId:string;revision:number;nonce:string;choice:string;details:Readonly<Record<string,unknown>>}>
 /** Transport only. Successful HTTP is not terminal success; the existing
  * durable worker must decide the next action from the validated receipt. */
 export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,ownerId:string,isActive:()=>boolean){
+  async function fence(saved:SavedListIntent):Promise<ListIntentFenceResponse>{
+    const request=structuredClone(saved)
+    assertActive(isActive)
+    if(request.identity.ownerId!==entityId(ownerId))throw error()
+    receiptScopes(request)
+    const identity=await listIntentIdentity(request.identity,request.identity.nonce)
+    if(identity.operationId!==request.identity.operationId)throw error()
+    assertActive(isActive)
+    const {data,error:serverError}=await client.rpc('fence_e4_list_intent_v2',{
+      p_marker:identity.marker,p_operation:identity.operationId,p_payload:request.payload,
+    })
+    assertActive(isActive)
+    if(serverError)throw serverError
+    return parseListIntentFence(data,request)
+  }
   async function send(saved:SavedListIntent,action:'inspect'|'apply'|'cancel'|'resolve',decision?:ListIntentDecision):Promise<ListIntentReceipt>{
     assertActive(isActive)
     if(saved.identity.ownerId!==entityId(ownerId))throw error()
@@ -275,7 +307,7 @@ export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,owne
     if(action!=='inspect'&&receipt.state==='unknown')throw error()
     return receipt
   }
-  return {inspect:(saved:SavedListIntent)=>send(saved,'inspect'),apply:(saved:SavedListIntent)=>send(saved,'apply'),
+  return {fence,inspect:(saved:SavedListIntent)=>send(saved,'inspect'),apply:(saved:SavedListIntent)=>send(saved,'apply'),
     cancel:(saved:SavedListIntent)=>send(saved,'cancel'),resolve:(saved:SavedListIntent,d:ListIntentDecision)=>send(saved,'resolve',d)}
 }
 
@@ -288,6 +320,7 @@ export type ListIntentQueueState=Readonly<{
   command?:Readonly<{action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}>
   receipt?:Exclude<ListIntentReceipt,{state:'unknown'}>
   unknown?:boolean
+  fence?:ListIntentFence
 }>
 export type ListIntentMode='marked_only'|'all_purchased'|'none_purchased'|'archive_purchased'|'delete_list'|'merge'
 
@@ -357,7 +390,7 @@ export async function initialListIntentQueue(saved:SavedListIntent,ownerId:strin
 export function stageListIntentCommand(queue:ListIntentQueueState,action:'apply'|'cancel'|'resolve',
   decision?:ListIntentDecision):ListIntentQueueState{
   const receipt=queue.receipt
-  if(receipt?.state==='done'||receipt?.state==='cancelled')throw error()
+  if(queue.fence||receipt?.state==='done'||receipt?.state==='cancelled')throw error()
   const command={action,...(decision?{decision:structuredClone(decision)}:{})}
   if((action==='resolve')!==(decision!==undefined))throw error()
   if(action==='cancel'&&(queue.delivery==='unsent'||(receipt?.effects??0)>0))throw error()

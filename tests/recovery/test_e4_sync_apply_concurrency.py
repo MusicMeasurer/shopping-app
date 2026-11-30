@@ -7,16 +7,17 @@ import json
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from test_e4_sync_intent_concurrency import sql, wait_for
 
 OWNER = "49000000-0000-4000-8000-000000000201"
 
 
-def fixture(label):
+def fixture(label, owner=OWNER):
     l, item = str(uuid.uuid4()), str(uuid.uuid4())
     marker, snapshot = sql(f"""
-    DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{OWNER}',false); END $$;
-    INSERT INTO public.shopping_lists(id,owner_id,name) VALUES ('{l}','{OWNER}','Race {label}');
+    DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{owner}',false); END $$;
+    INSERT INTO public.shopping_lists(id,owner_id,name) VALUES ('{l}','{owner}','Race {label}');
     DO $$ BEGIN PERFORM public.apply_item_change(gen_random_uuid(),'{l}','add','{item}','Milk',true,null); END $$;
     WITH s AS (SELECT shoppingapp_sync.capture_list('{l}') AS o)
     SELECT (o).marker,(o).snapshot FROM s;
@@ -41,12 +42,12 @@ def command(l, marker, expected, mode, action="apply", nonce=None):
     return op, rpc, nonce
 
 
-def race(first, second, label):
+def race(first, second, label, owner=OWNER):
     def run(rpc, app, hold):
         return sql(f"""
         SET statement_timeout='10s';
         BEGIN;
-        DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{OWNER}',true); END $$;
+        DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','{owner}',true); END $$;
         {rpc}
         {"SELECT pg_sleep(2.5);" if hold else ""}
         COMMIT;
@@ -69,7 +70,19 @@ def archive_count(item):
 def main():
     if os.environ.get("PGHOST") not in {"localhost", "127.0.0.1"} or os.environ.get("PGDATABASE") != "shoppingapp_recovery_ci":
         raise RuntimeError("Only the disposable recovery database is allowed")
-    sql(f"INSERT INTO auth.users(id) VALUES ('{OWNER}'); UPDATE shoppingapp_sync.protocol SET phase='v2' WHERE singleton;")
+    sql(Path("cloud/drafts/049_e4_list_intent_execution_fence.sql").read_text())
+    assert sql("SELECT phase FROM shoppingapp_sync.protocol;") == "legacy"
+    sql(f"""
+    INSERT INTO auth.users(id) VALUES ('{OWNER}');
+    DO $$ BEGIN
+      PERFORM set_config('request.jwt.claim.sub','{OWNER}',true);
+      PERFORM public.fence_e4_list_intent_v2(null,null,null);
+      RAISE EXCEPTION 'Unexpected v2 access in legacy';
+    EXCEPTION WHEN SQLSTATE '55000' THEN
+      IF sqlerrm<>'Incompatible synchronization protocol' THEN RAISE; END IF;
+    END $$;
+    UPDATE shoppingapp_sync.protocol SET phase='v2' WHERE singleton;
+    """)
     # Same immutable operation delivered concurrently: exactly one archive.
     l, item, marker, expected = fixture("same")
     op, rpc, _ = command(l, marker, expected, "all_purchased")
@@ -121,3 +134,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    from test_e4_list_intent_fence import main as check_execution_fence
+    check_execution_fence()

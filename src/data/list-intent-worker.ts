@@ -1,3 +1,4 @@
+import { canAcceptFencedSnapshot, compareListIntent } from './list-intent-recovery'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { TerminalFeedEvidenceMissing,type Storage,type ListIntentQueueKey } from './storage'
 import { readSyncEventBatch } from './sync-event-feed'
@@ -7,6 +8,13 @@ import { createListIntentTransport,inspectRemovalEvidence,type ListIntentDecisio
 type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readTerminalFeedBoundary'|'applyAccountFeed'|'readUnsentListIntentReview'|'discardUnsentListIntentReview'>
 type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
 type Action='apply'|'cancel'|'resolve'
+
+type ClaimedReview = Readonly<{
+  generation:number
+  local:ListIntentQueueState['saved']
+  fence:ListIntentQueueState['fence']
+  comparison:ReturnType<typeof compareListIntent>
+}>
 
 /** One shared coordinator for v2 completions and merges. It operates on
  * existing durable rows, never creates a replacement origin or queue.
@@ -49,7 +57,7 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
   }
   async function inspect(key:ListIntentQueueKey,state:ListIntentQueueState):Promise<Result>{
     assertActive(key)
-    if(state.delivery==='unsent')return {kind:'saved',state}
+    if(state.delivery==='unsent'||state.fence)return {kind:'saved',state}
     // Terminal receipts are already durable. Never turn a later GC result
     // into an unknown local state or emit a new destructive action.
     if(state.receipt?.state==='done'||state.receipt?.state==='cancelled')return {kind:'saved',state}
@@ -115,9 +123,46 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       if(!latest||latest.generation!==state.generation||JSON.stringify(latest)!==JSON.stringify(state)||
         JSON.stringify(first)!==JSON.stringify(last))return undefined
       const ids=new Set(scopes.map(scope=>scope.list_id))
+      const server=batch.changes.filter(change=>ids.has(change.listId))
+      const comparison=compareListIntent(state.saved,server)
       return {local:state.saved,generation:state.generation,receipt:last,previousReceipt:state.receipt,origins,
-        serverPosition:batch.position,server:batch.changes.filter(change=>ids.has(change.listId)),
-        canDiscard:false as const}
+        serverPosition:batch.position,server,comparison,fence:state.fence,
+        canAcceptCurrent:canAcceptFencedSnapshot(state,comparison),canDiscard:false as const}
+    },
+    // Explicitly stop further execution of this immutable key. A lost
+    // response can be retried with the same tuple after restart.
+    fenceClaimed:(key:ListIntentQueueKey,generation:number)=>withCurrent(key,async state=>{
+      if(state.delivery!=='claimed'||state.generation!==generation)return {kind:'stale'}
+      if(state.fence||state.receipt?.state==='done'||state.receipt?.state==='cancelled')return {kind:'saved',state}
+      const {receipt,fence}=await transport.fence(state.saved)
+      assertActive(key)
+      const archives=await fetchReceiptArchives(client,receipt,ownerId,isActive)
+      assertActive(key)
+      const result=await storage.transitionListIntent(key,state.generation,fence?
+        {kind:'fence',receipt,proof:fence,archives}:{kind:'record',receipt,source:'inspect',archives})
+      assertActive(key)
+      return result
+    }),
+    // The explicit choice releases a parent and applies the reviewed current
+    // cloud state in one transaction. A later operation must still go through
+    // normal user initiation, fresh origin capture and its own nonce.
+    async confirmClaimedReview(key:ListIntentQueueKey,review:ClaimedReview,choice:'accept-current'):Promise<boolean>{
+      if(choice!=='accept-current')return false
+      const presented=structuredClone(review),state=await current(key)
+      if(!state?.fence||!presented.fence||state.generation!==presented.generation||
+        JSON.stringify(state.saved)!==JSON.stringify(presented.local)||
+        JSON.stringify(state.fence)!==JSON.stringify(presented.fence))return false
+      const boundary=await storage.readTerminalFeedBoundary(ownerId)
+      assertActive(key)
+      const batch=await readSyncEventBatch(client,ownerId,undefined,isActive)
+      assertActive(key)
+      if(batch.kind!=='snapshot')throw new Error('Не удалось получить актуальный снимок для сверки')
+      const comparison=compareListIntent(state.saved,batch.changes)
+      if(!canAcceptFencedSnapshot(state,comparison)||JSON.stringify(comparison)!==JSON.stringify(presented.comparison))return false
+      const committed=await storage.applyAccountFeed(ownerId,boundary.position,batch.position,batch.changes,true,isActive,batch,
+        {key,generation:state.generation,snapshotFence:boundary.snapshotFence,executionFence:state.fence})
+      assertActive(key)
+      return committed
     },
     /** Explicit comparison only; never persists a refreshed origin or sends
      * a destructive RPC. A caller must present this evidence to the user. */

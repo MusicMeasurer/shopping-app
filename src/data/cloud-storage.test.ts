@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { openDB } from 'idb'
 import { createStorage } from './storage'
 import { createItem } from '../domain/shopping'
@@ -169,5 +169,45 @@ it('keeps proven archived edit as an explicit conflict and creates only an indep
   expect(await storage.readAccountPending(accountId)).toEqual([replacement])
   expect((await storage.readAccountItemVersions(accountId)).find(v=>v.itemId===item.id)?.version).toBe(2)
   expect(await storage.readAccountArchive(accountId)).toBeNull()
+  await storage.close()
+})
+
+it('reviews late add and moved item without inventing acceptance, changing the queue, or rebinding',async()=>{
+  const {createLateOperationReview}=await import('./late-operation-review')
+  const accountId=crypto.randomUUID(),source=crypto.randomUUID(),destination=crypto.randomUUID()
+  const localListId='groceries',storage=createStorage('late-review-'+crypto.randomUUID())
+  const moved=createItem(localListId,'Tea'),late=createItem(localListId,'Sugar'),movedId=crypto.randomUUID()
+  await storage.bindAccountList(accountId,localListId,source)
+  await storage.cacheAccountListMetadata(accountId,[{id:source,ownerId:accountId,name:'Source',kind:'oneoff',position:0,revision:1}])
+  await storage.saveAccountItem(accountId,moved)
+  await storage.recordAccountItemVersion(accountId,source,moved.id,1)
+  await storage.cacheAccountListOrigins(accountId,[{ownerId:accountId,listId:source,marker:crypto.randomUUID(),
+    issuedAt:new Date().toISOString(),snapshot:{name:'Source',kind:'oneoff',revision:1,
+      items:[{...moved,version:1,quantity:null,unit:null,createdAt:new Date(moved.createdAt).toISOString()}]}}])
+  const update={kind:'cloud-update' as const,operationId:crypto.randomUUID(),itemId:moved.id,item:{...moved,name:'Green tea'},
+    localListId,remoteListId:source,expectedVersion:1}
+  const add={kind:'cloud-add' as const,operationId:crypto.randomUUID(),itemId:late.id,item:late,localListId,remoteListId:source}
+  await storage.saveAccountEdit(accountId,update)
+  await storage.saveAccountEdit(accountId,add)
+  await storage.reconcileRejectedEdit(accountId,add,{defer:true,lateReview:{status:'unknown',listId:source,itemId:null,expired:null}})
+  const evidenceOperationId=crypto.randomUUID()
+  const savedUpdate=(await storage.readAccountPending(accountId)).find(op=>op.operationId===update.operationId)
+  if(savedUpdate?.kind!=='cloud-update')throw new Error('Missing update')
+  await storage.reconcileRejectedEdit(accountId,savedUpdate,{defer:true,lateReview:{status:'moved',listId:source,itemId:moved.id,
+    expired:false,version:2,evidenceOperationId,destinationListId:destination,destinationItemId:movedId}})
+  const rpc=vi.fn(async(method:string,args:{p_item:string|null})=>({data:method==='inspect_e4_removal_v2'?
+      args.p_item===null?{status:'unknown'}:{status:'moved',list_id:source,item_id:moved.id,expired:false,version:2,
+        evidence_operation_id:evidenceOperationId,destination_list_id:destination,destination_item_id:movedId}:
+      {position:'8',lists:[{id:destination,owner_id:accountId,name:'Recipient',kind:'permanent',position:0,revision:2}],
+        items:[{id:movedId,list_id:destination,name:moved.name,purchased:false,version:1,quantity:null,unit:null,
+          created_at:new Date(moved.createdAt).toISOString()}]},error:null}))
+  const review=createLateOperationReview(storage,{rpc} as never,accountId,()=>true)
+  await expect(review.item(add.operationId)).resolves.toMatchObject({
+    original:{operation:add},evidence:{status:'unknown'},list:null,item:null,destination:null})
+  await expect(review.item(update.operationId)).resolves.toMatchObject({
+    original:{operation:update},evidence:{status:'moved'},item:null,destination:{list:{id:destination},item:{id:movedId}}})
+  expect(await storage.readSyncableAccountPending(accountId)).toEqual([])
+  expect(await storage.readAccountPending(accountId)).toEqual(expect.arrayContaining([add,savedUpdate]))
+  expect(await storage.readAccountPending(crypto.randomUUID())).toEqual([])
   await storage.close()
 })
