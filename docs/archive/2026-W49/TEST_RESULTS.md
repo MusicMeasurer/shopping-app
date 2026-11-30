@@ -438,3 +438,5 @@ Read-only аудит 047: перечень 32 доступных функций,
 - [CI 46512323307](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323307) exact 60f769f completed/success 3/3: WebKit E4 44/44, account-email 22/22, unit/build 564/4 skipped. SQL 46512323316 success. Exact Hosted 46512323312 pending; не зачтён.
 
 - [46511372854](https://github.com/MusicMeasurer/shopping-app/actions/runs/46511372854) на intermediate 7afecc0 2/2 success; не зачтён 60f769f. [46512323312](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323312) на exact 60f769f in progress. 
+
+- 01.12 · [Preflight 050–052](DEVELOPMENT.md#sync-ui-433-managed-050-052-preflight) read-only: exact 60f769f, migration-lab 049 legacy, guard success, 16 RLS/9 closed public RPC, 8 exact bodies + 5 exact legacy bodies/ACL, 0 origin/intent/fence и GC jobs; 050/051/052 отсутствуют. SHA-256 и Git blob всех трёх зафиксированы; postflight SELECT синтаксически проверен на 049 (negative state). Exact Hosted 46512323312: первая job success, вторая in progress. Не считать установкой/активацией, пользовательские очереди не проверены.

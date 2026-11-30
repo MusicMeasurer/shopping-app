@@ -542,3 +542,67 @@ Exact [CI 46511372811](https://github.com/MusicMeasurer/shopping-app/actions/run
 **Остаточный риск, read-only:** metadata migration-lab: phase legacy, 0 fence, admission table отсутствует, authenticated fence EXECUTE false; role settings anon statement_timeout=3s, authenticated=8s, authenticator statement_timeout=8s/lock_timeout=8s, service_role без явного role timeout. Это параметры ролей, не замер/гарантия полного HTTP-лимита. [Supabase Auth rate limits](https://supabase.com/docs/guides/auth/rate-limits) относятся к auth endpoints, не доказывают ограничение вызовов fence; [Production checklist](https://supabase.com/docs/guides/deployment/going-into-prod#rate-limiting-resource-allocation--abuse-prevention) общие safeguards, не индивидуальный RPC контракт. 049 валидирует и хэширует JSON до INSERT; повтор/отказ может потреблять CPU/locks, 052 ограничивает только новые постоянные записи, намеренно не блокирует replay/receipt. Не устанавливать произвольный max payload, который сломает восстановление больших исходных снимков; до открытия RPC оценить реальный максимальный payload и нагрузку по 4.3.3/5.1. Измерить отдельно неуспешные и повторные запросы при управляемом v2 после согласования. Никаких дополнительных managed writes/DDL/grants/cron.
 
 **Hosted контроль:** 46511372854 (intermediate 7afecc0) completed/success, 2/2; не зачтён финальному SHA из-за изменения SQL. Exact 46512323312 на 60f769f начался после освобождения concurrency, job 142182060252 in progress. Не считать A5 полностью автоматически принятым до exact Hosted. 
+
+
+<a name="sync-ui-433-managed-050-052-preflight"></a>
+
+### 01.12 · 4.3.3 · Подготовка закрытой установки 050–052
+
+Пользователь подтвердил продолжение после предложения завершить автоматическую приёмку A5 и подготовить закрытую установку. HEAD feature/e4-accepted-reintegration **60f769f3d3ad3bc331ad8731d921b9fcb231d607**, совпадает с START_HERE, рабочий продуктовый клиент 1623533. Текущий объём поручения — подготовка и read-only; для применения миграций требуется отдельное явное поручение, для v2/публикации отдельные последующие разрешения. Полигон `shoppingapp-migration-lab` (`gmrqeubhotjpmtwokfeq`) ACTIVE_HEALTHY, не production. [SQL 46512323316](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323316) и [CI 46512323307](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323307) exact success. [Hosted 46512323312](https://github.com/MusicMeasurer/shopping-app/actions/runs/46512323312) exact: первая job 142182060252 completed/success, вторая 142184957709 выполняется; итог пока не зачтён.
+
+**Фактический preflight только для чтения:** история заканчивается 20261130094416 e4_049_list_intent_execution_fence_closed, перед ней 20261130031308 e4_048_sync_intent_foundation_closed. Отсутствуют equivalent_recovered_purchase (050), late_purchase_receipt/add_e4_late_purchase_v2 (051), fence_admission (052). Штатный assert_cutover_ready() прошёл; 16 RLS tables, 9/9 закрытых public v2 RPC (owner схемы, SECURITY DEFINER, search_path="", EXECUTE закрыт anon/authenticated/service_role). phase legacy, 90 дней, 0 origin/intent/fence, 0 sync GC jobs, 0 других клиентских транзакций в момент снимка. Тела 8 функций точно совпадают по MD5 с Git 048/049, в т.ч. 050 заменяемые finish_decision и resolve_e4_list_conflict_v2 (старые тела 646cc8172487b0900448fe9e8f54dccc и 6e6b699c86473295ddeb2e9a983792bf). Дополнительно все пять legacy RPC из 048 (complete_e4_list, merge_e4_personal_lists, apply_item_change, apply_e4_item_change, add_e4_ordered_item) имеют точные тела, пустой search_path, SECURITY DEFINER и прежние ACL (authenticated execute, anon/service_role closed). current_database 65 590 963 B, sum pg_database_size 80 867 189 B; это снимок SQL, не биллинговый отчёт. Отсутствие серверных origin/intent/fence и транзакций НЕ доказывает пустые локальные очереди или отсутствие будущих клиентских запросов. Повторить непосредственно перед установкой в согласованном тихом окне, не прерывать работающий Hosted.
+
+**Точные исходники (все из 60f769f, begin/commit, ни одного открытия доступа или перехода):**
+
+| SQL | Git blob | SHA-256 исходника |
+|---|---|---|
+| [050](https://github.com/MusicMeasurer/shopping-app/blob/60f769f3d3ad3bc331ad8731d921b9fcb231d607/cloud/drafts/050_e4_equivalent_purchase_recovery.sql) | a9f97b0f817486ead984c50d7f47f753728ca485 | 8aa052b0f2bea238640707ed6df0c874c8714ad9356ec4c1d0be5e74d1b11dee |
+| [051](https://github.com/MusicMeasurer/shopping-app/blob/60f769f3d3ad3bc331ad8731d921b9fcb231d607/cloud/drafts/051_e4_late_purchase_add.sql) | d4eb7de48a4b7ff77e9dd792e0fd233b3213e1d2 | 2de699a232044b492b1fceff4da3fe4b658c701a4f7acba09fe5da2286e044e6 |
+| [052](https://github.com/MusicMeasurer/shopping-app/blob/60f769f3d3ad3bc331ad8731d921b9fcb231d607/cloud/drafts/052_e4_fence_admission.sql) | 55b6966847bceb10010132113a1734175272635d | 920b2924293c8ea81c2841dddbb3a34d3548cfaac874c3127bb07a0a597aa218 |
+
+**Порядок после явного разрешения:** (1) exact Hosted 2/2 success и отсутствие конкурирующего запуска; повторный read-only снимок, сверка HEAD, project ref, SQL hash, history и ACL/phase; (2) закрытая 050 — точный SQL целиком, новая запись migration history, одна новая private функция и два заменённых тела; сверить их хэши/ACL, 16 private tables, 9 closed RPC, legacy; (3) закрытая 051 — exact SQL целиком, history, private receipt RLS/ACL/FK cascade, новый public RPC closed + owner/definer/search_path, 17 private tables/10 closed RPC; (4) закрытая 052 — exact SQL целиком, history, private admission RLS/ACL, три новые private функции, два enabled triggers, exact counter=actual, defaults, 18 private tables/10 closed RPC. На каждом шаге phase legacy, прежние 5 ACL и тела legacy RPC, 049 bodies и отсутствие GC schedule сохраняются, шаг не продолжать при mismatch. DDL только точными версионированными миграциями через apply_migration в согласованном контуре. При failure до commit — транзакция rollback, сверить историю/фактическую схему; если предыдущие отдельные миграции уже применены, не имитировать общий rollback, сохранить их и исправлять только новым согласованным шагом; не переписывать уже установленную миграцию. Повторить Hosted на exact 60f769f после установки всех трёх по штатному rerun job с зависимыми jobs, проверить оба jobs/steps. Не устанавливать поверх активной v2, не трогать production/IndexedDB, не открывать права, не планировать GC, не публиковать.
+
+**Дополнение проверяющего guard:** штатный 048 guard охватывает восемь public v2 RPC и все private table/function ACL. Отдельно проверяем 049 fence, 051 late purchase, exact тела, три таблицы, FK и trigger 052. Следующий SELECT (только чтение) выполнен на 049 в негативном состоянии: legacy/retention/no_gc_schedule=true, остальные восемь условий false (закрытая установка ещё не выполнена). Это проверка синтаксиса и отрицательной ветви на managed, не подтверждение положительной ветви после установки. После 052 все одиннадцать значений должны стать true, а отдельный запрос статуса — 0 живых ключей/0 счётчика, defaults 7000/8000, 200/250, 20/25, warning false (или выяснить причину предупреждения до открытия). Дополнительно сверить уникальный набор новых RPC и пять legacy RPC с предыдущим снимком, историю и размер.
+
+```sql
+BEGIN READ ONLY;
+SELECT shoppingapp_sync.assert_cutover_ready();
+WITH roles(role) AS (VALUES ('anon'),('authenticated'),('service_role')),
+expected(signature, body_md5) AS (VALUES
+ ('shoppingapp_sync.assert_cutover_ready()','0225bbd75d53ef6f8ad1babe6322de9f'),
+ ('shoppingapp_sync.require_unfenced_intent(uuid,uuid)','542ea08a23822b5df6868f5c637b1911'),
+ ('shoppingapp_sync.lock_intent(uuid,uuid,jsonb)','19bcc0a9c7302b6ee47035d16b5a4de4'),
+ ('shoppingapp_sync.lock_existing_intent(uuid,uuid,uuid)','3119c63832216cae28f164f0c28f23d7'),
+ ('shoppingapp_sync.collect()','1c35de3b344dc0ced98948aadb1cae6b'),
+ ('public.fence_e4_list_intent_v2(uuid,uuid,jsonb)','c7867dda85f32feaaba1e2a54efcb6b6'),
+ ('shoppingapp_sync.equivalent_recovered_purchase(shoppingapp_sync.intent,shoppingapp_sync.conflict,text)','5d9ac68ecd18ffdeb651b185f957a22a'),
+ ('shoppingapp_sync.finish_decision(uuid,uuid,uuid,uuid)','d0879d502c40b0200c7102c3463d5c88'),
+ ('public.resolve_e4_list_conflict_v2(uuid,uuid,uuid,uuid,bigint,uuid,text,jsonb)','ada6f7658c98a2ad14dceb2a5da1e97f'),
+ ('public.add_e4_late_purchase_v2(uuid,uuid,uuid,text,boolean,numeric,text,timestamptz)','ba3f1f0478fa9f07baf0929e88e4a8e7'),
+ ('shoppingapp_sync.admit_new_fence()','0f2af7651dd5424bbb890d415e1c212c'),
+ ('shoppingapp_sync.release_fence_capacity()','4014182c08947e6336fa875b3734e511'),
+ ('shoppingapp_sync.fence_capacity_status()','4e789194c5f5f24a13a41ed6dde3e948')
+),
+target_rpc AS (SELECT to_regprocedure(signature) AS oid FROM (VALUES
+ ('public.fence_e4_list_intent_v2(uuid,uuid,jsonb)'),
+ ('public.add_e4_late_purchase_v2(uuid,uuid,uuid,text,boolean,numeric,text,timestamptz)')
+ ) t(signature)),
+target_rel AS (SELECT to_regclass(name) AS oid FROM (VALUES
+ ('shoppingapp_sync.intent_fence'),('shoppingapp_sync.late_purchase_receipt'),('shoppingapp_sync.fence_admission')
+ ) t(name))
+SELECT
+ (SELECT phase='legacy' FROM shoppingapp_sync.protocol WHERE singleton) AS legacy,
+ (SELECT days=90 FROM shoppingapp_sync.retention WHERE singleton) AS retention,
+ (SELECT count(*)=18 AND bool_and(c.relrowsecurity) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='shoppingapp_sync' AND c.relkind='r') AS private_tables,
+ (SELECT count(*)=13 AND bool_and(coalesce(md5(p.prosrc)=e.body_md5,false)) FROM expected e LEFT JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)) AS exact_bodies,
+ (SELECT count(*)=2 AND bool_and(coalesce(p.prosecdef AND p.proowner=n.nspowner AND p.proconfig=ARRAY['search_path=""']::text[] AND NOT EXISTS(SELECT FROM roles WHERE has_function_privilege(role,p.oid,'execute')),false)) FROM target_rpc t LEFT JOIN pg_proc p ON p.oid=t.oid JOIN pg_namespace n ON n.nspname='shoppingapp_sync') AS extra_rpc_closed,
+ (SELECT count(*)=3 AND bool_and(coalesce(c.relrowsecurity AND NOT EXISTS(SELECT FROM roles WHERE has_table_privilege(role,c.oid,'select,insert,update,delete,truncate') OR has_any_column_privilege(role,c.oid,'select,insert,update')),false)) FROM target_rel t LEFT JOIN pg_class c ON c.oid=t.oid) AS extra_tables_closed,
+ EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass('shoppingapp_sync.intent_fence') AND t.tgname='sync_fence_admission' AND t.tgfoid=to_regprocedure('shoppingapp_sync.admit_new_fence()') AND t.tgenabled='O' AND t.tgtype=5 AND NOT t.tgisinternal) AS admission_trigger,
+ EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass('shoppingapp_sync.intent_fence') AND t.tgname='sync_fence_capacity_release' AND t.tgfoid=to_regprocedure('shoppingapp_sync.release_fence_capacity()') AND t.tgenabled='O' AND t.tgtype=8 AND t.tgoldtable='removed_fences' AND NOT t.tgisinternal) AS release_trigger,
+ EXISTS(SELECT FROM pg_constraint c WHERE c.conrelid=to_regclass('shoppingapp_sync.late_purchase_receipt') AND c.confrelid='auth.users'::regclass AND c.contype='f' AND c.confdeltype='c' AND c.convalidated) AS late_receipt_cascade,
+ (SELECT count(*)=2 AND bool_and(p.prosecdef AND p.proowner=n.nspowner AND p.proconfig=ARRAY['search_path=""']::text[]) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='shoppingapp_sync' AND p.proname IN ('admit_new_fence','release_fence_capacity')) AS trigger_security,
+ NOT EXISTS(SELECT FROM cron.job WHERE command ILIKE '%shoppingapp_sync%') AS no_gc_schedule;
+COMMIT;
+```
+
+После 052 отдельно от администратора: `SELECT shoppingapp_sync.fence_capacity_status();` (на 049 функции нет). После закрытой установки по-прежнему не считать 4.3.3 полностью выполненной: бюджет 051 durable receipts (ранее отмечен в #sync-ui-432-late-purchase-race), старые очереди на устройствах, отдельный v2 Hosted, точная атомарная активация/ACL и schedule (048 schedule draft 03:31 UTC ежедневно, только отдельно разрешённый cutover), forward recovery и окно остаются. Не переносить старые destructive v1 вызовы в v2 workflow: нужна отдельная проверка v2, тот же concurrency group `shoppingapp-migration-lab-account-a`, закреплённый lab URL и обычные Auth A/B без service_role, критерии 4.3.4; подготовить до открытия RPC. Переход v2 необратим, опубликованная v21 несовместима с новой БД/IndexedDB v22, нужен forward fix без очистки очередей. Для iPhone и других локальных копий не утверждать готовность очередей только на основании SQL. 
