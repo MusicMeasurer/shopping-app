@@ -105,7 +105,18 @@ test('E4: reorder and rename persist after reload', async ({ page }) => {
   await page.getByRole('dialog').getByLabel('Название списка').fill('Продукты на неделю')
   await page.getByRole('dialog').getByRole('button', { name: 'Сохранить' }).click()
   await expect(page.getByRole('heading', { name: 'Продукты на неделю' })).toBeVisible()
+  // The persisted reorder differs from the original key order. Editing
+  // metadata must not restore IndexedDB's key order before the next reload.
+  await expect(page.locator('nav .list-select').first()).toHaveAttribute('title', 'Хозяйственные покупки')
+  await expect(page.locator('nav .list-select').last()).toHaveAttribute('title', 'Продукты на неделю')
+  await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
+  await page.getByRole('menuitemradio', { name: 'Разовый', exact: true }).click()
+  await expect(page.locator('.section-heading').getByRole('img', { name: 'Разовый список' })).toBeVisible()
+  await expect(page.locator('nav .list-select').first()).toHaveAttribute('title', 'Хозяйственные покупки')
+  await expect(page.locator('nav .list-select').last()).toHaveAttribute('title', 'Продукты на неделю')
   await page.reload()
+  await expect(page.locator('nav .list-select').first()).toHaveAttribute('title', 'Хозяйственные покупки')
+  await expect(page.locator('nav .list-select').last()).toHaveAttribute('title', 'Продукты на неделю')
   await page.getByRole('button', { name: 'Продукты на неделю', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Продукты на неделю' })).toBeVisible()
 })
@@ -250,9 +261,12 @@ test('E4: large cards scroll beyond four lists, reveal new cards and move the se
   await page.goto('/shopping-app/')
   const rail = page.getByRole('navigation', { name: 'Списки покупок' })
   const names = ['Ремонт', 'Дача', 'Поездка', 'Праздник']
+  const order = ['Продукты', 'Хозяйственные покупки']
   for (const name of names) {
     await createNamedList(page, name)
+    order.push(name)
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+    await expect.poll(() => rail.locator('.list-select').evaluateAll(nodes => nodes.map(node => node.getAttribute('title')))).toEqual(order)
   }
   const cards = rail.locator('.list-select')
   await expect(cards).toHaveCount(6)
@@ -764,9 +778,12 @@ test('E4: the standard rail scrolls and each local profile keeps its own card st
   await page.getByRole('radio', { name: 'Стандартный (горизонтальная лента)', exact: true }).check()
   await page.getByRole('dialog', { name: 'Настройки приложения' }).getByRole('button', { name: 'Сохранить' }).click()
   await expect(rail).toHaveClass(/standard.*list-rail/)
+  const order = ['Продукты', 'Хозяйственные покупки']
   for (const name of ['Третья карточка', 'Четвёртая карточка', 'Пятая карточка']) {
     await createNamedList(page, name)
+    order.push(name)
     await expect(rail.getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(() => rail.locator('.list-select').evaluateAll(nodes => nodes.map(node => node.getAttribute('title')))).toEqual(order)
   }
   await expect.poll(() => rail.evaluate(element => element.scrollWidth - element.clientWidth)).toBeGreaterThan(0)
   await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(0)

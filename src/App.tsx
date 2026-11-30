@@ -581,7 +581,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         if (guestProfileId) await storage.changeProfileListKind(guestProfileId, listId, value as ShoppingListRecord['kind'])
         else await storage.changeListKind(listId, value as ShoppingListRecord['kind'])
       }
-      setLocalLists(guestProfileId ? await storage.readProfileLists(guestProfileId) : await storage.readLists())
+      // IndexedDB returns key order, not the user-defined list positions.
+      // Metadata edits must preserve the same ordering as initial load.
+      setLocalLists(orderLists(guestProfileId ? await storage.readProfileLists(guestProfileId) : await storage.readLists()))
       setListError(null)
       return true
     } catch (error) {
