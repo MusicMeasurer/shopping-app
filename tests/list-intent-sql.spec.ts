@@ -473,3 +473,45 @@ test('SQL UI: delayed permanent completion preserves independent new purchase an
     expect((await local(page,f)).items.filter(i=>i.listId===f.listId)).toEqual(state.items.filter(i=>i.listId===f.listId))
   })
 })
+
+
+// Reverse delivery: a completion saved before another device's merge must
+// never archive the moved purchase or restore the original list implicitly.
+test('SQL UI: confirmed merge before delayed source completion',async({page})=>{
+  await fresh(page,'permanent',async f=>{
+    await prepare(page,f,'all_purchased')
+    const merge=await page.evaluate(async({f,nonce})=>{
+      const r=window.recovery
+      return await r.makeSavedListIntent(f.origins[0],nonce,'merge',{target:f.origins[1],choices:{}})
+    },{f,nonce:uid()})
+    const merged=remoteApply(f,merge)
+    expect(merged.state).toBe('done')
+    const moved=merged.objects.find((o:{item_id:string})=>o.item_id===f.itemId)?.destination_item_id
+    expect(typeof moved).toBe('string')
+    expect(moved).not.toBe(f.itemId)
+    expect(sql(`SELECT count(*) FROM public.shopping_items WHERE id='${moved}' AND list_id='${f.targetId}' AND deleted_at IS NULL;`)).toBe('1')
+    const destinationBefore=sql(`SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.id),'[]') FROM public.shopping_items i WHERE list_id='${f.targetId}' AND deleted_at IS NULL;`)
+    const originalBefore=sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.listId}';`)
+    expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'conflict'}}})
+    let w=await mount(page,f);await review(w)
+    await expect(w.getByText('Список объединён',{exact:true})).toBeVisible()
+    await expect(w.getByRole('button',{name:'Молоко · Восстановить отдельную покупку',exact:true})).toHaveCount(0)
+    await choose(w,'Молоко · Принять текущее состояние')
+    await expect.poll(async()=>(await local(page,f)).requests[0]?.v2?.receipt?.conflicts.some(c=>c.subject_kind==='list')).toBe(true)
+    expect(archives(f)).toEqual([])
+    // The remaining list decision survives a restart and is not inferred
+    // from the already-resolved item conflict.
+    w=await mount(page,f);await review(w)
+    await choose(w,'Исходный список · Принять текущее состояние')
+    await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    const state=await assertReleased(page,f,false,0)
+    expect(state.items.filter(i=>i.listId===f.targetId).map(i=>i.id).sort()).toEqual([moved,f.targetItem].sort())
+    expect(state.items.find(i=>i.id===moved)).toMatchObject({name:'Молоко',purchased:true,quantity:2,unit:'л'})
+    expect(sql(`SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.id),'[]') FROM public.shopping_items i WHERE list_id='${f.targetId}' AND deleted_at IS NULL;`)).toBe(destinationBefore)
+    expect(sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.listId}';`)).toBe(originalBefore)
+    expect(archives(f)).toEqual([])
+    await mount(page,f)
+    await expect(page.getByRole('dialog',{name:'Синхронизация'}).getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    expect((await local(page,f)).items.filter(i=>i.listId===f.targetId)).toEqual(state.items.filter(i=>i.listId===f.targetId))
+  })
+})
