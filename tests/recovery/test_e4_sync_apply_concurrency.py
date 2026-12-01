@@ -164,3 +164,6 @@ if __name__ == "__main__":
 
     from test_e4_guarded_gc import verify_guarded_gc
     verify_guarded_gc()
+
+    from test_e4_deferred_execution_commit import verify_deferred_execution_commit
+    verify_deferred_execution_commit(fixture)
