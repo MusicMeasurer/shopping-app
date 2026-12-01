@@ -245,6 +245,8 @@ jobs:
         run: python tests/recovery/test_e4_cloud_list_sort.py
       - name: Rehearse 059 list creation equivalence and conflict decisions on isolated 058
         run: python tests/recovery/test_e4_list_equivalence.py
+      - name: Rehearse 060 saved-intent list restoration on isolated 059
+        run: python tests/recovery/test_e4_saved_list_restore.py
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
