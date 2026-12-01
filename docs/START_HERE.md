@@ -1,6 +1,6 @@
 # С чего начать работу над ShoppingApp
 
-**Задачи 3, 4.1, серверная 4.2, ФТ-16 и A1–A5 приняты в проверенном объёме.** Подготовка 4.3 продолжена кандидатом 5230ec5/v22. [GC, Hosted v2, старые очереди и процедура перехода](archive/2026-W49/SYNC_UI_43_CUTOVER.md) · [Мини-план](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-mini-plan) · [История разработки и контрольные точки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Испытания](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results).
+**Задачи 3, 4.1, серверная 4.2, ФТ-16 и A1–A5 приняты в проверенном объёме.** Подготовка 4.3 продолжена кандидатом 1f3e157/v22. [GC, Hosted v2, старые очереди и процедура перехода](archive/2026-W49/SYNC_UI_43_CUTOVER.md) · [Мини-план](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-mini-plan) · [История разработки и контрольные точки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Испытания](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results).
 
 ## Ветка и среды
 
@@ -14,7 +14,7 @@
 
 1. Прочитать [план SYNC-UI 3–5](03_ROADMAP.md#2811--план-реализации-и-испытаний-sync-ui-35) вместе с [уточнением блокировки и старта задачи 3](03_ROADMAP.md#2811--уточнение-плана-и-старт-задачи-3), [согласованным интерфейсом](01_REQUIREMENTS.md#2026-11-28--sync-ui--согласованный-интерфейс-единого-режима) и [контрактом блокировки и отмены](01_REQUIREMENTS.md#2026-11-28--sync-ui--блокировка-товаров-и-отмена-операции-списка).
 2. Задача 3 автоматически принята на 3e84a45. [Итог и критерии](archive/2026-W49/TEST_RESULTS.md#sync-ui-task-3-final-acceptance) · [исправление INC-A1](archive/2026-W48/DEVELOPMENT-04.md#log-327-h8). Сохранять существующие защитные барьеры; прежний контракт совпадения имён при заблокированном списке требует учёта при проектировании 4.1, без обхода защит и без обещания новой серверной отмены.
-3. **Сейчас:** 053–055 установлены закрыто. Полигон в legacy, RPC v2 закрыты, GC выключен. [Установка и контроль](archive/2026-W49/SYNC_UI_43_CUTOVER.md#closed-install-053-055) · [Hosted legacy после установки](https://github.com/MusicMeasurer/shopping-app/actions/runs/46534298932/attempts/2). Далее сверка legacy-очередей и проверка готовности устройств. Для перехода на v2, расписания и публикации нужны отдельные поручения. [ФТ-17](08_IPHONE_ACCEPTANCE.md#ft-17-sync-intent-v2).
+3. **Сейчас:** 053–055 установлены закрыто. Полигон в legacy, RPC v2 закрыты, GC выключен. [Установка и контроль](archive/2026-W49/SYNC_UI_43_CUTOVER.md#closed-install-053-055) · [Hosted legacy после установки](https://github.com/MusicMeasurer/shopping-app/actions/runs/46534298932/attempts/2). [Сверка legacy-операций реализована](archive/2026-W49/SYNC_UI_43_CUTOVER.md#legacy-read-only-review). Далее проверка очередей устройств. Для перехода на v2, расписания и публикации нужны отдельные поручения. [ФТ-17](08_IPHONE_ACCEPTANCE.md#ft-17-sync-intent-v2).
 
 
 ## Открытые задачи и ограничения
