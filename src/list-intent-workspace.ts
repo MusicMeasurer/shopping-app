@@ -1,5 +1,7 @@
 import { lateReviewCanAccept, lateReviewDestination, type LateReviewView } from './data/late-operation-review'
 import type { ListIntentReviewView, LegacyListIntentReviewView } from './data/list-intent-integration'
+import { cloudListEquivalenceEnabled, sameListProperties } from './data/e4-list-equivalence'
+import type { AccountDraftList } from './data/storage'
 import type { SyncRow } from './sync-workspace-model'
 import type { SyncWork } from './data/list-sync-ledger'
 
@@ -8,6 +10,24 @@ const choiceLabels:Record<string,string>={preserve:'Сохранить',archive:
   restore_list:'Восстановить отдельный список',replan_merge:'Пересмотреть объединение'}
 
 const kindLabel=(kind:string)=>kind==='oneoff'?'разовый':'постоянный'
+
+export function projectDraftCreationConflict(draft:AccountDraftList,existing:SyncRow|undefined,online:boolean,canReview:boolean):SyncRow {
+  const base:SyncRow={id:draft.operationId,listIds:[draft.id],state:'conflict',counted:true,title:draft.name,description:'Совпадение названий списков',actions:[]}
+  if(draft.creationDecision||draft.creationReceipt)return {...base,state:existing?.state==='error'?'error':existing?.state==='running'?'running':'waiting',
+    description:draft.creationReceipt?'Решение подтверждено. Ожидается перенос покупок.':'Решение ожидает синхронизации.',
+    actions:(existing?.actions??[]).filter(action=>action.id.startsWith('retry'))}
+  if(!draft.creationConflict)return {...base,description:'В облаке уже есть список с таким названием.',actions:[{id:'rename-draft',label:'Переименовать локальный список'}]}
+  const candidate=draft.creationConflict.candidate
+  const actions:NonNullable<SyncRow['actions']>=[{id:'draft-review',label:'Сверить с облаком',disabled:!online||!canReview}]
+  const choices=candidate?(sameListProperties(draft,candidate)?
+    [{id:'draft-adopt_equivalent',label:'Использовать существующий список'}]:
+    [{id:'draft-keep_existing',label:'Сохранить свойства существующего списка'},{id:'draft-apply_incoming',label:'Применить свойства нового списка'},{id:'draft-separate',label:'Сохранить оба списка'}]):
+    [{id:'draft-create',label:'Создать отдельный список'}]
+  return {...base,description:draft.creationConflict.notice==='occupied'?'Имя уже занято. Выберите другое.':draft.creationConflict.notice==='changed'?'Список изменился. Повторите сверку.':base.description,
+    details:[{label:'Новый список',value:draft.symbol+' '+draft.name+' · '+kindLabel(draft.kind)},
+      {label:'Существующий список',value:candidate?candidate.symbol+' '+candidate.name+' · '+kindLabel(candidate.kind):'Не найден'}],
+    actions:[...actions,...choices.map(choice=>({...choice,disabled:!online}))]}
+}
 
 export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listIntent']>,view:ListIntentReviewView|undefined,online:boolean):SyncRow{
   const actions:NonNullable<SyncRow['actions']>[number][]=[]
@@ -134,7 +154,7 @@ export function projectLateOperation(row:SyncRow,view:LateReviewView|undefined,o
     const list=lateReviewDestination(view)
     if(list)actions.push({id:'late-copy',label:'Восстановить отдельную покупку в «'+list.name+'»',disabled:!online})
     if(view.kind==='list'&&view.review.original.change.change.action!=='reorder')
-      actions.push({id:'late-restore-list',label:'Создать отдельный пустой список',disabled:!online})
+      actions.push({id:'late-restore-list',label:cloudListEquivalenceEnabled()?'Восстановить пустой список':'Создать отдельный пустой список',disabled:!online})
   }
   return {...row,details,actions}
 }

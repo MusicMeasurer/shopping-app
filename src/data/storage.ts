@@ -1,4 +1,4 @@
-import { assertListCreationDecision, parseListCreationReceipt, parseListCreationRejection, type ListCreationCandidate, type ListCreationDecision, type ListCreationReceipt, type ListCreationRejection } from './e4-list-equivalence'
+import { cloudListEquivalenceEnabled, assertListCreationDecision, parseListCreationReceipt, parseListCreationRejection, type ListCreationCandidate, type ListCreationDecision, type ListCreationReceipt, type ListCreationRejection } from './e4-list-equivalence'
 import { isItemSort, mergeListSort, type BoundListSortOperation, type ListSortOperation, type ListSortPreference } from '../domain/list-sort'
 import type { ItemSort } from '../domain/shopping'
 import { cloudListSymbolsEnabled, initialListSymbol, isListSymbol } from '../domain/list-symbols'
@@ -786,7 +786,7 @@ export function createStorage(name = 'shopping-app') {
           if(evidence.size)work.listIntentItems=[...evidence.values()]
         }
       }
-      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
+      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict&&!draft.creationDecision&&!draft.creationReceipt, undefined, undefined, 'create')
       for (const row of mappings) {
         for (const change of row.pendingSort ?? []) add(change.operationId,[row.localListId],'lists',false,undefined,undefined,'sort')
         for (const change of row.pendingMetadata ?? []){
@@ -3995,7 +3995,7 @@ export function createStorage(name = 'shopping-app') {
           const id=crypto.randomUUID(),name=change.change.action==='rename'?change.change.name:change.before.name
           const kind=change.change.action==='kind'?change.change.kind:change.before.kind
           const active=rows.flatMap(value=>value!==row&&value.metadata?[{id:value.localListId,name:value.metadata.name}]:[])
-          assertFreeListName([...active,...await drafts.index('byAccount').getAll(accountId)],id,name)
+          if(!cloudListEquivalenceEnabled())assertFreeListName([...active,...await drafts.index('byAccount').getAll(accountId)],id,name)
           await drafts.add({key:accountKey(accountId,id),accountId,id,name,kind,symbol:change.change.action==='symbol'?change.change.symbol:change.before.symbol??row.symbol??initialListSymbol(name),
             operationId:crypto.randomUUID(),createdAt:Date.now(),neverDispatched:true,...(cloudListSymbolsEnabled()?{symbolProtocol:true as const}:{})})
         }

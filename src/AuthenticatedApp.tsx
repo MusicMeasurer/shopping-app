@@ -8,7 +8,7 @@ import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
 import { pullAccountFeed as pullLegacyAccountFeed } from './data/account-feed'
 import { pullSemanticAccountFeed, workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
 import { flushAccountBatch } from './data/account-batch'
-import { syncAccountDrafts } from './data/sync-account-drafts'
+import { syncAccountDrafts, reviewAccountDraftCreation } from './data/sync-account-drafts'
 import { applyCloudListMerge, previewCloudListMerge } from './data/cloud-list-merge'
 import { ListMergeConflict, sameMergeSnapshot, type ListMergeActions } from './domain/list-merge'
 import { fetchRemoteItems } from './data/remote-snapshot'
@@ -2027,6 +2027,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       }} />}
     {client && offlineAccount && <p role="status">Локальный профиль: нет сети. Облако недоступно до повторной проверки аккаунта.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={!!offlineAccount} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
+      onReviewDraftCreation={client&&currentAccount&&readyAccount===currentAccount?async id=>{
+        const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
+        if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
+        await reviewAccountDraftCreation(storage,client,currentAccount,id,stillActive)
+        if(stillActive())setWorkspaceRevision(value=>value+1)
+      }:undefined}
       onPrimeListOrigin={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount?id=>{
         const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
         void primeListIntentOrigin(storage,currentAccount,id,{client,isActive:stillActive}).catch(()=>{})

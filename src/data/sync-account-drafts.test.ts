@@ -204,6 +204,31 @@ it('restores explicit late list metadata into a separate empty draft only with p
   await storage.close()
 })
 
+it('restores late metadata as a new independent intention even if a same-name cloud list appeared',async()=>{
+  for(const key of ['VITE_CLOUD_LIST_EQUIVALENCE','VITE_CLOUD_LIST_SORT','VITE_CLOUD_LIST_SYMBOLS','VITE_LIST_INTENT_V2','VITE_SYNC_EVENTS'])vi.stubEnv(key,'true')
+  const {storage,list}=await fixture()
+  try{
+    const oldLocal=crypto.randomUUID(),targetLocal=crypto.randomUUID(),targetRemote=crypto.randomUUID()
+    await storage.bindAccountList(accountA,oldLocal,remoteId)
+    await storage.bindAccountList(accountA,targetLocal,targetRemote)
+    const source={id:remoteId,ownerId:accountA,name:'Old',kind:'oneoff' as const,symbol:'🛒',position:1,revision:1}
+    const target={...source,id:targetRemote,name:'New',position:2}
+    await storage.cacheAccountListMetadata(accountA,[source])
+    await storage.queueLocalListChange(accountA,oldLocal,'rename','New')
+    const [change]=await storage.readLocalListChanges(accountA)
+    await storage.cacheAccountListMetadata(accountA,[source,target])
+    await storage.retainLateListChange(accountA,change,{status:'deleted',listId:remoteId,itemId:null,expired:false,evidenceOperationId:crypto.randomUUID(),version:2})
+    const [saved]=await storage.readLocalListChanges(accountA)
+    await storage.reconcileLateListReview(accountA,saved,{status:'deleted',listId:remoteId,itemId:null,expired:false,evidenceOperationId:crypto.randomUUID(),version:2},true,()=>true)
+    const restored=(await storage.readAccountDraftLists(accountA)).find(row=>row.id!==list.id)
+    expect(restored).toMatchObject({name:'New',kind:'oneoff',symbol:'🛒',neverDispatched:true})
+    expect(restored?.id).not.toBe(oldLocal)
+    expect(await storage.readAccountItems(accountA)).toEqual([])
+    expect(await storage.readAccountArchive(accountA)).toBeNull()
+    expect(await storage.readLocalListChanges(accountA)).toEqual([])
+  }finally{await storage.close();vi.unstubAllEnvs()}
+})
+
 it('cloud symbol contract preserves claimed creation replay, queued edits and authoritative feed across restart', async () => {
   vi.stubEnv('VITE_CLOUD_LIST_SYMBOLS','true')
   const { storage, dbName, list } = await fixture()
