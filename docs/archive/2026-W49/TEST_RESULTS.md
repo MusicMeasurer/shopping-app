@@ -467,3 +467,13 @@ Read-only аудит 047: перечень 32 доступных функций,
 - [63fb9b9](https://github.com/MusicMeasurer/shopping-app/commit/63fb9b9c39ac19fd33da8d330382b89f304da86e) exact GC preflight SQL executed read-only on managed 052 before/after commit: 5/8 checks true, expected three activation blockers, no schedule. Static/inventory success, SQL/CI/disposable pending. [Подробности](DEVELOPMENT.md#sync-ui-433-gc-preflight).
 
 - 63fb9b9: все пять exact-SHA workflows completed/success, ссылки и границы в [итоге GC preflight](DEVELOPMENT.md#sync-ui-433-gc-preflight). Read-only legacy preflight принят; actual v2 schedule/GC не проверены.
+
+
+<a name="work-reconciliation-20261201"></a>
+
+## 01.12 · Сверка автоматических испытаний после Work
+
+- GC/055: [изолированный SQL 46534709784](https://github.com/MusicMeasurer/shopping-app/actions/runs/46534709784), [CI 46534709754](https://github.com/MusicMeasurer/shopping-app/actions/runs/46534709754) и inventory success на 5230ec5 (полная ссылка и эквивалентность в [протоколе](SYNC_UI_43_CUTOVER.md)). Положительная репетиция pg_cron на одноразовом экземпляре с отличающимся extversion, точная managed версия 1.6.4 и эксплуатационная нагрузка ещё открыты. Стендовый замер 1000 origin: 19,7 мс, 56 688 B WAL; не измерение managed.
+- 053–055 установлены закрыто. [Hosted legacy после установки 46534298932 attempt 2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46534298932/attempts/2) 2/2, зачёт на 5230ec5 по ранее документированной эквивалентности. [Подробности](SYNC_UI_43_CUTOVER.md#closed-install-053-055).
+- Сверка legacy: exact [1f3e157](https://github.com/MusicMeasurer/shopping-app/commit/1f3e1578513deb503245288aaa55ec27541c8b30), [CI 46557655953](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557655953) 3/3 и [Hosted 46557656182](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557656182) 2/2 — повторно сверены завершённые jobs/steps. Локальные 569 unit, build, целевые WebKit 3/3 — по отчёту Work, не повторялись. Подтверждена read-only семантика, но не реальная активация v2 и не физическая межверсионная приёмка. [Протокол](SYNC_UI_43_CUTOVER.md#legacy-read-only-review).
+- Ручная проверка очередей устройств — открыта, результат ещё не сообщён; не считать ФТ-17 выполненным. [Чек-лист](../../08_IPHONE_ACCEPTANCE.md#cutover-device-check). Никаких новых испытаний с записью или повторов уже принятых сценариев в документационной сессии.

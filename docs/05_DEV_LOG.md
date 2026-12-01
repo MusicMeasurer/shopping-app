@@ -4,7 +4,7 @@
 
 ## 01.12 · SYNC-UI
 
-3/4.1/4.2/ФТ-16 и A1–A5 приняты. 1f3e157/v22, 055 legacy. [Сверка legacy и cutover](archive/2026-W49/SYNC_UI_43_CUTOVER.md#legacy-read-only-review).
+3/4.1/4.2/ФТ-16, A1–A5 приняты в проверенном объёме. 1f3e157/v22 CI и Hosted legacy success; 055 legacy закрыта. 4.3.3 ждёт проверки очередей. [Итог](archive/2026-W49/DEVELOPMENT-02.md#docs-reconcile-20261201).
 
 ## 30.11 · Массовое удаление A на iPhone
 
@@ -12,10 +12,7 @@
 
 ## 2026-11-29 · Текущий кандидат SYNC-UI
 
-- На точном SHA [16fe1dc](https://github.com/MusicMeasurer/shopping-app/commit/16fe1dc075e5ee6940ee1723f484774553192c1f) успешны [CI 46240147509](https://github.com/MusicMeasurer/shopping-app/actions/runs/46240147509) и [Hosted 46240147510](https://github.com/MusicMeasurer/shopping-app/actions/runs/46240147510). CI — 472 unit, 4 hosted-only skipped, build, 41/41 WebKit, 21/21 account-email. Hosted — четыре интеграционные проверки, A/B 9/9, cloud-browser 15/15 и диагностическая регрессия 1/1. INC-A1 пройден в четырёх сочетаниях сессии и видимости. [Доказательства](archive/2026-W48/TEST_RESULTS.md#log-328-h1).
-- Подтверждён дефект арбитража выбора: устаревшее восстановление могло перезаписать более поздний явный выбор. Введены проверка актуальности fallback, ревизия явного выбора при восстановлении и повтор capture при готовности. После исправления гонка в контрольном прогоне не воспроизвелась. Единственность причины прежнего сбоя не установлена. [Диагностика и исправление](archive/2026-W48/DEVELOPMENT-04.md#log-327-h8).
-- Общие лабораторные A/B разрешены для штатных Hosted. Продуктовый default OFF. ON используется в фикстурах основной регрессии при необходимости, OFF проверяет скрытие, оба режима — конфликты и уведомления. [Согласование режима испытаний](05_DEV_LOG.md#2911--sync-ui--результаты-hosted-и-согласованный-режим-испытаний).
-- **30.11 · Задача 3 закрыта по инструкции 1.** [3e84a45](https://github.com/MusicMeasurer/shopping-app/commit/3e84a45da7cf0a0acf130f2176ae006b9d57e0fb), [CI 46300581709](https://github.com/MusicMeasurer/shopping-app/actions/runs/46300581709) success (472 unit, 41 WebKit, 22 account-email); Hosted 46240147510 на 16fe1dc зачтён по эквивалентности, 29/29. Подтверждены остаточные критерии таймера, обоих стилей и блокировки. [Итог](archive/2026-W49/TEST_RESULTS.md#sync-ui-task-3-final-acceptance). История реорганизации независимо восстановлена без расхождений. 4.1 — следующий шаг; серверные контракты и физическая приёмка открыты. [План](03_ROADMAP.md#2811--план-реализации-и-испытаний-sync-ui-35).
+Историческая контрольная точка; 4.1 и последующие работы отражены в актуальном разделе выше. [Полная запись](archive/2026-W49/DEVELOPMENT-02.md#historical-sync-ui-20261129), [исходная копия](archive/2026-W49/DOCS_BEFORE_20261201_RECONCILIATION/05_DEV_LOG.md).
 
 ## Согласованные решения и контрольные точки
 
