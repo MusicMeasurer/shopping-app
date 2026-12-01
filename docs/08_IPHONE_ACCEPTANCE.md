@@ -6,7 +6,7 @@
 
 ### С чего начать сегодня
 
-**01.12 · Текущая опубликованная сборка 49242d5, IndexedDB v21, полигон 055 (v2, активирован).** [Публикация success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46331169091). Кандидат 1f3e157/v22 не опубликован. ФТ-16.1–4 приняты на 49242d5/047; не повторять целиком. Изменённые UX-сценарии и ФТ-17 проверять после соответствующей выкладки. Сейчас приоритет — Hosted v2 и 5.1. До отдельной выкладки v22 не использовать старую PWA для новых destructive операций завершения/объединения; legacy writer в v2 только replay. [Активация](archive/2026-W49/SYNC_UI_43_CUTOVER.md#cutover-v2-activated-20261201).
+**01.12 · Текущая опубликованная сборка 49242d5, IndexedDB v21, полигон 056 (v2, активирован; COMMIT fix).** [Публикация success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46331169091). Кандидат 1f3e157/v22 не опубликован. ФТ-16.1–4 приняты на 49242d5/047; не повторять целиком. Изменённые UX-сценарии и ФТ-17 проверять после соответствующей выкладки. Сейчас приоритет — Hosted v2 и 5.1. До отдельной выкладки v22 не использовать старую PWA для новых destructive операций завершения/объединения; legacy writer в v2 только replay. [Активация](archive/2026-W49/SYNC_UI_43_CUTOVER.md#cutover-v2-activated-20261201).
 
 **[Открыть тестовое приложение](https://musicmeasurer.github.io/shopping-app-preview/integration/)** · [ревизия опубликованной сборки](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt).
 
