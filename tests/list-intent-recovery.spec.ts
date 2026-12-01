@@ -273,52 +273,135 @@ test('legacy completion review leaves a prepared operation locked when its list 
 })
 
 
-test('confirmed archive priority is informational, survives reload and does not block independent purchases in WebKit',async({page})=>{
-  const accountId=randomUUID(),listId=randomUUID(),foreign=randomUUID(),dbName='archive-priority-'+randomUUID()
-  const noticeKey=randomUUID()+':1'
+for(const visible of [false,true])test('archive priority: real receipt, restart, immutable archive and non-blocking notice (visibility '+visible+')',async({page})=>{
+  const accountId=randomUUID(),listId=randomUUID(),otherId=randomUUID(),foreign=randomUUID(),dbName='archive-priority-'+randomUUID(),
+    itemId=randomUUID(),otherItemId=randomUUID(),marker=randomUUID(),operationId=randomUUID(),archiveId=randomUUID(),priorOperation=randomUUID()
+  const date=new Date().toISOString()
+  const fixture={accountId,listId,otherId,foreign,dbName,itemId,otherItemId,marker,operationId,archiveId,priorOperation,date,visible}
   const script=await buildRecoveryHarness()
   await page.goto('/shopping-app/')
   await page.addScriptTag({content:script})
-  await page.evaluate(async({accountId,listId,foreign,dbName,noticeKey})=>{
-    const db=window.recovery.createStorage(dbName)
-    await db.bindAccountList(accountId,listId,listId)
-    await db.cacheAccountListMetadata(accountId,[{id:listId,ownerId:accountId,name:'Independent',kind:'permanent',position:0,revision:1}])
-    await db.saveAccountItem(accountId,{id:crypto.randomUUID(),listId,name:'Independent purchase',purchased:false,createdAt:Date.now()})
+  const first=await page.evaluate(async(f)=>{
+    const db=window.recovery.createStorage(f.dbName),now=Date.parse(f.date)
+    const original={id:f.itemId,listId:f.listId,name:'Молоко',purchased:true,createdAt:now}
+    const independent={id:f.otherItemId,listId:f.otherId,name:'Независимая покупка',purchased:false,createdAt:now}
+    const metadata={id:f.listId,ownerId:f.accountId,name:'Исходный список',kind:'permanent' as const,position:0,revision:2}
+    const other={id:f.otherId,ownerId:f.accountId,name:'Другой список',kind:'permanent' as const,position:1,revision:1}
+    await db.bindAccountList(f.accountId,f.listId,f.listId)
+    await db.bindAccountList(f.accountId,f.otherId,f.otherId)
+    await db.cacheAccountListMetadata(f.accountId,[metadata,other])
+    for(const item of [original,independent]){
+      await db.saveAccountItem(f.accountId,item)
+      await db.recordAccountItemVersion(f.accountId,item.listId,item.id,1)
+    }
+    await db.applyAccountFeed(f.accountId,undefined,'10',[
+      {entity:'list',listId:f.listId,metadata},{entity:'list',listId:f.otherId,metadata:other},
+      {entity:'item',listId:f.listId,itemId:f.itemId,item:{...original,version:1,createdAt:f.date}},
+      {entity:'item',listId:f.otherId,itemId:f.otherItemId,item:{...independent,version:1,createdAt:f.date}},
+    ],true,()=>true,{kind:'snapshot',accountId:f.accountId,position:'10',changes:[]})
+    const base={name:original.name,purchased:true,quantity:null,unit:null,version:1}
+    const origin={ownerId:f.accountId,listId:f.listId,marker:f.marker,issuedAt:f.date,
+      snapshot:{name:metadata.name,kind:'permanent' as const,revision:2,items:[{...base,id:f.itemId,createdAt:f.date}]}}
+    if(!await db.cacheAccountListOrigins(f.accountId,[origin]))throw new Error('Origin did not persist')
+    const key={accountId:f.accountId,localListId:f.listId,remoteListId:f.listId,operationId:f.operationId,kind:'completion' as const}
+    const saved=await window.recovery.makeSavedListIntent(origin,f.operationId,'none_purchased')
+    await db.queueAccountCompletion({...key,name:metadata.name,mode:'none_purchased',createdAt:now},false,saved)
+    const receipt={operation_id:saved.identity.operationId,state:'done',effects:1,terminal_at:f.date,conflicts:[],decisions:[],
+      objects:[{item_id:f.itemId,list_id:f.listId,base_version:1,final_version:2,outcome:'archived',provenance:'archive_priority',
+        base_snapshot:base,final_snapshot:{...base,quantity:2,unit:'л',version:2,deleted:true},archive_id:f.archiveId,
+        archive_ordinal:0,destination_list_id:null,destination_item_id:null}],
+      lists:[{list_id:f.listId,base_revision:2,final_revision:3,outcome:'preserved',provenance:'applied',target_list_id:null,
+        final_snapshot:{available:true,deleted:false,revision:3,name:metadata.name,kind:'permanent',items:{}}}]}
+    const rpc=async(method:string)=>{
+      if(method==='apply_e4_list_intent_v2')return {data:receipt,error:null}
+      throw new Error('Unexpected RPC '+method)
+    }
+    const from=(table:string)=>{
+      const data=table==='e4_archive_completions'?[{id:f.archiveId,owner_id:f.accountId,source_list_id:f.listId,
+        source_list_name:metadata.name,operation_id:f.priorOperation,completed_at:f.date}]:
+        [{completion_id:f.archiveId,source_item_id:f.itemId,name:original.name,ordinal:0,quantity:2,unit:'л'}]
+      const query={select:()=>query,eq:()=>query,in:()=>query,order:()=>query,range:async()=>({data,error:null})}
+      return query
+    }
+    const worker=window.recovery.createListIntentWorker(db,{rpc,from} as never,f.accountId,()=>true)
+    const result=await worker.advance(key)
+    const notice=(await db.readAccountSemanticState(f.accountId))?.archivePriorityNotice
+    const history=await db.readAccountArchive(f.accountId)
+    const locked=await db.hasAccountSyncWork(f.accountId)
     await db.close()
-    // Presentation boundary: the worker/storage test verifies how this
-    // account-scoped notice is created from authenticated archive proof.
-    const request=indexedDB.open(dbName)
+    // A separate account fixture is used only to verify isolation of the
+    // automatic UI acknowledgement, not to manufacture the local notice.
+    const request=indexedDB.open(f.dbName)
     const raw=await new Promise<IDBDatabase>((resolve,reject)=>{
       request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)
     })
     await new Promise<void>((resolve,reject)=>{
       const tx=raw.transaction('accountSyncEvents','readwrite')
       tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error)
-      const store=tx.objectStore('accountSyncEvents')
-      store.put({accountId,activity:[],own:[],archivePriorityNotice:{key:noticeKey,count:1}})
-      store.put({accountId:foreign,activity:[],own:[],archivePriorityNotice:{key:'foreign:1',count:99}})
+      tx.objectStore('accountSyncEvents').put({accountId:f.foreign,activity:[],own:[],archivePriorityNotice:{key:'foreign:1',count:99}})
     })
     raw.close()
-  },{accountId,listId,foreign,dbName,noticeKey})
-  // Restart before first presentation, with real IndexedDB preserved.
+    localStorage.setItem('shopping-show-pending-elements',String(f.visible))
+    localStorage.setItem('shopping-workspace:'+f.accountId+':list',f.otherId)
+    return {result:result.kind,notice,history,locked,serverOperation:saved.identity.operationId}
+  },fixture)
+  expect(first).toMatchObject({result:'saved',notice:{key:expect.any(String),count:1},locked:true,
+    history:[{id:archiveId,operationId:priorOperation,items:[{name:'Молоко',quantity:2,unit:'л'}]}]})
+  // Restart with the exact terminal receipt and lock, before reconciliation
+  // or presentation. Only a fresh bounded feed may release the parent.
   await page.reload()
   await page.addScriptTag({content:script})
-  await page.evaluate(({accountId,listId,dbName})=>{
-    window.recovery.mountArchivePriorityApp(window.recovery.createStorage(dbName),accountId,[{id:listId,name:'Independent',kind:'permanent'}])
-  },{accountId,listId,dbName})
+  const reconciled=await page.evaluate(async({fixture:f,serverOperation})=>{
+    const db=window.recovery.createStorage(f.dbName)
+    const key={accountId:f.accountId,localListId:f.listId,remoteListId:f.listId,operationId:f.operationId,kind:'completion' as const}
+    const methods:string[]=[]
+    const rpc=async(method:string)=>{
+      methods.push(method)
+      if(method!=='pull_e4_account_changes_v2')throw new Error('Unexpected RPC '+method)
+      return {data:{head:'12',through:'12',events:[
+        {event_position:'11',entity:'item',list_id:f.listId,entity_id:f.itemId,deleted:true,snapshot:null,
+          semantics:{operation_id:serverOperation,event_reason:'archived',source_name:'Молоко',archive_id:f.archiveId}},
+        {event_position:'12',entity:'list',list_id:f.listId,entity_id:f.listId,deleted:false,
+          snapshot:{id:f.listId,owner_id:f.accountId,name:'Исходный список',kind:'permanent',position:0,revision:3}},
+      ]},error:null}
+    }
+    const worker=window.recovery.createListIntentWorker(db,{rpc} as never,f.accountId,()=>true)
+    const done=await worker.reconcile(key)
+    const notice=(await db.readAccountSemanticState(f.accountId))?.archivePriorityNotice
+    const history=await db.readAccountArchive(f.accountId)
+    const pending=await db.readAccountCompletionRequests(f.accountId)
+    await window.recovery.mountArchivePriorityApp(db,f.accountId,[
+      {id:f.listId,name:'Исходный список',kind:'permanent'},{id:f.otherId,name:'Другой список',kind:'permanent'}])
+    return {done,notice,history,pending,methods}
+  },{fixture,serverOperation:first.serverOperation})
+  expect(reconciled).toMatchObject({done:true,notice:first.notice,history:first.history,pending:[],methods:['pull_e4_account_changes_v2']})
   const notice=page.locator('.list-action-notice').filter({hasText:'Подтверждённый архив сохранён.'})
   await expect(notice).toBeVisible()
   await expect(notice).toContainText('(1)')
   await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(page.getByRole('checkbox',{name:'Independent purchase',exact:true})).toBeEnabled()
+  const independent=page.getByRole('checkbox',{name:'Независимая покупка',exact:true})
+  await expect(independent).toBeEnabled()
+  await independent.check()
+  await expect(independent).toBeChecked()
+  await page.getByRole('button',{name:/Архив, 1 завершённых/}).click()
+  await expect(page.getByText('Молоко — 2 л',{exact:true})).toHaveCount(1)
   await expect(notice).toHaveCount(0,{timeout:10000})
-  const persisted=await page.evaluate(async({accountId,foreign,dbName})=>{
-    const db=window.recovery.createStorage(dbName)
+  const persisted=await page.evaluate(async(f)=>{
+    const db=window.recovery.createStorage(f.dbName)
     try{
-      return {local:(await db.readAccountSemanticState(accountId))?.archivePriorityNotice,
-        foreign:(await db.readAccountSemanticState(foreign))?.archivePriorityNotice}
+      return {local:(await db.readAccountSemanticState(f.accountId))?.archivePriorityNotice,
+        foreign:(await db.readAccountSemanticState(f.foreign))?.archivePriorityNotice,
+        history:await db.readAccountArchive(f.accountId),pending:await db.readAccountCompletionRequests(f.accountId)}
     }finally{await db.close()}
-  },{accountId,foreign,dbName})
+  },fixture)
+  expect(persisted).toMatchObject({foreign:{key:'foreign:1',count:99},history:first.history,pending:[]})
   expect(persisted.local).toBeUndefined()
-  expect(persisted.foreign).toEqual({key:'foreign:1',count:99})
+  await page.reload()
+  await page.addScriptTag({content:script})
+  await page.evaluate(async(f)=>{
+    await window.recovery.mountArchivePriorityApp(window.recovery.createStorage(f.dbName),f.accountId,[
+      {id:f.listId,name:'Исходный список',kind:'permanent'},{id:f.otherId,name:'Другой список',kind:'permanent'}])
+  },fixture)
+  await expect(page.getByText('Молоко — 2 л',{exact:true})).toHaveCount(1)
+  await expect(notice).toHaveCount(0)
 })

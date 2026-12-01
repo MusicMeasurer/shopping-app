@@ -1,4 +1,5 @@
 import { App } from '../../src/App'
+import { PurchaseHistory } from '../../src/PurchaseHistory'
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -36,9 +37,11 @@ export function mountListIntentWorkspace(storage:Storage,client:Pick<SupabaseCli
 }
 
 /** Actual application workspace in a controlled browser test, no live cloud. */
-export function mountArchivePriorityApp(storage:Storage,accountId:string,lists:{id:string;name:string;kind:'permanent'|'oneoff'}[]){
+export async function mountArchivePriorityApp(storage:Storage,accountId:string,lists:{id:string;name:string;kind:'permanent'|'oneoff'}[]){
+  const archive=await storage.readAccountArchive(accountId)
   const container=document.createElement('div')
   document.body.replaceChildren(container)
   createRoot(container).render(<App storage={storage} accountId={accountId} accountCloudLists={lists}
-    cloudBoundLists={Object.fromEntries(lists.map(row=>[row.id,row.id]))}/>)
+    cloudBoundLists={Object.fromEntries(lists.map(row=>[row.id,row.id]))}
+    cloudArchive={<PurchaseHistory snapshots={archive}/>} cloudArchiveCount={archive?.length??0}/>)
 }
