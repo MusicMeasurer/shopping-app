@@ -8,6 +8,8 @@
 
 5.1: [ac73896 — SQL/UI 21/21, CI 3/3](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-restore-list-safety-20261201); merge/restore safety приняты. A/B не повторять; late UI, idle, Hosted открыты; UX коллизии имени согласовать.
 
+[Объём](archive/2026-W49/DEVELOPMENT-02.md#scope)
+
 ## 30.11 · Массовое удаление A на iPhone
 
 Пройдено: 383 списка, 229 товаров, архив неизменен; 612 событий, 6 pull, окно 3,563 с, 0 HTTP-ошибок. [Метрики и ограничения](archive/2026-W49/TEST_RESULTS.md#mass-delete-a-iphone-20261130).
