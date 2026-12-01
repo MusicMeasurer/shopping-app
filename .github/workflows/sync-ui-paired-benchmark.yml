@@ -93,6 +93,7 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/029_e4_guest_import_RPC_CI_ONLY.sql
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/030_e4_unique_list_names_CI_ONLY.sql
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/032_e4_profile_merge.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/035_e4_completion_tombstones.sql
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/037_e4_merge_personal_lists_REVIEW_ONLY.sql
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/038_e4_account_change_feed_REVIEW_ONLY.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/bootstrap_account_deletion_pg.sql
