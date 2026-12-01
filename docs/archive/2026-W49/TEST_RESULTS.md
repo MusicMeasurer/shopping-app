@@ -861,3 +861,11 @@ Exact [c17f38d](https://github.com/MusicMeasurer/shopping-app/commit/c17f38d6495
 Exact c17f38d: [Recovery 46730423238 attempt 2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46730423238/attempts/2), job 142954841371 completed/failure. Установка WebKit и системных зависимостей (61), сборка и 63–67 success; step 68 4 passed, 1 failed, 22.7 s. Отказ `feature-on: conflicting draft choice separate preserves purchases and properties`: `Unexpected RPC push_e4_account_changes` из test bridge. Keep/apply и два прежних сценария прошли. Новая ревизия [641bae3](https://github.com/MusicMeasurer/shopping-app/commit/641bae30ed5b2dc0688c5a9732938e35d0fc58aa): только tests/list-intent-sql.spec.ts (+3/-1), добавлены точная сигнатура p_account/p_operations, JSONB encoding и проверка owner + batch 1–50. Используется реальный authenticated SQL COMMIT и существующий production RPC 038, не имитация; тестовые assertions не изменены. [CI 46736297817](https://github.com/MusicMeasurer/shopping-app/actions/runs/46736297817) и [Recovery 46736297644](https://github.com/MusicMeasurer/shopping-app/actions/runs/46736297644) in_progress при проверке exact SHA; результаты не зачтены. Локальный прогон не выполнен.
 
 [Объём и границы](DEVELOPMENT-02.md#feature-on-g-batch-bridge-20261202). Г не закрыта.
+
+
+<a name="feature-on-g-accepted-20261202"></a>
+### 02.12 · 5.1-Г — принята в изолированном автоматическом объёме
+
+Exact [641bae3](https://github.com/MusicMeasurer/shopping-app/commit/641bae30ed5b2dc0688c5a9732938e35d0fc58aa), [CI 46736297817](https://github.com/MusicMeasurer/shopping-app/actions/runs/46736297817): completed/success, jobs 142960977171 (48 WebKit), 142960977808 (22 WebKit), 142960977908 (589 unit passed / 5 skipped; 79 files passed / 3 skipped; build). [Recovery 46736297644](https://github.com/MusicMeasurer/shopping-app/actions/runs/46736297644), job 142960976944 completed/success: 61–62 success, 63 21 passed (1.1m), 64–67 success, 68 5 passed (20.7s; 20:23:49 UTC). В т.ч. separate с реальной batch RPC/COMMIT, keep/apply, сохранённый restore и symbol/sort/equivalent draft. Проверен точный SHA, весь job и целевые логи. Не было локального прогона, managed HTTP и физической проверки.
+
+[Матрица, границы и переход к Д](DEVELOPMENT-02.md#feature-on-g-accepted-20261202).
