@@ -68,7 +68,7 @@ export function listCancellationAvailability(state: 'unsent' | 'unknown' | 'conf
   return 'unavailable'
 }
 
-const workTitles: Record<NonNullable<SyncWork['listAction']>, string> = {delete:'Удаление списка',complete:'Завершение списка',archive_purchased:'Завершение покупок',merge:'Объединение списков',rename:'Переименование списка',kind:'Изменение типа списка',reorder:'Изменение порядка списков',symbol:'Изменение пиктограммы списка',create:'Создание списка'}
+const workTitles: Record<NonNullable<SyncWork['listAction']>, string> = {delete:'Удаление списка',complete:'Завершение списка',archive_purchased:'Завершение покупок',merge:'Объединение списков',rename:'Переименование списка',kind:'Изменение типа списка',reorder:'Изменение порядка списков',symbol:'Изменение пиктограммы списка',sort:'Сортировка товаров',create:'Создание списка'}
 const outcomeLabels:Record<NonNullable<SyncWork['listIntentItems']>[number]['outcome'],string>={
   archived:'Перемещён в архив',deleted:'Удалён без архива',preserved:'Сохранён',
   moved:'Перемещён',reconciled:'Исход согласован',conflict:'Требуется решение',review:'Требуется сверка',

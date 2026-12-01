@@ -1,3 +1,4 @@
+import { cloudListSortEnabled } from './domain/list-sort'
 import type { LateOperationActions, LateReviewView } from './data/late-operation-review'
 import type { Item } from './domain/shopping'
 import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
@@ -486,14 +487,18 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [symbolOnly, setSymbolOnly] = useState(false)
   const [savingList, setSavingList] = useState(false)
   const [accountSymbols, setAccountSymbols] = useState<Record<string, string>>({})
+  const [accountSorts, setAccountSorts] = useState<Record<ListId, ItemSort>>({})
   useEffect(() => {
     if (!accountId) return
     let cancelled = false
     void storage.readLocalListMappings(accountId).then(rows => {
-      if (!cancelled) setAccountSymbols(Object.fromEntries(rows
+      if (!cancelled) {
+        if (cloudListSortEnabled()) setAccountSorts(Object.fromEntries(rows.map(row=>[row.localListId,row.metadata?.sortMode ?? 'recent'])))
+        setAccountSymbols(Object.fromEntries(rows
         .filter(row => row.metadata || row.symbol)
         .map(row => [row.localListId, row.metadata?.symbol ?? row.symbol ?? (cloudListSymbolsEnabled() ? initialListSymbol(row.metadata?.name ?? '') : defaultListSymbol)])))
-    }).catch(() => { if (!cancelled) setListError('Не удалось загрузить пиктограммы списков.') })
+      }
+    }).catch(() => { if (!cancelled) setListError('Не удалось загрузить настройки списков.') })
     return () => { cancelled = true }
   }, [storage, accountId, cloudBoundLists, refreshRevision])
   const [creatingList, setCreatingList] = useState(false)
@@ -923,7 +928,23 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     item.name + (item.quantity !== undefined || item.unit ? ' · ' + [item.quantity,item.unit].filter(value => value !== undefined).join(' ') : '') + (item.purchased ? ' · Куплено' : ' · Не куплено')
 
   const [itemSort, setItemSort] = useState<Record<ListId, ItemSort>>({})
-  const sort = itemSort[active] ?? 'recent'
+  const sort = accountId && cloudListSortEnabled()
+    ? drafts.find(row=>row.id===active)?.sortChoice?.mode ?? accountSorts[active] ?? 'recent'
+    : itemSort[active] ?? 'recent'
+  async function changeItemSort(id: ListId, mode: ItemSort) {
+    if (!accountId || !cloudListSortEnabled()) {
+      setItemSort(current=>({...current,[id]:mode}))
+      return
+    }
+    try {
+      if (!await storage.queueAccountListSort(accountId,id,mode)) return
+      setAccountSorts(current=>({...current,[id]:mode}))
+      if (drafts.some(row=>row.id===id)) setDrafts(await storage.readAccountDraftLists(accountId))
+      refreshDrafts()
+    } catch {
+      setListError('Не удалось сохранить сортировку товаров.')
+    }
+  }
   const [nameConflict, setNameConflict] = useState<{ listId: ListId; key: string }>()
   const nameConflicts = duplicatedItems(visibleItems.filter(item =>
     !itemConflicts.some(conflict => conflict.item.id === item.id)))
@@ -1765,7 +1786,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
             <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 6h9M4 12h7M4 18h5M17 5v14m-3-3 3 3 3-3"/>
             </svg>
-            <select aria-label="Сортировка товаров" value={sort} onChange={event => setItemSort(current => ({ ...current, [active]: event.target.value as ItemSort }))}>
+            <select aria-label="Сортировка товаров" value={sort} onChange={event => void changeItemSort(active,event.target.value as ItemSort)}>
               <option value="recent">Сначала новые</option>
               <option value="name-asc">По названию: А–Я</option>
               <option value="name-desc">По названию: Я–А</option>

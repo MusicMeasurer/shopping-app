@@ -47,3 +47,10 @@ describe('E4 cloud metadata preflight', () => {
     await expect(fetchCloudListMetadata(f.client, account)).rejects.toMatchObject({ message: 'column does not exist' })
   })
 })
+
+
+it('validates independent sort metadata while accepting legacy rows',()=>{
+  expect(parseCloudListMetadata([{...row,sort_mode:'name-desc',sort_revision:3}],account)[0]).toMatchObject({sortMode:'name-desc',sortRevision:3,revision:2})
+  for(const invalid of [{sort_mode:'name-desc'},{sort_revision:3},{sort_mode:'bad',sort_revision:0},{sort_mode:'recent',sort_revision:-1}])
+    expect(()=>parseCloudListMetadata([{...row,...invalid}],account)).toThrow()
+})

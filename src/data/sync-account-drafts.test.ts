@@ -286,7 +286,7 @@ it('v23 initializes old symbols once and leaves frozen drafts, imports and queue
   try {
     expect(await upgraded.readLocalListChanges(accountA)).toEqual([pending])
     const actual=await openDB(dbName)
-    expect(actual.version).toBe(23)
+    expect(actual.version).toBe(24)
     expect(await actual.get('lists','groceries')).toMatchObject({symbol:'🥬'})
     expect(await actual.get('profileLists','p')).toMatchObject({record:{symbol:'🛒'}})
     expect(await actual.get('accountDraftLists',claimed.key)).toEqual(claimed)
@@ -298,4 +298,41 @@ it('v23 initializes old symbols once and leaves frozen drafts, imports and queue
   const again=createStorage(dbName)
   try {expect(await again.readLists()).toMatchObject([{id:'groceries',symbol:'🍎'}])}
   finally {await again.close()}
+})
+
+
+it('keeps sort choices independent of the draft create receipt and retries after reopening',async()=>{
+  const {storage,dbName,list}=await fixture()
+  const draft=(await storage.readAccountDraftLists(accountA))[0]
+  const claimed=await storage.claimAccountDraft(draft)
+  expect(claimed).toBeDefined()
+  await storage.queueAccountListSort(accountA,list.id,'name-asc')
+  expect((await storage.readAccountDraftLists(accountA))[0].operationId).toBe(draft.operationId)
+  const localId=await storage.promoteAccountDraft(claimed!,{id:remoteId,ownerId:accountA,name:list.name,kind:list.kind,position:0})
+  expect(localId).toBe(list.id)
+  await storage.queueAccountListSort(accountA,list.id,'quantity-desc')
+  const pending=await storage.readPendingAccountListSorts(accountA)
+  expect(pending.map(op=>op.mode)).toEqual(['name-asc','quantity-desc'])
+  expect(await storage.readPendingAccountListSorts(accountB)).toEqual([])
+  expect(await storage.hasAccountSyncWork(accountA)).toBe(true)
+  expect(await storage.hasAccountSyncWork(accountB)).toBe(false)
+  await storage.close()
+  const reopened=createStorage(dbName)
+  try {
+    expect(await reopened.readPendingAccountListSorts(accountA)).toEqual(pending)
+    expect(await reopened.readLocalListMappings(accountA)).toMatchObject([{metadata:{sortMode:'quantity-desc'}}])
+    const {syncAccountListSorts}=await import('./cloud-list-sort')
+    const rpc=vi.fn().mockRejectedValueOnce(new Error('Lost response')).mockImplementation(async(_name,args)=>({error:null,data:{
+      operation_id:args.p_operation,list_id:remoteId,owner_id:accountA,sort_mode:args.p_sort_mode,sort_revision:args.p_sort_mode==='name-asc'?1:2
+    }}))
+    expect(await syncAccountListSorts(reopened,client(rpc),accountA,()=>true)).toEqual({failed:true})
+    expect(await reopened.readPendingAccountListSorts(accountA)).toEqual(pending)
+    expect(await syncAccountListSorts(reopened,client(rpc),accountA,()=>true)).toEqual({failed:false})
+    expect(rpc.mock.calls[0]).toEqual(rpc.mock.calls[1])
+    expect(await reopened.readPendingAccountListSorts(accountA)).toEqual([])
+    await reopened.cacheAccountListMetadata(accountA,[{id:remoteId,ownerId:accountA,name:list.name,kind:list.kind,position:0,revision:0,sortMode:'name-asc',sortRevision:1}])
+    expect(await reopened.readLocalListMappings(accountA)).toMatchObject([{metadata:{sortMode:'quantity-desc',sortRevision:2}}])
+    await reopened.cacheAccountListMetadata(accountA,[{id:remoteId,ownerId:accountA,name:list.name,kind:list.kind,position:0,revision:0,sortMode:'name-desc',sortRevision:3}])
+    expect(await reopened.readLocalListMappings(accountA)).toMatchObject([{metadata:{sortMode:'name-desc',sortRevision:3}}])
+  } finally {await reopened.close()}
 })

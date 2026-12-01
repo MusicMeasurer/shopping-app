@@ -1,3 +1,5 @@
+import { isItemSort, mergeListSort, type BoundListSortOperation, type ListSortOperation, type ListSortPreference } from '../domain/list-sort'
+import type { ItemSort } from '../domain/shopping'
 import { cloudListSymbolsEnabled, initialListSymbol, isListSymbol } from '../domain/list-symbols'
 import type { EquivalentPurchaseReceipt } from './remote-mutation'
 import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from './list-intent-recovery'
@@ -106,9 +108,10 @@ export interface AccountDraftList extends ShoppingListRecord {
   neverDispatched?: boolean
   /** Frozen contract selector. Absence on a claimed draft means legacy RPC. */
   symbolProtocol?: true
+  sortChoice?: ListSortOperation
 }
 interface ScopedDraftList extends AccountDraftList { key: string }
-type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt' | 'symbol'>
+type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt' | 'symbol' | 'sortMode' | 'sortRevision'>
 export interface LocalListChange {
   queuedAt?: number
   operationId: string
@@ -254,7 +257,7 @@ function stableIntentJson(value:unknown):string {
 
 interface ScopedListMapping {
   key: string; accountId: string; localListId: string; remoteListId: string
-  symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin; originSteps?: OriginItemStep[]
+  symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingSort?: ListSortOperation[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin; originSteps?: OriginItemStep[]
 }
 
 function isCandidateListIntent(row:{v2?:ListIntentQueueState;reviewOnly?:true}|undefined):boolean{
@@ -306,6 +309,11 @@ function projectListMetadata(mappings: ScopedListMapping[]) {
       }
       list.position = change.position
     }
+  }
+  for (const row of mappings) {
+    const list = lists.get(row.localListId)
+    const pending = row.pendingSort?.at(-1)
+    if (list && pending) list.sortMode = pending.mode
   }
   return lists
 }
@@ -445,7 +453,7 @@ export function createStorage(name = 'shopping-app') {
   // v22 fences older senders which could dispatch drafts without a durable claim.
   // Existing drafts without explicit neverDispatched are conservatively immutable.
   // v23 excludes legacy senders before new immutable symbol payloads exist.
-  const database = openDB<ShoppingDB>(name, 23, {
+  const database = openDB<ShoppingDB>(name, 24, {
     upgrade(db, oldVersion, _newVersion, tx) {
       if (!db.objectStoreNames.contains('installationIdentity')) db.createObjectStore('installationIdentity')
       if (!db.objectStoreNames.contains('accountDeletions')) db.createObjectStore('accountDeletions', { keyPath: 'accountId' })
@@ -765,6 +773,7 @@ export function createStorage(name = 'shopping-app') {
       }
       for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict, undefined, undefined, 'create')
       for (const row of mappings) {
+        for (const change of row.pendingSort ?? []) add(change.operationId,[row.localListId],'lists',false,undefined,undefined,'sort')
         for (const change of row.pendingMetadata ?? []){
           add(change.operationId,[change.localListId,change.targetId?local.get(change.targetId):undefined],
             'lists',!!change.lateReview,undefined,undefined,change.change.action)
@@ -1364,7 +1373,7 @@ export function createStorage(name = 'shopping-app') {
             tx.objectStore('guestImports').getAll(),
           ])
           if (operations || completions || requests || drafts || imports.some(batch => batch.accountId === accountId && !batch.imported) ||
-              (await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).some(row => row.pendingMetadata?.length || row.pendingMerge))
+              (await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).some(row => row.pendingMetadata?.length || row.pendingSort?.length || row.pendingMerge))
             throw new Error('Profile has unsynced operations; deletion blocked')
           await tx.objectStore('profileMigrations').put({
             key: 'restore-account:' + accountId, profileId, completedAt: Date.now(),
@@ -2067,6 +2076,7 @@ export function createStorage(name = 'shopping-app') {
         const { name, kind, position } = remote
         await mappings.put({ key: accountKey(accountId, localListId), accountId, localListId, remoteListId: remote.id,
           metadata: remoteMapping?.metadata ?? { name, kind, position, ...(remote.symbol !== undefined ? { symbol: remote.symbol } : {}) },
+          ...(remoteMapping?.pendingSort?.length || current.sortChoice ? { pendingSort: [...(remoteMapping?.pendingSort ?? []), ...(current.sortChoice ? [current.sortChoice] : [])] } : {}),
           symbol: remoteMapping?.metadata?.symbol ?? remote.symbol ?? (cloudListSymbolsEnabled() ? initialListSymbol(name) : draft.symbol) })
         const items = tx.objectStore('accountItems')
         const operations = tx.objectStore('accountOperations')
@@ -2246,7 +2256,7 @@ export function createStorage(name = 'shopping-app') {
         tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
       ])
       await tx.done
-      return !!(items || completions || requests || drafts || mappings.some(row => row.pendingMetadata?.length || row.pendingMerge) || imports.some(batch => batch.accountId === accountId && !batch.imported))
+      return !!(items || completions || requests || drafts || mappings.some(row => row.pendingMetadata?.length || row.pendingSort?.length || row.pendingMerge) || imports.some(batch => batch.accountId === accountId && !batch.imported))
     },
     /** Durable intent is written before RPC; account edits are fenced by the same transaction. */
     async beginAccountCompletion(intent: CloudCompletionIntent, queuedRequest = false): Promise<void> {
@@ -2934,7 +2944,7 @@ export function createStorage(name = 'shopping-app') {
             if ((!snapshot||terminal) && current?.cloudRevision !== undefined && current.cloudRevision > revision) continue
             const mapping = { ...(current ?? { key: accountKey(accountId, change.listId), accountId,
               localListId: change.listId, remoteListId: change.listId }), metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : current?.metadata?.updatedAt !== undefined ? { updatedAt: current.metadata.updatedAt } : {}),
-              ...(symbol !== undefined ? {symbol} : current?.metadata?.symbol !== undefined ? {symbol:current.metadata.symbol} : {}) }, cloudRevision: revision }
+              ...(symbol !== undefined ? {symbol} : current?.metadata?.symbol !== undefined ? {symbol:current.metadata.symbol} : {}), ...mergeListSort(current?.metadata, change.metadata) }, cloudRevision: revision }
             if (!current?.metadata || current.metadata.name !== name || current.metadata.kind !== kind ||
                 current.metadata.position !== position || (symbol !== undefined && current.metadata.symbol !== symbol)) observe(mapping.localListId, 'lists')
             if (!current) await mappings.add(mapping)
@@ -3735,6 +3745,63 @@ export function createStorage(name = 'shopping-app') {
       const projected = projectListMetadata(mappings)
       return mappings.map(row => ({ ...row, metadata: projected.get(row.localListId) }))
     },
+    async queueAccountListSort(accountId: string, id: string, mode: ItemSort): Promise<boolean> {
+      if (!isItemSort(mode)) throw new Error('Invalid list sort preference')
+      const tx = (await database).transaction(['accountDeletions','accountDraftLists','accountListMappings'], 'readwrite')
+      const done = tx.done
+      void done.catch(() => {})
+      try {
+        if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
+        const key = accountKey(accountId,id)
+        const drafts = tx.objectStore('accountDraftLists')
+        const mappings = tx.objectStore('accountListMappings')
+        const draft = await drafts.get(key)
+        const choice = { operationId: crypto.randomUUID(), mode, queuedAt: Date.now() }
+        if (draft) {
+          if ((draft.sortChoice?.mode ?? 'recent') === mode) { await done; return false }
+          // Independent of the immutable create payload, even after dispatch.
+          await drafts.put({ ...draft, sortChoice: choice })
+        } else {
+          const row = await mappings.get(key)
+          if (!row?.metadata) throw new Error('List unavailable')
+          if ((row.pendingSort?.at(-1)?.mode ?? row.metadata.sortMode ?? 'recent') === mode) { await done; return false }
+          await mappings.put({ ...row, pendingSort: [...(row.pendingSort ?? []), choice] })
+        }
+        await done
+        return true
+      } catch (error) {
+        try { tx.abort() } catch { /* closed */ }
+        await done.catch(() => {})
+        throw error
+      }
+    },
+    async readPendingAccountListSorts(accountId: string): Promise<BoundListSortOperation[]> {
+      const rows = await (await database).getAllFromIndex('accountListMappings','byAccount',accountId)
+      return rows.flatMap(row => (row.pendingSort ?? []).map(op => ({ ...op, localListId: row.localListId, remoteListId: row.remoteListId })))
+    },
+    async finishAccountListSort(accountId: string, op: BoundListSortOperation, confirmed?: ListSortPreference): Promise<boolean> {
+      if (confirmed && confirmed.sortMode !== op.mode) throw new Error('Invalid sort confirmation')
+      const tx = (await database).transaction(['accountDeletions','accountListMappings'],'readwrite')
+      const done = tx.done
+      void done.catch(() => {})
+      try {
+        if (await tx.objectStore('accountDeletions').get(accountId)) { await done; return false }
+        const mappings = tx.objectStore('accountListMappings')
+        const row = await mappings.get(accountKey(accountId,op.localListId))
+        if (!row || row.remoteListId !== op.remoteListId || !row.pendingSort?.some(saved => saved.operationId === op.operationId && saved.mode === op.mode)) {
+          await done
+          return false
+        }
+        await mappings.put({ ...row, metadata: row.metadata && confirmed ? { ...row.metadata, ...mergeListSort(row.metadata,confirmed) } : row.metadata,
+          pendingSort: row.pendingSort.filter(saved => saved.operationId !== op.operationId) })
+        await done
+        return true
+      } catch (error) {
+        try { tx.abort() } catch { /* closed */ }
+        await done.catch(() => {})
+        throw error
+      }
+    },
     async readLocalListChanges(accountId: string) {
       return orderedListChanges(await (await database).getAllFromIndex('accountListMappings', 'byAccount', accountId))
     },
@@ -3870,7 +3937,7 @@ export function createStorage(name = 'shopping-app') {
       await tx.done
     },
     async cacheAccountListMetadata(accountId: string, rows: readonly {
-      id: string; ownerId: string; name: string; kind: 'permanent' | 'oneoff'; position: number; revision?: number; updatedAt?: number; symbol?: string
+      id: string; ownerId: string; name: string; kind: 'permanent' | 'oneoff'; position: number; revision?: number; updatedAt?: number; symbol?: string; sortMode?: ItemSort; sortRevision?: number
     }[], { partial = false } = {}): Promise<void> {
       if (rows.some(row => row.ownerId !== accountId)) throw new Error('Foreign list metadata')
       const byId = new Map(rows.map(row => [row.id, row]))
@@ -3888,7 +3955,7 @@ export function createStorage(name = 'shopping-app') {
           if (row.revision !== undefined && mapping.cloudRevision !== undefined && row.revision < mapping.cloudRevision) continue
           const { name, kind, position, updatedAt, symbol } = row
           await store.put({ ...mapping, metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : mapping.metadata?.updatedAt !== undefined ? { updatedAt: mapping.metadata.updatedAt } : {}),
-            ...(symbol !== undefined ? {symbol} : mapping.metadata?.symbol !== undefined ? {symbol:mapping.metadata.symbol} : {}) }, cloudRevision: row.revision ?? mapping.cloudRevision })
+            ...(symbol !== undefined ? {symbol} : mapping.metadata?.symbol !== undefined ? {symbol:mapping.metadata.symbol} : {}), ...mergeListSort(mapping.metadata, row) }, cloudRevision: row.revision ?? mapping.cloudRevision })
         } else if (!partial && mapping.metadata) {
           const { metadata: _metadata, ...withoutMetadata } = mapping
           await store.put(withoutMetadata)

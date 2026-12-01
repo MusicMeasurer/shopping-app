@@ -1,3 +1,5 @@
+import { cloudListSortEnabled } from './domain/list-sort'
+import { syncAccountListSorts } from './data/cloud-list-sort'
 import { createLateOperationActions } from './data/late-operation-review'
 import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
@@ -1435,6 +1437,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
               : [...(rows ?? []), remote].sort((a, b) => a.position - b.position))
             setCloudLists(rows => rows.some(row => row.id === remote.id) ? rows : [...rows, { id: remote.id, name: remote.name }])
           }
+        }
+        if (cloudListSortEnabled() && (await storage.readPendingAccountListSorts(accountId)).some(op => !onlyListId || op.localListId === onlyListId)) {
+          if (await verifiedAccountId(client) !== accountId || !stillActive()) return
+          const sortResult = await syncAccountListSorts(storage,client,accountId,()=>stillActive()&&navigator.onLine,onlyListId,()=>setWorkspaceRevision(value=>value+1))
+          if (!stillActive()) return
+          if (sortResult.failed) setCompletionError('Не удалось синхронизировать сортировку. Повторите синхронизацию.')
         }
         if (!await syncLocalListChanges(accountId, client, stillActive, onlyListId)) return
         if (!await syncQueuedListMerges(accountId, client, stillActive, onlyListId)) return
