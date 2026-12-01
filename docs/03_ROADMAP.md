@@ -339,3 +339,5 @@
 **Контрольная точка 01.12 · 5.1:** ed380f2 — 10/12 SQL UI passed; два теста имён искали guest-only marker. Исправлен облачный маршрут на c7b6498, повторный CI. [Подробности](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-sql-batch-name-retry-20261201). UI, benchmark и Hosted открыты.
 
 **Контрольная точка 01.12 · 5.1:** c7b6498, SQL/WebKit 12/12, основной CI 3/3 (570 unit, 70 WebKit). [Результаты](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-sql-batch-accepted-20261201). Пакет принят; сверка UI-остатка, benchmark и итоговый Hosted открыты.
+
+**Контрольная точка 01.12 · 5.1:** 6a9ba4f, SQL/WebKit 18/18, CI 3/3, 570 unit + 88 WebKit всего; расширенная матрица и экспериментальные парные замеры [в отчёте](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-extended-batch-benchmark-20261201). Остаток UI, benchmark и итоговый Hosted открыты.
