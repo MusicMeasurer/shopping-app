@@ -472,4 +472,4 @@ test('SQL UI: delayed permanent completion preserves independent new purchase an
     await expect(page.getByRole('dialog',{name:'Синхронизация'}).getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
     expect((await local(page,f)).items.filter(i=>i.listId===f.listId)).toEqual(state.items.filter(i=>i.listId===f.listId))
   })
-}
+})
