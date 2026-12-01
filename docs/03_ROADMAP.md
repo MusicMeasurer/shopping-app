@@ -380,3 +380,6 @@
 
 
 **Контрольная точка 02.12 · 5.1 закрыта:** exact [435b3d9](https://github.com/MusicMeasurer/shopping-app/commit/435b3d9c49be9e6022630ecd43e027e7039484d4) — [CI 3/3](https://github.com/MusicMeasurer/shopping-app/actions/runs/46738424774), [Recovery](https://github.com/MusicMeasurer/shopping-app/actions/runs/46738424821) success (21+5 SQL/WebKit, 057–060), [Hosted v2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46740628684) success. Lab 060/v2, GC disabled; 057–060 установлены по разрешению, сохранность данных и scoped cleanup подтверждены. [Итог и границы](archive/2026-W49/DEVELOPMENT-02.md#sync-ui-51-final-accepted-20261202). 5.2 — отдельное разрешение публикации полигона, минимальная физическая приёмка, не засчитывать автоматически. SEC-PWA-DEPS: 5 moderate dev, runtime 0; проверить до релиза. GC/production/release отдельно.
+
+
+**02.12 · 5.2:** пользователь разрешил публикацию, [Pages 46742154726](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46742154726) exact 435b3d9/v25 на lab 060/v2, HTTP revision confirmed, GC off. [Единый физический план П1–П4 и условия](08_IPHONE_ACCEPTANCE.md#sync-ui-52-physical-20261202). Физическая приёмка открыта. Production и релиз отдельно.
