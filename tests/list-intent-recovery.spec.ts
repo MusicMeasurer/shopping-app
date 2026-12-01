@@ -381,8 +381,18 @@ for(const visible of [false,true])test('archive priority: real receipt, restart,
   await expect(page.getByRole('dialog')).toHaveCount(0)
   const independent=page.getByRole('checkbox',{name:'Независимая покупка',exact:true})
   await expect(independent).toBeEnabled()
-  await independent.check()
+  // React's controlled input is updated only after the IndexedDB write.
+  // Click once, then require both the displayed mark and durable queue.
+  await independent.click()
   await expect(independent).toBeChecked()
+  await expect.poll(async()=>page.evaluate(async(f)=>{
+    const db=window.recovery.createStorage(f.dbName)
+    try{
+      const item=(await db.readAccountItems(f.accountId)).find(row=>row.id===f.otherItemId)
+      const pending=await db.readAccountPending(f.accountId)
+      return {purchased:item?.purchased,queued:pending.some(op=>op.kind==='cloud-update'&&op.itemId===f.otherItemId&&op.item.purchased)}
+    }finally{await db.close()}
+  },fixture),{timeout:5000}).toEqual({purchased:true,queued:true})
   await page.getByRole('button',{name:/Архив, 1 завершённых/}).click()
   await expect(page.getByText('Молоко — 2 л',{exact:true})).toHaveCount(1)
   await expect(notice).toHaveCount(0,{timeout:10000})
