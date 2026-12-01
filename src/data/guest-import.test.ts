@@ -64,3 +64,13 @@ it('sends only archived purchases and confirms the receipt without fetching acti
   expect(fetchCloudListMetadata).not.toHaveBeenCalled()
   expect(storage.confirmGuestImport).toHaveBeenCalledWith(archiveOnly, [], [], [expect.objectContaining({ id: 'remote-archive' })])
 })
+
+it('preserves the frozen version selector and uses verified cloud symbol rather than imported source on merge', async()=>{
+  const { batch,storage,rpc,run }=setup()
+  const versioned={...batch,symbolProtocol:true,lists:[{...batch.lists[0],symbol:'🎁'}]}
+  storage.readGuestImports.mockResolvedValue([versioned])
+  vi.mocked(fetchCloudListMetadata).mockResolvedValue([{id:'remote',ownerId:'a',name:'Food',kind:'permanent',position:0,revision:1,symbol:'🍎'}])
+  await run()
+  expect(rpc).toHaveBeenCalledWith('import_e4_profile_merge',expect.objectContaining({p_snapshot:expect.objectContaining({symbolVersion:1,lists:versioned.lists})}))
+  expect(storage.confirmGuestImport).toHaveBeenCalledWith(versioned,[expect.objectContaining({symbol:'🍎'})],expect.any(Array))
+})

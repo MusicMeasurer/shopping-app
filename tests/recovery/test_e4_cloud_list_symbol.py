@@ -39,6 +39,13 @@ def main():
     other = ordinary["list_id"]
     old_meta = json.loads(run_as(a, f"SELECT public.apply_e4_list_metadata('{legacy_edit}','{other}',0,'Other renamed');"))
     foreign = json.loads(run_as(b, f"SELECT public.create_e4_list('{uuid4()}','Продукты','permanent');"))["list_id"]
+    def imported(owner, operation, snapshot, merge=True):
+        payload = json.dumps(snapshot, ensure_ascii=False).replace("'", "''")
+        rpc = "import_e4_profile_merge" if merge else "import_e4_guest_profile"
+        return json.loads(run_as(owner, f"SELECT public.{rpc}('{operation}','{owner}','{payload}'::jsonb);"))
+    old_import_op = str(uuid4())
+    old_import_body = {"collisionMode":"separate","lists":[{"id":"old-local","name":"Old import","kind":"permanent","symbol":"🎁"}],"items":[],"archives":[]}
+    old_import = imported(b, old_import_op, old_import_body)
     old_origin = json.loads(run_as(a, f"SELECT public.capture_e4_list_origin_v2('{lid}');"))
     before = sql(f"SELECT id,revision,updated_at FROM public.shopping_lists WHERE owner_id IN ('{a}','{b}') ORDER BY id;")
     cursor = sql(f"SELECT event_position FROM shoppingapp_internal.account_feed_positions WHERE account_id='{a}';")
@@ -77,6 +84,20 @@ def main():
     expect_failure(a, f"UPDATE public.shopping_lists SET symbol='🐾' WHERE id='{fresh}';", "permission denied")
     expect_failure(a, f"SELECT public.apply_e4_list_symbol_v2('{uuid4()}','{fresh}',1,'invalid');", "Invalid list symbol mutation")
 
+    assert imported(b, old_import_op, old_import_body) == old_import
+    assert sql(f"SELECT symbol FROM public.shopping_lists WHERE id='{old_import['lists']['old-local']}';") == "🛒"
+    new_import_op = str(uuid4())
+    new_import_body = {"collisionMode":"separate","symbolVersion":1,"lists":[{"id":"new-local","name":"Fresh","kind":"oneoff","symbol":"🎁"}],"items":[],"archives":[]}
+    new_import = imported(a,new_import_op,new_import_body)
+    separate_id = new_import["lists"]["new-local"]
+    assert sql(f"SELECT name,symbol FROM public.shopping_lists WHERE id='{separate_id}';") == "Fresh (2)|🎁"
+    assert imported(a,new_import_op,new_import_body) == new_import
+    merged = imported(a,str(uuid4()),{**new_import_body,"collisionMode":"merge"})
+    assert merged["lists"]["new-local"] == fresh
+    assert sql(f"SELECT symbol FROM public.shopping_lists WHERE id='{fresh}';") == "🎒"
+    plain = imported(b,str(uuid4()),{"symbolVersion":1,"lists":[{"id":"plain","name":"Plain","kind":"permanent","symbol":"🍎"}],"items":[],"archives":[]},False)
+    assert sql(f"SELECT symbol FROM public.shopping_lists WHERE id='{plain['lists']['plain']}';") == "🍎"
+
     # Old renaming cannot reset a later cloud symbol, even to the default-name list.
     run_as(a, f"SELECT public.apply_e4_list_metadata('{uuid4()}','{fresh}',1,'Fresh renamed');")
     assert sql(f"SELECT symbol FROM public.shopping_lists WHERE id='{fresh}';") == "🎒"
@@ -91,7 +112,7 @@ def main():
     for owner in (a, b):
         sql(f"INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('{owner}'); SELECT shoppingapp_deletion.finish_one();")
         assert sql(f"SELECT count(*) FROM auth.users WHERE id='{owner}';") == "0"
-    print("057_SYMBOL_SERVER backfill/feed, old replay and prepared revision, new create/edit/replay, stale and foreign scope, ACL and cleanup verified", flush=True)
+    print("057_SYMBOL_SERVER backfill/feed, old replay and prepared revision, new create/edit/import/replay, stale and foreign scope, ACL and cleanup verified", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import { cloudListSymbolsEnabled, initialListSymbol, isListSymbol } from '../domain/list-symbols'
 import type { EquivalentPurchaseReceipt } from './remote-mutation'
 import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from './list-intent-recovery'
 import type { AccountFeedChange } from './account-feed'
@@ -103,9 +104,11 @@ export interface AccountDraftList extends ShoppingListRecord {
   nameConflict?: boolean
   /** Only explicit true proves that this creation has never been claimed. */
   neverDispatched?: boolean
+  /** Frozen contract selector. Absence on a claimed draft means legacy RPC. */
+  symbolProtocol?: true
 }
 interface ScopedDraftList extends AccountDraftList { key: string }
-type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt'>
+type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt' | 'symbol'>
 export interface LocalListChange {
   queuedAt?: number
   operationId: string
@@ -294,6 +297,7 @@ function projectListMetadata(mappings: ScopedListMapping[]) {
     if (!list) continue
     if (change.action === 'rename') list.name = change.name
     else if (change.action === 'kind') list.kind = change.kind
+    else if (change.action === 'symbol') list.symbol = change.symbol
     else {
       for (const other of lists.values()) {
         if (other === list) continue
@@ -396,6 +400,8 @@ interface GuestImport {
   collisionMode?: 'separate' | 'merge'
   removeSource?: boolean
   archiveOnly?: boolean
+  /** Version flag only for newly frozen transfer payloads. */
+  symbolProtocol?: true
 }
 interface AccountDeletionRecord {
   accountId: string
@@ -438,7 +444,8 @@ export function createStorage(name = 'shopping-app') {
   let upgradeBlocked = false
   // v22 fences older senders which could dispatch drafts without a durable claim.
   // Existing drafts without explicit neverDispatched are conservatively immutable.
-  const database = openDB<ShoppingDB>(name, 22, {
+  // v23 excludes legacy senders before new immutable symbol payloads exist.
+  const database = openDB<ShoppingDB>(name, 23, {
     upgrade(db, oldVersion, _newVersion, tx) {
       if (!db.objectStoreNames.contains('installationIdentity')) db.createObjectStore('installationIdentity')
       if (!db.objectStoreNames.contains('accountDeletions')) db.createObjectStore('accountDeletions', { keyPath: 'accountId' })
@@ -492,6 +499,22 @@ export function createStorage(name = 'shopping-app') {
         for (const list of defaultLists) void tx.objectStore('lists').put({ ...list, kind: 'permanent', createdAt: 0 })
       }
       if (!db.objectStoreNames.contains('archives')) db.createObjectStore('archives', { keyPath: 'id' })
+      // Only pre-existing lists are normalized. Frozen import/creation payloads,
+      // pending operations, archive and historical origin/receipt data stay intact.
+      if (oldVersion > 0 && oldVersion < 23) {
+        const local = tx.objectStore('lists')
+        const profiles = tx.objectStore('profileLists')
+        const mappings = tx.objectStore('accountListMappings')
+        const drafts = tx.objectStore('accountDraftLists')
+        void (async () => {
+          for (const row of await local.getAll()) await local.put({...row, symbol: initialListSymbol(row.name)})
+          for (const row of await profiles.getAll()) await profiles.put({...row, record: {...row.record, symbol: initialListSymbol(row.record.name)}})
+          for (const row of await mappings.getAll()) if (row.metadata && row.metadata.symbol === undefined)
+            await mappings.put({...row, symbol: initialListSymbol(row.metadata.name)})
+          for (const row of await drafts.getAll()) if (row.neverDispatched === true && !row.nameConflict)
+            await drafts.put({...row, symbol: initialListSymbol(row.name)})
+        })().catch(() => { try { tx.abort() } catch { /* transaction already closed */ } })
+      }
 
     },
     // The v14 barrier closes pre-consent v13 writers before source snapshots
@@ -1157,6 +1180,7 @@ export function createStorage(name = 'shopping-app') {
             ])
             await tx.objectStore('guestImports').put({ key: source.id, accountId: verifiedAccountId,
               operationId: crypto.randomUUID(), imported: false, removeSource: true, collisionMode: options.collisionMode,
+              ...(cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}),
               lists: lists.map(r => r.record), items: items.map(r => r.record), archives: archives.map(r => r.record) })
           }
         }
@@ -1231,7 +1255,7 @@ export function createStorage(name = 'shopping-app') {
             const existing = (await tx.objectStore('accountListMappings').index('byAccount').getAll(batch.accountId)).find(row => row.remoteListId === id)
             if (existing) continue
             await tx.objectStore('accountListMappings').add({
-              key, accountId: batch.accountId, localListId: id, remoteListId: id, symbol, metadata: { name, kind, position },
+              key, accountId: batch.accountId, localListId: id, remoteListId: id, symbol, metadata: { name, kind, position, ...(isListSymbol(symbol) && cloudListSymbolsEnabled() ? { symbol } : {}) },
             })
           }
           for (const { item, version } of items) {
@@ -1939,7 +1963,7 @@ export function createStorage(name = 'shopping-app') {
           tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
         ])
         assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : [])], list.id, name)
-        await store.put({ ...list, name, key, accountId, updatedAt: Date.now(), operationId: crypto.randomUUID(), nameConflict: undefined, neverDispatched: true })
+        await store.put({ ...list, name, key, accountId, updatedAt: Date.now(), operationId: crypto.randomUUID(), nameConflict: undefined, neverDispatched: true, ...(cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}) })
         await markListsChanged(registry, { accountId })
         await done
       } catch (error) {
@@ -1960,7 +1984,8 @@ export function createStorage(name = 'shopping-app') {
         await tx.done
         return undefined
       }
-      const claimed = { ...current, neverDispatched: false }
+      const claimed = { ...current, neverDispatched: false,
+        ...(current.neverDispatched === true && cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}) }
       await store.put(claimed)
       await tx.done
       const { key: _key, ...record } = claimed
@@ -1997,7 +2022,7 @@ export function createStorage(name = 'shopping-app') {
         const name = (changes.name ?? current.name).trim()
         const kind = changes.kind ?? current.kind
         const symbol = changes.symbol ?? current.symbol
-        if (!name || name.length > 120 || (kind !== 'permanent' && kind !== 'oneoff') || !symbol.trim())
+        if (!name || name.length > 120 || (kind !== 'permanent' && kind !== 'oneoff') || !symbol.trim() || (cloudListSymbolsEnabled() && !isListSymbol(symbol)))
           throw new Error('Недопустимые параметры списка.')
         assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : []),
           ...[...projectListMetadata(bindings)].map(([id, row]) => ({ id, name: row.name }))], id, name)
@@ -2019,8 +2044,9 @@ export function createStorage(name = 'shopping-app') {
       await tx.done
       return matched
     },
-    async promoteAccountDraft(draft: AccountDraftList, remote: { id: string; ownerId: string; name: string; kind: ShoppingListRecord['kind']; position: number }): Promise<string | undefined> {
-      if (remote.ownerId !== draft.accountId || remote.name !== draft.name || remote.kind !== draft.kind)
+    async promoteAccountDraft(draft: AccountDraftList, remote: { id: string; ownerId: string; name: string; kind: ShoppingListRecord['kind']; position: number; symbol?: string }): Promise<string | undefined> {
+      if (remote.ownerId !== draft.accountId || remote.name !== draft.name || remote.kind !== draft.kind ||
+          (draft.symbolProtocol && remote.symbol !== draft.symbol))
         throw new Error('Подтверждение создания не совпадает с локальным списком.')
       const tx = (await database).transaction(['accountDeletions', 'accountDraftLists', 'accountListMappings', 'accountItems', 'accountOperations', 'accountCompletionRequests', 'accountSyncEvents'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(draft.accountId)) throw new Error('Account data was deleted')
@@ -2040,7 +2066,8 @@ export function createStorage(name = 'shopping-app') {
         const localListId = remoteMapping?.localListId ?? draft.id
         const { name, kind, position } = remote
         await mappings.put({ key: accountKey(accountId, localListId), accountId, localListId, remoteListId: remote.id,
-          metadata: remoteMapping?.metadata ?? { name, kind, position }, symbol: draft.symbol })
+          metadata: remoteMapping?.metadata ?? { name, kind, position, ...(remote.symbol !== undefined ? { symbol: remote.symbol } : {}) },
+          symbol: remoteMapping?.metadata?.symbol ?? remote.symbol ?? (cloudListSymbolsEnabled() ? initialListSymbol(name) : draft.symbol) })
         const items = tx.objectStore('accountItems')
         const operations = tx.objectStore('accountOperations')
         const rows = (await items.index('byAccount').getAll(accountId)).filter(row => row.item.listId === draft.id)
@@ -2902,13 +2929,14 @@ export function createStorage(name = 'shopping-app') {
             continue
           }
           if (change.metadata) {
-            const { name, kind, position, revision, updatedAt } = change.metadata
+            const { name, kind, position, revision, updatedAt, symbol } = change.metadata
             if (change.metadata.ownerId !== accountId) throw new Error('Foreign feed list')
             if ((!snapshot||terminal) && current?.cloudRevision !== undefined && current.cloudRevision > revision) continue
             const mapping = { ...(current ?? { key: accountKey(accountId, change.listId), accountId,
-              localListId: change.listId, remoteListId: change.listId }), metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : current?.metadata?.updatedAt !== undefined ? { updatedAt: current.metadata.updatedAt } : {}) }, cloudRevision: revision }
+              localListId: change.listId, remoteListId: change.listId }), metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : current?.metadata?.updatedAt !== undefined ? { updatedAt: current.metadata.updatedAt } : {}),
+              ...(symbol !== undefined ? {symbol} : current?.metadata?.symbol !== undefined ? {symbol:current.metadata.symbol} : {}) }, cloudRevision: revision }
             if (!current?.metadata || current.metadata.name !== name || current.metadata.kind !== kind ||
-                current.metadata.position !== position) observe(mapping.localListId, 'lists')
+                current.metadata.position !== position || (symbol !== undefined && current.metadata.symbol !== symbol)) observe(mapping.localListId, 'lists')
             if (!current) await mappings.add(mapping)
             else await mappings.put(mapping)
             byRemote.set(change.listId, mapping)
@@ -3519,6 +3547,7 @@ export function createStorage(name = 'shopping-app') {
             row.cloudRevision??-1)??row?.cloudRevision
           if(!row||!row.metadata||confirmedRevision!==origin.snapshot.revision||
             row.metadata.name!==origin.snapshot.name||row.metadata.kind!==origin.snapshot.kind||
+            (row.metadata.symbol!==undefined&&row.metadata.symbol!==origin.snapshot.symbol)||
             hasOriginWork(row,rows,operations,versions,requests,completions)||
             (row.origin&&Date.parse(row.origin.issuedAt)>Date.parse(origin.issuedAt))){
             await tx.done;return false
@@ -3755,8 +3784,8 @@ export function createStorage(name = 'shopping-app') {
           const kind=change.change.action==='kind'?change.change.kind:change.before.kind
           const active=rows.flatMap(value=>value!==row&&value.metadata?[{id:value.localListId,name:value.metadata.name}]:[])
           assertFreeListName([...active,...await drafts.index('byAccount').getAll(accountId)],id,name)
-          await drafts.add({key:accountKey(accountId,id),accountId,id,name,kind,symbol:row.symbol??'🛒',
-            operationId:crypto.randomUUID(),createdAt:Date.now(),neverDispatched:true})
+          await drafts.add({key:accountKey(accountId,id),accountId,id,name,kind,symbol:change.change.action==='symbol'?change.change.symbol:change.before.symbol??row.symbol??initialListSymbol(name),
+            operationId:crypto.randomUUID(),createdAt:Date.now(),neverDispatched:true,...(cloudListSymbolsEnabled()?{symbolProtocol:true as const}:{})})
         }
         await mappings.put({...row,pendingMetadata:row.pendingMetadata!.filter(op=>op.operationId!==change.operationId)})
         if(!isActive())throw new Error('Аккаунт изменился.')
@@ -3765,7 +3794,7 @@ export function createStorage(name = 'shopping-app') {
         listSyncLedger.discard(accountId,change.operationId,[])
       }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
-    async queueLocalListChange(accountId: string, id: string, action: 'rename' | 'kind' | 'reorder', value: string) {
+    async queueLocalListChange(accountId: string, id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) {
       const tx = (await database).transaction(['accountDeletions', 'accountListMappings', 'accountCompletionRequests', 'accountCompletions'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
@@ -3795,6 +3824,12 @@ export function createStorage(name = 'shopping-app') {
         } else if (action === 'kind') {
           if (value !== 'oneoff' && value !== 'permanent') throw new Error('Неизвестный тип списка.')
           change = { action, kind: value }
+        } else if (action === 'symbol') {
+          if (!isListSymbol(value)) throw new Error('Недопустимая пиктограмма списка.')
+          // A pre-057 offline cache may lack the field. The initial value is
+          // only a proposed baseline, not evidence; the sender must verify it.
+          before.symbol ??= initialListSymbol(before.name)
+          change = { action, symbol: value }
         } else {
           const target = projected.get(value)
           if (!target || before.position === target.position) throw new Error('Порядок списков изменился. Попробуйте ещё раз.')
@@ -3835,7 +3870,7 @@ export function createStorage(name = 'shopping-app') {
       await tx.done
     },
     async cacheAccountListMetadata(accountId: string, rows: readonly {
-      id: string; ownerId: string; name: string; kind: 'permanent' | 'oneoff'; position: number; revision?: number; updatedAt?: number
+      id: string; ownerId: string; name: string; kind: 'permanent' | 'oneoff'; position: number; revision?: number; updatedAt?: number; symbol?: string
     }[], { partial = false } = {}): Promise<void> {
       if (rows.some(row => row.ownerId !== accountId)) throw new Error('Foreign list metadata')
       const byId = new Map(rows.map(row => [row.id, row]))
@@ -3850,8 +3885,10 @@ export function createStorage(name = 'shopping-app') {
         if(blocked.has(mapping.remoteListId))continue
         const row = byId.get(mapping.remoteListId)
         if (row) {
-          const { name, kind, position, updatedAt } = row
-          await store.put({ ...mapping, metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : mapping.metadata?.updatedAt !== undefined ? { updatedAt: mapping.metadata.updatedAt } : {}) }, cloudRevision: row.revision ?? mapping.cloudRevision })
+          if (row.revision !== undefined && mapping.cloudRevision !== undefined && row.revision < mapping.cloudRevision) continue
+          const { name, kind, position, updatedAt, symbol } = row
+          await store.put({ ...mapping, metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : mapping.metadata?.updatedAt !== undefined ? { updatedAt: mapping.metadata.updatedAt } : {}),
+            ...(symbol !== undefined ? {symbol} : mapping.metadata?.symbol !== undefined ? {symbol:mapping.metadata.symbol} : {}) }, cloudRevision: row.revision ?? mapping.cloudRevision })
         } else if (!partial && mapping.metadata) {
           const { metadata: _metadata, ...withoutMetadata } = mapping
           await store.put(withoutMetadata)

@@ -18,7 +18,7 @@ export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseC
     attempted.add(draft.operationId)
     try {
       storage.listSyncLedger?.begin(accountId, draft.operationId, [draft.id], 'lists')
-      const remote = await createCloudList(client, accountId, draft.operationId, draft.name, draft.kind)
+      const remote = await createCloudList(client, accountId, draft.operationId, draft.name, draft.kind, draft.symbolProtocol ? draft.symbol : undefined)
       if (!isActive()) break
       const localListId = await storage.promoteAccountDraft(draft, remote)
       if (localListId) {

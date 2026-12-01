@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { isListSymbol } from '../domain/list-symbols'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { Storage,LocalListChange } from './storage'
 import { inspectRemovalEvidence,type RemovalEvidence } from './list-intent-origin'
@@ -9,6 +10,7 @@ export type CloudListChange =
   | { action: 'rename'; name: string }
   | { action: 'kind'; kind: 'permanent' | 'oneoff' }
   | { action: 'reorder'; position: number }
+  | { action: 'symbol'; symbol: string }
 
 /**
  * Fail-closed client contract for the reviewed versioned metadata RPC.
@@ -38,9 +40,13 @@ export async function sendCloudListChange(
   } else if (change.action === 'reorder') {
     if (!Number.isSafeInteger(change.position) || change.position < 0) throw new Error('Invalid list position')
     args.p_position = change.position
+  } else if (change.action === 'symbol') {
+    if (!isListSymbol(change.symbol)) throw new Error('Invalid list symbol')
   } else throw new Error('Unknown list mutation')
 
-  const { data, error } = await client.rpc('apply_e4_list_metadata', args)
+  const { data, error } = change.action === 'symbol'
+    ? await client.rpc('apply_e4_list_symbol_v2', {p_operation: operationId, p_list: list.id, p_expected_revision: list.revision, p_symbol: change.symbol})
+    : await client.rpc('apply_e4_list_metadata', args)
   if (error) throw error
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Unverified list receipt')
   const receipt = data as Record<string, unknown>
@@ -53,11 +59,14 @@ export async function sendCloudListChange(
       !Number.isSafeInteger(receipt.position) || (receipt.position as number) < 0 ||
       (change.action === 'rename' && receipt.name !== change.name.trim()) ||
       (change.action === 'kind' && receipt.kind !== change.kind) ||
-      (change.action === 'reorder' && receipt.position !== change.position))
+      (change.action === 'reorder' && receipt.position !== change.position) ||
+      (receipt.symbol !== undefined && !isListSymbol(receipt.symbol)) ||
+      (change.action === 'symbol' && (receipt.symbol !== change.symbol || receipt.name !== list.name || receipt.kind !== list.kind || receipt.position !== list.position)))
     throw new Error('Unverified list revision')
   return { ...list, revision: receipt.revision as number,
     name: receipt.name, kind: receipt.kind as 'permanent' | 'oneoff',
     position: receipt.position as number,
+    ...(isListSymbol(receipt.symbol) ? { symbol: receipt.symbol } : {}),
   }
 }
 

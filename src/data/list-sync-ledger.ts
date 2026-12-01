@@ -16,7 +16,7 @@ export interface SyncWork {
   itemIds?: readonly string[]
   itemChange?: { operationId: string; before?: Item; after: Item; addition: boolean; deletion?: boolean; cancelling: boolean; canCancel: boolean; editable?: boolean }
   kind: SyncWorkKind
-  listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'create'
+  listAction?: 'delete' | 'complete' | 'archive_purchased' | 'merge' | 'rename' | 'kind' | 'reorder' | 'symbol' | 'create'
   completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
   listIntentItems?: readonly ListIntentItemEvidence[]
   lateOperation?: 'item'|'list'

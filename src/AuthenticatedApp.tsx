@@ -1,5 +1,6 @@
 import { createLateOperationActions } from './data/late-operation-review'
 import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
+import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
 import { createListIntentIntegration, listIntentCandidateEnabled } from './data/list-intent-integration'
 import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
 import { pullAccountFeed as pullLegacyAccountFeed } from './data/account-feed'
@@ -179,7 +180,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   }, [currentAccount])
   const [offlineLists, setOfflineLists] = useState<{
     accountId: string; bindings: Record<string, string>;
-    lists: { id: string; name: string; kind: 'permanent' | 'oneoff' }[]
+    lists: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[]
   } | null>(null)
   const [readyAccount, setReadyAccount] = useState<string | null>(null)
   const [profileError, setProfileError] = useState('')
@@ -219,7 +220,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           bindings: Object.fromEntries(mappings.map(row => [row.localListId, row.remoteListId])),
           lists: mappings.filter(row => row.metadata)
             .sort((a, b) => a.metadata!.position - b.metadata!.position)
-            .map(row => ({ id: row.localListId, name: row.metadata!.name, kind: row.metadata!.kind })),
+            .map(row => ({ id: row.localListId, name: row.metadata!.name, kind: row.metadata!.kind, symbol: row.metadata!.symbol })),
         })
         setReadyAccount(offlineAccount)
       }).catch(() => { if (!cancelled) setProfileError('Локальный профиль не подтверждён. Доступ заблокирован.') })
@@ -833,7 +834,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     try {
       if (activeAccount.current !== accountId || await verifiedAccountId(client) !== accountId)
         throw new Error('Account changed')
-      const created = await createCloudList(client, accountId, crypto.randomUUID(), newCloudListName, newCloudListKind)
+      const created = await createCloudList(client, accountId, crypto.randomUUID(), newCloudListName, newCloudListKind, cloudListSymbolsEnabled() ? (symbol ?? initialListSymbol(newCloudListName)) : undefined)
       void storage.markAccountListsChanged(accountId).catch(() => {})
       if (activeAccount.current !== accountId || await verifiedAccountId(client) !== accountId)
         throw new Error('Account changed')
@@ -847,7 +848,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         () => activeAccount.current === accountId)
       if (activeAccount.current !== accountId || await verifiedAccountId(client) !== accountId)
         throw new Error('Account changed')
-      if (symbol && symbol !== '🛒') {
+      if (!cloudListSymbolsEnabled() && symbol && symbol !== '🛒') {
         try {
           await storage.setAccountListSymbol(accountId, created.id, created.id, symbol)
         } catch {
@@ -1276,6 +1277,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       try {
       const unchanged = current && (change.action === 'rename' ? current.name === before.name
         : change.action === 'kind' ? current.kind === before.kind
+          : change.action === 'symbol' ? current.symbol === before.symbol
           : current.position === before.position && metadata.some(row => row.id === targetId && row.position === change.position))
       let conflict = !prepared && !unchanged
       if (!conflict) {
@@ -2077,7 +2079,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       onChangeCloudList={currentAccount && readyAccount === currentAccount && cloudMetadata ? async (id, action, value) => {
         const row = cloudMetadata.find(list => list.id === (cloudBindings[id] ?? id))
         if (!row) return false
-        if(listIntentCandidateEnabled){
+        if(listIntentCandidateEnabled || action === 'symbol' && cloudListSymbolsEnabled()){
           if(!client||activeAccount.current!==currentAccount||await verifiedAccountId(client)!==currentAccount||
             activeAccount.current!==currentAccount)return false
           await storage.queueLocalListChange(currentAccount,id,action,value)
@@ -2085,6 +2087,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           void processListOperations(currentAccount)
           return true
         }
+        if (action === 'symbol') return false
         if (action === 'reorder') {
           const target = cloudMetadata.find(list => list.id === (cloudBindings[value] ?? value))
           return target ? !!await changeCloudMetadata(row, { action, position: target.position }) : false

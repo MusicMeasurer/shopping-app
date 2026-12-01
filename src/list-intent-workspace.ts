@@ -126,8 +126,8 @@ export function projectLateOperation(row:SyncRow,view:LateReviewView|undefined,o
       details.push({label:'Сохранённое намерение',value:(view.review.original.following??op.item).name})
   }else{
     const {change}=view.review.original.change
-    if(change.action==='rename'||change.action==='kind')details.push({label:'Сохранённое намерение',
-      value:change.action==='rename'?change.name:kindLabel(change.kind)})
+    if(change.action==='rename'||change.action==='kind'||change.action==='symbol')details.push({label:'Сохранённое намерение',
+      value:change.action==='rename'?change.name:change.action==='symbol'?change.symbol:kindLabel(change.kind)})
   }
   if(lateReviewCanAccept(view)){
     actions.push({id:'late-accept',label:'Принять состояние из облака',disabled:!online})

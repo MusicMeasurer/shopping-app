@@ -203,3 +203,99 @@ it('restores explicit late list metadata into a separate empty draft only with p
   expect(await storage.readAccountDraftLists(accountB)).toEqual([])
   await storage.close()
 })
+
+it('cloud symbol contract preserves claimed creation replay, queued edits and authoritative feed across restart', async () => {
+  vi.stubEnv('VITE_CLOUD_LIST_SYMBOLS','true')
+  const { storage, dbName, list } = await fixture()
+  let reopened: ReturnType<typeof createStorage> | undefined
+  try {
+    const [before] = await storage.readAccountDraftLists(accountA)
+    await storage.editUnsentAccountDraft(accountA, list.id, before.operationId, {symbol:'🎁'})
+    const rpc = vi.fn().mockRejectedValueOnce(new Error('Lost response')).mockImplementation(async (_name,args) => ({
+      ...receipt(args), data:{...receipt(args).data,symbol:args.p_symbol}
+    }))
+    expect((await syncAccountDrafts(storage,client(rpc),accountA,()=>true)).failed).toBe(true)
+    const [claimed] = await storage.readAccountDraftLists(accountA)
+    expect(claimed).toMatchObject({symbolProtocol:true,neverDispatched:false,symbol:'🎁'})
+    await storage.close()
+    reopened = createStorage(dbName)
+    expect((await syncAccountDrafts(reopened,client(rpc),accountA,()=>true)).promoted).toHaveLength(1)
+    expect(rpc.mock.calls[0]).toEqual(rpc.mock.calls[1])
+    expect(rpc).toHaveBeenLastCalledWith('create_e4_list_symbol_v2',{
+      p_operation:claimed.operationId,p_name:list.name,p_kind:list.kind,p_symbol:'🎁'
+    })
+    expect(await reopened.readAccountDraftLists(accountA)).toEqual([])
+    expect(await reopened.readAccountListMappings(accountA)).toMatchObject([{metadata:{symbol:'🎁'}}])
+    const created={id:remoteId,ownerId:accountA,name:list.name,kind:list.kind,position:0,revision:0,symbol:'🎁'}
+    await reopened.cacheAccountListMetadata(accountA,[created])
+    await reopened.queueLocalListChange(accountA,list.id,'symbol','🐾')
+    const [change]=await reopened.readLocalListChanges(accountA)
+    expect(change).toMatchObject({before:{symbol:'🎁'},change:{action:'symbol',symbol:'🐾'}})
+    expect(await reopened.readLocalListMappings(accountA)).toMatchObject([{metadata:{symbol:'🐾'}}])
+    const prepared=await reopened.prepareLocalListChange(accountA,change,created)
+    await reopened.close()
+    reopened=createStorage(dbName)
+    expect(await reopened.readLocalListChanges(accountA)).toMatchObject([{operationId:change.operationId,prepared}])
+    const { sendCloudListChange }=await import('./e4-cloud-list-operations')
+    const edited={...created,symbol:'🐾',revision:1}
+    const mutate=vi.fn().mockResolvedValue({data:{operation_id:change.operationId,list_id:remoteId,
+      name:edited.name,kind:edited.kind,position:0,revision:1,symbol:'🐾'},error:null})
+    expect(await sendCloudListChange(client(mutate),prepared,change.operationId,change.change)).toEqual(edited)
+    expect(mutate).toHaveBeenCalledWith('apply_e4_list_symbol_v2',{
+      p_operation:change.operationId,p_list:remoteId,p_expected_revision:0,p_symbol:'🐾'
+    })
+    await reopened.cacheAccountListMetadata(accountA,[edited])
+    await reopened.finishLocalListChange(accountA,change)
+    await reopened.applyAccountFeed(accountA,undefined,'1',[{entity:'list',listId:remoteId,metadata:edited}],true,()=>true)
+    const fromSecondDevice={...edited,symbol:'🍎',revision:2}
+    await reopened.applyAccountFeed(accountA,'1','2',[{entity:'list',listId:remoteId,metadata:fromSecondDevice}],false,()=>true)
+    // An old-shaped metadata event cannot erase the confirmed symbol.
+    const {symbol:_symbol,...legacy}=fromSecondDevice
+    await reopened.applyAccountFeed(accountA,'2','3',[{entity:'list',listId:remoteId,metadata:{...legacy,revision:3}}],false,()=>true)
+    expect(await reopened.readAccountFeedLists(accountA)).toMatchObject([{symbol:'🍎',revision:3}])
+    expect(await reopened.readLocalListChanges(accountA)).toEqual([])
+    expect(await reopened.readAccountListMappings(accountB)).toEqual([])
+  } finally { await (reopened??storage).close(); vi.unstubAllEnvs() }
+})
+
+it('v23 initializes old symbols once and leaves frozen drafts, imports and queued commands intact',async()=>{
+  const dbName='symbols-v22-'+crypto.randomUUID()
+  const raw=await openDB(dbName,22,{upgrade(db){
+    db.createObjectStore('lists',{keyPath:'id'})
+    for(const store of ['profileLists','accountListMappings','accountDraftLists']){
+      const rows=db.createObjectStore(store,{keyPath:'key'})
+      rows.createIndex(store==='profileLists'?'byProfile':'byAccount',store==='profileLists'?'profileId':'accountId')
+    }
+    db.createObjectStore('guestImports',{keyPath:'key'})
+  }})
+  const base={name:'Продукты',kind:'permanent',symbol:'🎒',createdAt:1}
+  await raw.put('lists',{id:'groceries',...base})
+  await raw.put('profileLists',{key:'p',profileId:'p',record:{id:'local',...base,name:'Дача'}})
+  const pending={operationId:crypto.randomUUID(),sequence:1,localListId:'bound',remoteListId:remoteId,
+    change:{action:'rename',name:'Later'},before:{name:'Продукты',kind:'permanent',position:0}}
+  await raw.put('accountListMappings',{key:JSON.stringify([accountA,'bound']),accountId:accountA,
+    localListId:'bound',remoteListId:remoteId,symbol:'🎁',metadata:pending.before,pendingMetadata:[pending]})
+  const claimed={key:JSON.stringify([accountA,'claimed']),accountId:accountA,id:'claimed',...base,
+    operationId:crypto.randomUUID(),neverDispatched:false}
+  const unsent={...claimed,key:JSON.stringify([accountA,'unsent']),id:'unsent',name:'Дача',
+    operationId:crypto.randomUUID(),neverDispatched:true}
+  await raw.put('accountDraftLists',claimed);await raw.put('accountDraftLists',unsent)
+  const frozen={key:'import',accountId:accountA,operationId:crypto.randomUUID(),imported:false,lists:[base],items:[],archives:[]}
+  await raw.put('guestImports',frozen);raw.close()
+  const upgraded=createStorage(dbName)
+  try {
+    expect(await upgraded.readLocalListChanges(accountA)).toEqual([pending])
+    const actual=await openDB(dbName)
+    expect(actual.version).toBe(23)
+    expect(await actual.get('lists','groceries')).toMatchObject({symbol:'🥬'})
+    expect(await actual.get('profileLists','p')).toMatchObject({record:{symbol:'🛒'}})
+    expect(await actual.get('accountDraftLists',claimed.key)).toEqual(claimed)
+    expect(await actual.get('accountDraftLists',unsent.key)).toEqual({...unsent,symbol:'🛒'})
+    expect(await actual.get('guestImports','import')).toEqual(frozen)
+    expect(await actual.get('accountListMappings',JSON.stringify([accountA,'bound']))).toMatchObject({symbol:'🥬',pendingMetadata:[pending]})
+    await actual.put('lists',{id:'groceries',...base,symbol:'🍎'});actual.close()
+  } finally { await upgraded.close() }
+  const again=createStorage(dbName)
+  try {expect(await again.readLists()).toMatchObject([{id:'groceries',symbol:'🍎'}])}
+  finally {await again.close()}
+})

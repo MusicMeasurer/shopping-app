@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { itemNameKey } from '../domain/item-names'
+import { isListSymbol } from '../domain/list-symbols'
 
 // Entity UUIDs and the domain-separated hash key have different contracts.
 // The latter is a PostgreSQL uuid containing 128 unmodified SHA-256 bits,
@@ -35,7 +36,7 @@ export type ListOriginItem = Readonly<{
 export type ListOrigin = Readonly<{
   ownerId: string; listId: string; marker: string; issuedAt: string
   snapshot: Readonly<{
-    kind: 'permanent' | 'oneoff'; name: string; revision: number
+    kind: 'permanent' | 'oneoff'; name: string; revision: number; symbol?: string
     items: readonly ListOriginItem[]
   }>
 }>
@@ -52,7 +53,7 @@ export function parseListOrigin(raw: unknown, ownerId: string, listId: string): 
   if (row.owner_id !== entityId(ownerId) || row.list_id !== entityId(listId)) throw error()
   const snapshot = obj(row.snapshot)
   if (snapshot.kind !== 'permanent' && snapshot.kind !== 'oneoff') throw error()
-  if (!Array.isArray(snapshot.items)) throw error()
+  if (!Array.isArray(snapshot.items) || (snapshot.symbol !== undefined && !isListSymbol(snapshot.symbol))) throw error()
   const ids = new Set<string>()
   const items = snapshot.items.map((raw: unknown): ListOriginItem => {
     const item = obj(raw)
@@ -66,7 +67,7 @@ export function parseListOrigin(raw: unknown, ownerId: string, listId: string): 
   })
   return Object.freeze({ ownerId, listId, marker: entityId(row.marker), issuedAt: stamp(row.issued_at),
     snapshot: Object.freeze({ kind: snapshot.kind, name: name(snapshot.name), revision: integer(snapshot.revision),
-      items: Object.freeze(items) }) })
+      ...(isListSymbol(snapshot.symbol) ? {symbol:snapshot.symbol} : {}), items: Object.freeze(items) }) })
 }
 
 /** Only create for a new intention. A durable retry must reuse the saved tuple. */
