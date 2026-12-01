@@ -1,33 +1,57 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createCloudList } from './e4-cloud-list-create'
+import { cloudListEquivalenceEnabled, createEquivalentCloudList, inspectCloudListCreation, ListCreationRejectedError, readListCreationTarget, resolveCloudListCreation } from './e4-list-equivalence'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { Storage } from './storage'
 
-export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseClient, 'rpc'>, accountId: string,
+export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseClient, 'rpc'> & Partial<Pick<SupabaseClient,'from'>>, accountId: string,
   isActive: () => boolean, attempted = new Set<string>(), onlyListId?: string) {
   const promoted: { draftId: string; localListId: string; remote: CloudListMetadata }[] = []
   let failed = false
   let nameConflict = false
   for (const candidate of await storage.readAccountDraftLists(accountId)) {
     if (!isActive()) break
-    if ((onlyListId && candidate.id !== onlyListId) || candidate.nameConflict || attempted.has(candidate.operationId)) continue
+    if ((onlyListId && candidate.id !== onlyListId) || (candidate.nameConflict && !candidate.creationDecision && !candidate.creationReceipt) || attempted.has(candidate.operationId)) continue
     // Claim and persist before transport; a concurrent edit replaces the
     // operation ID, so a stale snapshot cannot be sent.
-    const draft = await storage.claimAccountDraft(candidate)
+    const draft = await storage.claimAccountDraft(candidate,cloudListEquivalenceEnabled())
     if (!draft || !isActive()) continue
     attempted.add(draft.operationId)
     try {
       storage.listSyncLedger?.begin(accountId, draft.operationId, [draft.id], 'lists')
-      const remote = await createCloudList(client, accountId, draft.operationId, draft.name, draft.kind, draft.symbolProtocol ? draft.symbol : undefined)
+      let receipt=draft.creationReceipt
+      if(draft.equivalenceProtocol&&!receipt){
+        receipt=draft.creationDecision?await resolveCloudListCreation(client,draft,draft.creationDecision):
+          await createEquivalentCloudList(client,draft)
+        if(!isActive())break
+        const recorded=await storage.recordAccountDraftCreationReceipt(draft,receipt,isActive)
+        if(!recorded){storage.listSyncLedger?.cancel(accountId,draft.operationId);continue}
+        if(receipt.outcome==='conflict'){
+          nameConflict=true
+          storage.listSyncLedger?.cancel(accountId,draft.operationId)
+          storage.listSyncLedger?.changed()
+          continue
+        }
+      }
+      if(!isActive())break
+      if(receipt&&!client.from)throw new Error('List target read unavailable')
+      const remote=receipt?await readListCreationTarget(client as Pick<SupabaseClient,'from'>,draft,receipt):
+        await createCloudList(client, accountId, draft.operationId, draft.name, draft.kind, draft.symbolProtocol ? draft.symbol : undefined)
       if (!isActive()) break
-      const localListId = await storage.promoteAccountDraft(draft, remote)
+      const localListId = await storage.promoteAccountDraft(draft, remote,receipt,isActive)
       if (localListId) {
         storage.listSyncLedger?.confirm(accountId, draft.operationId, [localListId])
         promoted.push({ draftId: draft.id, localListId, remote })
       } else storage.listSyncLedger?.cancel(accountId, draft.operationId)
     } catch (error) {
       if (!isActive()) break
-      if ((error as { code?: string })?.code === '23505') {
+      if(error instanceof ListCreationRejectedError){
+        try{
+          nameConflict=await storage.recordAccountDraftCreationRejection(draft,error.rejection,isActive)||nameConflict
+          storage.listSyncLedger?.cancel(accountId,draft.operationId)
+          storage.listSyncLedger?.changed()
+        }catch{failed=true;storage.listSyncLedger?.fail(accountId,draft.operationId)}
+      }else if (!draft.equivalenceProtocol&&(error as { code?: string })?.code === '23505') {
         nameConflict = await storage.markAccountDraftNameConflict(draft) || nameConflict
         storage.listSyncLedger?.cancel(accountId, draft.operationId)
         storage.listSyncLedger?.changed()
@@ -39,4 +63,17 @@ export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseC
     } finally { if (!isActive()) storage.listSyncLedger?.cancel(accountId, draft.operationId) }
   }
   return { promoted, failed, nameConflict }
+}
+
+/** An explicit review refreshes only an unresolved conflict, not a pending
+ * decision. A final receipt requires replay of the exact durable choice. */
+export async function reviewAccountDraftCreation(storage:Storage,client:Pick<SupabaseClient,'rpc'>,
+  accountId:string,operationId:string,isActive:()=>boolean){
+  if(!isActive())throw new Error('Аккаунт изменился.')
+  const draft=(await storage.readAccountDraftLists(accountId)).find(row=>row.operationId===operationId)
+  if(!draft?.creationConflict||draft.creationDecision||draft.creationReceipt||!isActive())
+    throw new Error('Конфликт списков изменился. Повторите синхронизацию.')
+  const review=await inspectCloudListCreation(client,draft)
+  if(!isActive()||review.kind!=='open'||!await storage.refreshAccountDraftCreationConflict(draft,review.candidate,isActive))
+    throw new Error('Конфликт списков изменился. Повторите сверку.')
 }

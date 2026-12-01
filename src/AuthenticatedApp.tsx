@@ -1423,7 +1423,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       const candidates=listIntentCandidateEnabled?listIntentIntegration(accountId,client,stillActive):undefined
       do {
         if (!onlyListId) completionRequested.current.delete(accountId)
-        if ((await storage.readAccountDraftLists(accountId)).some(row => (!onlyListId || row.id === onlyListId) && !row.nameConflict && !attemptedDrafts.has(row.operationId))) {
+        if ((await storage.readAccountDraftLists(accountId)).some(row => (!onlyListId || row.id === onlyListId) && (!row.nameConflict||!!row.creationDecision||!!row.creationReceipt) && !attemptedDrafts.has(row.operationId))) {
           if (await verifiedAccountId(client) !== accountId || !stillActive()) return
           const result = await syncAccountDrafts(storage, client, accountId, stillActive, attemptedDrafts, onlyListId)
           if (!stillActive()) return

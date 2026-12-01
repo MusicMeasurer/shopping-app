@@ -1,6 +1,14 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { cloudListSortEnabled } from '../domain/list-sort'
 import { isListSymbol } from '../domain/list-symbols'
 import { parseCloudListMetadata, type CloudListMetadata } from './e4-cloud-list-metadata'
+
+// 059 stays disabled until 057/058/059 and semantic v2 are verified.
+export function cloudListEquivalenceEnabled():boolean {
+  return import.meta.env.VITE_CLOUD_LIST_EQUIVALENCE==='true' && cloudListSortEnabled() &&
+    (import.meta.env.VITE_SYNC_EVENTS==='true' ||
+      import.meta.env.VITE_SUPABASE_URL==='https://gmrqeubhotjpmtwokfeq.supabase.co')
+}
 
 type ListKind = CloudListMetadata['kind']
 export interface ListCreationProperties { name: string; kind: ListKind; symbol: string }
@@ -15,6 +23,17 @@ export interface ListCreationReceipt {
   operationId: string; conflictOperationId: string | null
   outcome: 'created' | 'equivalent' | 'conflict' | 'adopted'
   incoming: ListCreationProperties; candidate: ListCreationCandidate; metadata: CloudListMetadata
+}
+export interface ListCreationRejection {
+  operationId:string; conflictOperationId:string; ownerId:string
+  incoming:ListCreationProperties; candidate:ListCreationCandidate|null
+  reason:'changed'|'occupied'
+}
+export class ListCreationRejectedError extends Error {
+  constructor(readonly rejection:ListCreationRejection) {
+    super(rejection.reason==='occupied'?'Имя уже занято. Выберите другое.':'Список изменился. Повторите сверку.')
+    this.name='ListCreationRejectedError'
+  }
 }
 export type ListCreationReview =
   | { kind: 'open'; candidate: ListCreationCandidate | null }
@@ -130,6 +149,24 @@ export async function createEquivalentCloudList(client:Pick<SupabaseClient,'rpc'
   if(error)throw error
   return parseListCreationReceipt(data,intent)
 }
+export function parseListCreationRejection(raw:unknown,intent:ListCreationIntent,decision:ListCreationDecision):ListCreationRejection {
+  assertIntent(intent);assertListCreationDecision(intent,decision)
+  const row=record(raw),incoming=properties(row.incoming)
+  if(row.operation_id!==decision.operationId||row.conflict_operation_id!==intent.operationId||
+    row.owner_id!==intent.accountId||row.outcome!=='rejected'||!exactProperties(incoming,intent)||
+    (row.reason!=='changed'&&row.reason!=='occupied'))throw new Error('Invalid list decision rejection')
+  const candidate=row.candidate===null?null:snapshot(row.candidate)
+  if(candidate&&listEquivalenceNameKey(candidate.name)!==listEquivalenceNameKey(intent.name))
+    throw new Error('Invalid list decision rejection candidate')
+  const expected=decision.expected
+  const unchanged=candidate===null?expected===null:!!expected&&candidate.id===expected.id&&
+    candidate.revision===expected.revision&&exactProperties(candidate,expected)
+  if(row.reason==='occupied'?decision.choice!=='separate'||!unchanged:unchanged)
+    throw new Error('Invalid list decision rejection reason')
+  return {operationId:decision.operationId,conflictOperationId:intent.operationId,ownerId:intent.accountId,
+    incoming,candidate,reason:row.reason}
+}
+
 export async function resolveCloudListCreation(client:Pick<SupabaseClient,'rpc'>,intent:ListCreationIntent,decision:ListCreationDecision) {
   assertIntent(intent);assertListCreationDecision(intent,decision)
   const {data,error}=await client.rpc('resolve_e4_list_creation_conflict_v2',{
@@ -137,6 +174,7 @@ export async function resolveCloudListCreation(client:Pick<SupabaseClient,'rpc'>
     p_expected:decision.expected,p_choice:decision.choice,p_new_name:decision.newName??null
   })
   if(error)throw error
+  if(data?.outcome==='rejected')throw new ListCreationRejectedError(parseListCreationRejection(data,intent,decision))
   return parseListCreationReceipt(data,intent,decision)
 }
 export async function inspectCloudListCreation(client:Pick<SupabaseClient,'rpc'>,intent:ListCreationIntent,decision?:ListCreationDecision):Promise<ListCreationReview> {
@@ -156,4 +194,21 @@ export async function inspectCloudListCreation(client:Pick<SupabaseClient,'rpc'>
   if(candidate&&listEquivalenceNameKey(candidate.name)!==listEquivalenceNameKey(intent.name))
     throw new Error('List creation review candidate mismatch')
   return {kind:'open',candidate}
+}
+
+/** A receipt proves past execution, not that its target is still live.
+ * Read exactly one owner-scoped row; never resurrect from historical data. */
+export async function readListCreationTarget(client:Pick<SupabaseClient,'from'>,intent:ListCreationIntent,receipt:ListCreationReceipt){
+  assertIntent(intent)
+  if(receipt.metadata.ownerId!==intent.accountId||receipt.outcome==='conflict')throw new Error('Invalid list creation target')
+  const {data,error}=await client.from('shopping_lists')
+    .select('id,owner_id,name,kind,symbol,position,revision,sort_mode,sort_revision,updated_at')
+    .eq('id',receipt.metadata.id).eq('owner_id',intent.accountId).is('deleted_at',null).maybeSingle()
+  if(error)throw error
+  if(!data)throw new Error('Список-получатель больше недоступен. Требуется сверка.')
+  const [metadata]=parseCloudListMetadata([data],intent.accountId)
+  if(metadata.id!==receipt.metadata.id||metadata.revision<receipt.metadata.revision||
+    metadata.symbol===undefined||metadata.sortMode===undefined||metadata.sortRevision===undefined)
+    throw new Error('List creation target changed')
+  return metadata
 }

@@ -28,11 +28,32 @@ create table shoppingapp_sync.list_creation_receipt (
   result jsonb not null check(jsonb_typeof(result)='object'),
   primary key(owner_id,operation_id),
   foreign key(owner_id,parent_operation) references shoppingapp_sync.list_creation_receipt(owner_id,operation_id)
-    on delete cascade,
-  unique(owner_id,parent_operation)
+    on delete cascade
 );
+-- A rejected command is a terminal result for its nonce, not for the
+-- conflict. Exactly one successful child can resolve the conflict.
+create unique index list_creation_one_final_decision
+  on shoppingapp_sync.list_creation_receipt(owner_id,parent_operation)
+  where parent_operation is not null and result->>'outcome'<>'rejected';
 alter table shoppingapp_sync.list_creation_receipt enable row level security;
 revoke all on shoppingapp_sync.list_creation_receipt from public,anon,authenticated,service_role;
+
+-- Legacy create ledgers have a live-list FK. A durable rejection has no
+-- live target requirement. Prevent a rejected 059 nonce being reused through
+-- an older create RPC, including after physical removal of the candidate.
+create function shoppingapp_sync.guard_list_creation_nonce()
+returns trigger language plpgsql set search_path='' as $$
+declare saved bytea;
+begin
+  select payload_digest into saved from shoppingapp_sync.list_creation_receipt
+    where owner_id=new.actor_id and operation_id=new.operation_id;
+  if found and new.payload_hash is distinct from 'list-equivalence:'||encode(saved,'hex')
+    then raise exception 'Operation ID payload mismatch' using errcode='22023'; end if;
+  return new;
+end;
+$$;
+create trigger guard_list_creation_nonce_before_insert before insert on public.e4_list_create_operations
+for each row execute function shoppingapp_sync.guard_list_creation_nonce();
 
 create function shoppingapp_sync.list_equivalence_name(p_name text)
 returns text language sql immutable strict set search_path='' as $$
@@ -114,6 +135,22 @@ begin
 end;
 $$;
 
+create function shoppingapp_sync.reject_list_creation_decision(p_owner uuid,p_operation uuid,p_parent uuid,
+  p_digest bytea,p_actual public.shopping_lists,p_reason text,p_incoming jsonb)
+returns jsonb language plpgsql set search_path='' as $$
+declare result_now jsonb;
+begin
+  if p_parent is null or p_reason not in ('changed','occupied')
+    then raise exception 'Invalid rejection' using errcode='22023'; end if;
+  result_now:=jsonb_build_object('operation_id',p_operation,'owner_id',p_owner,
+    'conflict_operation_id',p_parent,'outcome','rejected','reason',p_reason,'incoming',p_incoming,
+    'candidate',shoppingapp_sync.list_creation_candidate_snapshot(p_actual));
+  insert into shoppingapp_sync.list_creation_receipt(owner_id,operation_id,parent_operation,payload_digest,result)
+    values(p_owner,p_operation,p_parent,p_digest,result_now);
+  return result_now;
+end;
+$$;
+
 create function public.create_e4_list_equivalent_v2(p_operation uuid,p_name text,p_kind text,p_symbol text)
 returns jsonb language plpgsql security definer set search_path='' as $$
 declare
@@ -160,7 +197,7 @@ begin
     where owner_id=actor and operation_id=p_operation and parent_operation is null;
   if not found or prior.result->>'outcome'<>'conflict'
     then raise exception 'List conflict unavailable' using errcode='42501'; end if;
-  select * into final_row from shoppingapp_sync.list_creation_receipt where owner_id=actor and parent_operation=p_operation;
+  select * into final_row from shoppingapp_sync.list_creation_receipt where owner_id=actor and parent_operation=p_operation and result->>'outcome'<>'rejected';
   if found then return jsonb_build_object('operation_id',p_operation,'final',final_row.result); end if;
   candidate:=shoppingapp_sync.lock_list_creation_candidate(actor,prior.result->'incoming'->>'name');
   return jsonb_build_object('operation_id',p_operation,'incoming',prior.result->'incoming',
@@ -196,12 +233,12 @@ begin
     where owner_id=actor and operation_id=p_conflict and parent_operation is null;
   if not found or parent_row.result->>'outcome'<>'conflict'
     then raise exception 'List conflict unavailable' using errcode='42501'; end if;
-  if exists(select from shoppingapp_sync.list_creation_receipt where owner_id=actor and parent_operation=p_conflict)
+  if exists(select from shoppingapp_sync.list_creation_receipt where owner_id=actor and parent_operation=p_conflict and result->>'outcome'<>'rejected')
     then raise exception 'List conflict already resolved' using errcode='55000'; end if;
   incoming:=parent_row.result->'incoming';
   candidate:=shoppingapp_sync.lock_list_creation_candidate(actor,incoming->>'name');
   if shoppingapp_sync.list_creation_candidate_snapshot(candidate) is distinct from p_expected
-    then raise exception 'List conflict changed; inspect again' using errcode='40001'; end if;
+    then return shoppingapp_sync.reject_list_creation_decision(actor,p_operation,p_conflict,fingerprint,candidate,'changed',incoming); end if;
   same_properties:=candidate.kind=incoming->>'kind' and candidate.symbol=incoming->>'symbol';
 
   if candidate.id is null and p_choice='create' then
@@ -222,11 +259,13 @@ begin
     if shoppingapp_sync.list_equivalence_name(p_new_name)=shoppingapp_sync.list_equivalence_name(incoming->>'name')
       then raise exception 'New list name must be different' using errcode='22023'; end if;
     alternate:=shoppingapp_sync.lock_list_creation_candidate(actor,btrim(p_new_name));
-    if alternate.id is not null then raise exception 'List name already exists' using errcode='23505'; end if;
+    if alternate.id is not null then
+      return shoppingapp_sync.reject_list_creation_decision(actor,p_operation,p_conflict,fingerprint,candidate,'occupied',incoming);
+    end if;
     candidate:=shoppingapp_sync.insert_independent_list(actor,btrim(p_new_name),incoming->>'kind',incoming->>'symbol');
     outcome_now:='created';
   else
-    raise exception 'List conflict choice no longer applicable' using errcode='40001';
+    raise exception 'Invalid choice for observed list properties' using errcode='22023';
   end if;
   return shoppingapp_sync.record_list_creation(actor,p_operation,p_conflict,fingerprint,candidate,outcome_now,incoming);
 end;
@@ -237,7 +276,9 @@ revoke all on function shoppingapp_sync.list_equivalence_name(text),
   shoppingapp_sync.list_creation_candidate_snapshot(public.shopping_lists),
   shoppingapp_sync.lock_list_creation_account(uuid),
   shoppingapp_sync.insert_independent_list(uuid,text,text,text),
-  shoppingapp_sync.record_list_creation(uuid,uuid,uuid,bytea,public.shopping_lists,text,jsonb)
+  shoppingapp_sync.record_list_creation(uuid,uuid,uuid,bytea,public.shopping_lists,text,jsonb),
+  shoppingapp_sync.reject_list_creation_decision(uuid,uuid,uuid,bytea,public.shopping_lists,text,jsonb),
+  shoppingapp_sync.guard_list_creation_nonce()
   from public,anon,authenticated,service_role;
 revoke all on function public.create_e4_list_equivalent_v2(uuid,text,text,text),
   public.inspect_e4_list_creation_conflict_v2(uuid),

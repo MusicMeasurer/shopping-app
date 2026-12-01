@@ -1,4 +1,4 @@
-import { assertListCreationDecision, parseListCreationReceipt, type ListCreationCandidate, type ListCreationDecision, type ListCreationReceipt } from './e4-list-equivalence'
+import { assertListCreationDecision, parseListCreationReceipt, parseListCreationRejection, type ListCreationCandidate, type ListCreationDecision, type ListCreationReceipt, type ListCreationRejection } from './e4-list-equivalence'
 import { isItemSort, mergeListSort, type BoundListSortOperation, type ListSortOperation, type ListSortPreference } from '../domain/list-sort'
 import type { ItemSort } from '../domain/shopping'
 import { cloudListSymbolsEnabled, initialListSymbol, isListSymbol } from '../domain/list-symbols'
@@ -112,7 +112,7 @@ export interface AccountDraftList extends ShoppingListRecord {
   sortChoice?: ListSortOperation
   /** Frozen before first 059 transport; absent on legacy claimed drafts. */
   equivalenceProtocol?: true
-  creationConflict?: { candidate: ListCreationCandidate | null }
+  creationConflict?: { candidate: ListCreationCandidate | null; notice?: 'changed'|'occupied' }
   creationDecision?: ListCreationDecision
   creationReceipt?: ListCreationReceipt
 }
@@ -335,6 +335,14 @@ interface ScopedOperation {
   conflict?: ItemDeletionConflict
   deferred?: boolean
   lateReview?: RemovalEvidence
+}
+/** A known ordinary target edit must settle before a purchase recovered
+ * from another list can be compared on the server. Never retarget that edit. */
+function waitsForAdoptionDependencies(row:ScopedOperation,all:readonly ScopedOperation[]):boolean {
+  const op=row.operation
+  return op.kind==='cloud-add'&&op.afterListAdoption===true&&row.neverDispatched===true&&all.some(({operation:other,key})=>
+    key!==row.key&&(other.kind==='upsert'?other.item.listId===op.localListId:
+      other.kind==='delete'?true:other.remoteListId===op.remoteListId&&!(other.kind==='cloud-add'&&other.afterListAdoption)))
 }
 /** The claimed payload is immutable; further edits live in a durable successor.
  * Cancellation, conflict, failed delivery and new-item semantics stay distinct. */
@@ -2063,7 +2071,7 @@ export function createStorage(name = 'shopping-app') {
     },
     /** Persist the exact root conflict or final receipt before touching any
      * account items, mappings or prior completion intentions. */
-    async recordAccountDraftCreationReceipt(draft: AccountDraftList, receipt: ListCreationReceipt): Promise<boolean> {
+    async recordAccountDraftCreationReceipt(draft: AccountDraftList, receipt: ListCreationReceipt,isActive:()=>boolean=()=>true): Promise<boolean> {
       const tx=(await database).transaction(['accountDeletions','accountDraftLists'],'readwrite')
       const done=tx.done
       void done.catch(()=>{})
@@ -2071,7 +2079,7 @@ export function createStorage(name = 'shopping-app') {
         const store=tx.objectStore('accountDraftLists')
         const key=accountKey(draft.accountId,draft.id)
         const current=await store.get(key)
-        if(await tx.objectStore('accountDeletions').get(draft.accountId) || !current ||
+        if(!isActive()||await tx.objectStore('accountDeletions').get(draft.accountId) || !current ||
           !current.equivalenceProtocol || current.neverDispatched!==false || current.operationId!==draft.operationId) {
           await done;return false
         }
@@ -2088,11 +2096,42 @@ export function createStorage(name = 'shopping-app') {
         }
         if(parsed.outcome==='conflict') {
           if(current.creationDecision)throw new Error('Unexpected root conflict after decision')
-          await store.put({...current,nameConflict:true,creationConflict:{candidate:parsed.candidate}})
+          // An in-flight duplicate root reply must not replace a later review.
+          if(!current.creationConflict)await store.put({...current,nameConflict:true,creationConflict:{candidate:parsed.candidate}})
         } else await store.put({...current,creationReceipt:parsed})
+        if(!isActive())throw new Error('Аккаунт изменился.')
         await done
         return true
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
+    async recordAccountDraftCreationRejection(draft:AccountDraftList,rejection:ListCreationRejection,isActive:()=>boolean):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists'],'readwrite')
+      try{
+        const store=tx.objectStore('accountDraftLists'),key=accountKey(draft.accountId,draft.id)
+        const current=await store.get(key)
+        if(!isActive()||await tx.objectStore('accountDeletions').get(draft.accountId)||!current||!current.equivalenceProtocol||
+          current.operationId!==draft.operationId||!current.creationDecision||current.creationReceipt||
+          stableIntentJson(current.creationDecision)!==stableIntentJson(draft.creationDecision)){await tx.done;return false}
+        const parsed=parseListCreationRejection({operation_id:rejection.operationId,conflict_operation_id:rejection.conflictOperationId,
+          owner_id:rejection.ownerId,outcome:'rejected',incoming:rejection.incoming,candidate:rejection.candidate,reason:rejection.reason},
+          current,current.creationDecision)
+        const {creationDecision:_decision,...rest}=current
+        await store.put({...rest,nameConflict:true,creationConflict:{candidate:parsed.candidate,notice:parsed.reason}})
+        if(!isActive())throw new Error('Аккаунт изменился.')
+        await tx.done;listSyncLedger.changed();return true
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
+    },
+    async refreshAccountDraftCreationConflict(draft:AccountDraftList,candidate:ListCreationCandidate|null,isActive:()=>boolean):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists'],'readwrite')
+      try{
+        const store=tx.objectStore('accountDraftLists'),current=await store.get(accountKey(draft.accountId,draft.id))
+        if(!isActive()||await tx.objectStore('accountDeletions').get(draft.accountId)||!current||!current.equivalenceProtocol||
+          current.operationId!==draft.operationId||!current.creationConflict||current.creationDecision||current.creationReceipt||
+          stableIntentJson(current.creationConflict)!==stableIntentJson(draft.creationConflict)){await tx.done;return false}
+        await store.put({...current,creationConflict:{candidate}})
+        if(!isActive())throw new Error('Аккаунт изменился.')
+        await tx.done;listSyncLedger.changed();return true
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     async queueAccountDraftCreationDecision(accountId:string,id:string,rootOperationId:string,
       expected:ListCreationCandidate|null,choice:ListCreationDecision['choice'],newName?:string):Promise<ListCreationDecision>{
@@ -2121,7 +2160,7 @@ export function createStorage(name = 'shopping-app') {
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },
     async promoteAccountDraft(draft: AccountDraftList, remote: { id: string; ownerId: string; name: string; kind: ShoppingListRecord['kind']; position: number; symbol?: string; revision?:number; sortMode?:ItemSort; sortRevision?:number; updatedAt?:number },
-      receipt?:ListCreationReceipt): Promise<string | undefined> {
+      receipt?:ListCreationReceipt,isActive:()=>boolean=()=>true): Promise<string | undefined> {
       const adopting=receipt?.outcome==='equivalent'||receipt?.outcome==='adopted'
       if (remote.ownerId!==draft.accountId || (receipt
         ? !draft.equivalenceProtocol||receipt.outcome==='conflict'||receipt.metadata.ownerId!==draft.accountId||
@@ -2147,6 +2186,7 @@ export function createStorage(name = 'shopping-app') {
           await done
           return remoteMapping?.localListId
         }
+        if(!isActive())throw new Error('Аккаунт изменился.')
         if(current.equivalenceProtocol && (!receipt || !current.creationReceipt ||
           stableIntentJson(receipt)!==stableIntentJson(current.creationReceipt)))
           throw new Error('Требуется сохранённая квитанция создания списка.')
@@ -2187,7 +2227,7 @@ export function createStorage(name = 'shopping-app') {
           await items.put({ ...row, item })
           const operation: CloudPendingOperation = { kind: 'cloud-add', operationId: crypto.randomUUID(),
             localListId, remoteListId: remote.id, itemId: item.id, item, preserveCreatedAt: true,
-            ...(adopting?{recoverEquivalent:true as const}:{}) }
+            ...(adopting?{recoverEquivalent:true as const,afterListAdoption:true as const}:{}) }
           await operations.add({ key: accountKey(accountId, operation.operationId), accountId, operation, queuedAt: Date.now(), neverDispatched: true })
         }
         const requests = tx.objectStore('accountCompletionRequests')
@@ -2206,6 +2246,7 @@ export function createStorage(name = 'shopping-app') {
           await semantic.put({ ...state, activity: [...new Set(state.activity.map(translate))],
             context: state.context?.listId === draft.id ? { ...state.context, listId: remote.id } : state.context })
         }
+        if(!isActive())throw new Error('Аккаунт изменился.')
         await done
         return localListId
       } catch (error) {
@@ -3216,7 +3257,7 @@ export function createStorage(name = 'shopping-app') {
     },
     async readSyncableAccountPending(accountId: string): Promise<PendingItemOperation[]> {
       const rows = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
-      return rows.filter(row => !row.conflict && !row.deferred && !row.cancellationId).map(row => row.operation)
+      return rows.filter(row => !row.conflict && !row.deferred && !row.cancellationId && !waitsForAdoptionDependencies(row,rows)).map(row => row.operation)
     },
     async readLateItemReviews(accountId:string){
       const tx=(await database).transaction(['accountDeletions','accountOperations'])
@@ -3410,7 +3451,9 @@ export function createStorage(name = 'shopping-app') {
       const key = accountKey(accountId, operationId)
       const tx = (await database).transaction('accountOperations', 'readwrite')
       const row = await tx.store.get(key)
-      if (!row || row.cancellationId||row.conflict||row.deferred) {
+      if (!row || row.cancellationId||row.conflict||row.deferred||
+        row.operation.kind==='cloud-add'&&row.operation.afterListAdoption&&row.neverDispatched===true&&
+        waitsForAdoptionDependencies(row,await tx.store.index('byAccount').getAll(accountId))) {
         await tx.done
         throw new PendingOperationMissingError()
       }

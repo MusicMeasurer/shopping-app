@@ -86,8 +86,13 @@ def main():
     original = create(a, apply_root, "Продукты", "oneoff", "🎁")
     run_as(a, f"SELECT public.apply_e4_list_sort_v2('{uuid4()}','{lid}','quantity-desc');")
     run_as(a, f"SELECT public.apply_e4_list_symbol_v2('{uuid4()}','{lid}',0,'🧹');")
-    fails(lambda: resolve(a, str(uuid4()), apply_root, original["candidate"], "apply_incoming"), "List conflict changed")
+    stale_op = str(uuid4())
+    rejected = resolve(a, stale_op, apply_root, original["candidate"], "apply_incoming")
+    assert rejected["outcome"] == "rejected" and rejected["reason"] == "changed"
     current = inspect(a, apply_root)["candidate"]
+    assert current == rejected["candidate"]
+    assert resolve(a, stale_op, apply_root, original["candidate"], "apply_incoming") == rejected
+    fails(lambda: resolve(a, stale_op, apply_root, current, "apply_incoming"), "payload mismatch")
     applied = resolve(a, str(uuid4()), apply_root, current, "apply_incoming")
     assert applied["list_id"] == lid and applied["kind"] == "oneoff" and applied["symbol"] == "🎁"
     assert applied["sort_mode"] == "quantity-desc" and applied["revision"] == 2
@@ -95,8 +100,18 @@ def main():
     sep_root = str(uuid4())
     sep = create(a, sep_root, "Продукты", "permanent", "🍎")
     fails(lambda: resolve(a, str(uuid4()), sep_root, sep["candidate"], "separate", " продукты "), "must be different")
-    fails(lambda: resolve(a, str(uuid4()), sep_root, sep["candidate"], "separate", "Race"), "List name already exists")
+    occupied_id = create(a, str(uuid4()), "Occupied")["list_id"]
+    occupied_op = str(uuid4())
+    occupied = resolve(a, occupied_op, sep_root, sep["candidate"], "separate", "Occupied")
+    assert occupied["outcome"] == "rejected" and occupied["reason"] == "occupied"
+    assert inspect(a, sep_root)["candidate"] == sep["candidate"]
+    # Free the alternate: a delayed request must still return rejection.
+    run_as(a, f"SELECT public.apply_e4_list_metadata('{uuid4()}','{occupied_id}',0,'Free later');")
+    assert resolve(a, occupied_op, sep_root, sep["candidate"], "separate", "Occupied") == occupied
+    assert sql(f"SELECT count(*) FROM public.shopping_lists WHERE owner_id='{a}' AND name='Occupied' AND deleted_at IS NULL;") == "0"
+    expect_failure(a, f"SELECT public.create_e4_list_symbol_v2('{occupied_op}','Occupied','oneoff','🎁');", "payload mismatch")
     separate = resolve(a, str(uuid4()), sep_root, sep["candidate"], "separate", "Продукты (2)")
+    assert resolve(a, occupied_op, sep_root, sep["candidate"], "separate", "Occupied") == occupied
     assert separate["outcome"] == "created" and separate["list_id"] != lid and separate["symbol"] == "🍎"
     assert sql(f"SELECT kind,symbol,revision FROM public.shopping_lists WHERE id='{lid}';") == "oneoff|🎁|2"
     # A conflict can become equivalent or absent. Review must explicitly
@@ -112,7 +127,8 @@ def main():
     gone = create(a, gone_root, "Race", "permanent", "🛒")
     run_as(a, f"SELECT public.apply_e4_list_metadata('{uuid4()}','{race_id}',1,'Moved name');")
     assert inspect(a, gone_root)["candidate"] is None
-    fails(lambda: resolve(a, str(uuid4()), gone_root, gone["candidate"], "keep_existing"), "List conflict changed")
+    gone_rejected = resolve(a, str(uuid4()), gone_root, gone["candidate"], "keep_existing")
+    assert gone_rejected["outcome"] == "rejected" and gone_rejected["candidate"] is None
     assert resolve(a, str(uuid4()), gone_root, None, "create")["outcome"] == "created"
     # Old create RPC still rejects occupied names; the new contract reserves
     # its operation UUID against accidental legacy dispatch.

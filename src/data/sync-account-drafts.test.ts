@@ -377,12 +377,20 @@ it('059 freezes the root/choice and keeps target work and purchases when adoptin
     expect(await reopened.readAccountItems(accountA)).toEqual(expect.arrayContaining([targetItem,{...draftItem,listId:targetId}]))
     expect(await reopened.readLocalListChanges(accountA)).toEqual(priorMetadataOps)
     expect(await reopened.readAccountPending(accountA)).toEqual(expect.arrayContaining(priorItemOps))
+    expect(await reopened.readSyncableAccountPending(accountA)).toEqual(priorItemOps)
+    const recovery=(await reopened.readAccountPending(accountA)).find(op=>op.kind==='cloud-add'&&op.itemId===draftItem.id)!
+    await expect(reopened.claimAccountPending(accountA,recovery.operationId)).rejects.toThrow('no longer pending')
     expect(await reopened.readAccountPending(accountA)).toEqual(expect.arrayContaining([expect.objectContaining({
       kind:'cloud-add',localListId:targetId,remoteListId:remoteId,itemId:draftItem.id,recoverEquivalent:true
     })]))
     const beforeReplay=await reopened.readAccountPending(accountA)
     expect(await reopened.promoteAccountDraft(confirmed,current,final)).toBe(targetId)
     expect(await reopened.readAccountPending(accountA)).toEqual(beforeReplay)
+    const ordinary=priorItemOps[0]
+    await reopened.claimAccountPending(accountA,ordinary.operationId)
+    await reopened.commitAccountReceipt(accountA,ordinary.operationId,remoteId,targetItem.id,1,5)
+    expect(await reopened.readSyncableAccountPending(accountA)).toEqual([recovery])
+    expect(await reopened.claimAccountPending(accountA,recovery.operationId)).toEqual(recovery)
     expect(await reopened.readAccountListMappings(accountB)).toEqual([])
   }finally{await (reopened??storage).close()}
 })
@@ -411,4 +419,52 @@ it('059 does not rebind a queued draft completion onto the matching existing lis
     expect(await storage.readAccountCompletionRequests(accountA)).toMatchObject([{operationId:request.operationId,remoteListId:list.id}])
     expect(await storage.readAccountPending(accountA)).toEqual([])
   }finally{await storage.close()}
+})
+
+
+it('059 worker retains the exact command, clears only a validated durable rejection, and retries live target read without reissuing creation',async()=>{
+  for(const flag of ['VITE_CLOUD_LIST_EQUIVALENCE','VITE_LIST_INTENTS_V2','VITE_CLOUD_LIST_SYMBOLS','VITE_CLOUD_LIST_SORT','VITE_SYNC_EVENTS'])
+    vi.stubEnv(flag,'true')
+  const {storage,dbName,list}=await fixture()
+  let reopened:ReturnType<typeof createStorage>|undefined
+  try{
+    const [draft]=await storage.readAccountDraftLists(accountA)
+    const item=createItem(list.id,'Чай')
+    await cloudAwareItemStore(storage,accountA).saveMany([item])
+    const incoming={name:draft.name,kind:draft.kind,symbol:draft.symbol}
+    const candidate={id:remoteId,name:draft.name,kind:'permanent' as const,symbol:'🍎',revision:4}
+    const wire={operation_id:draft.operationId,conflict_operation_id:null,owner_id:accountA,
+      outcome:'conflict',incoming,candidate,list_id:remoteId,name:candidate.name,kind:candidate.kind,
+      symbol:candidate.symbol,position:0,revision:4,sort_mode:'recent',sort_revision:0}
+    const rpc=vi.fn().mockResolvedValueOnce({data:wire,error:null})
+    const maybeSingle=vi.fn()
+    const from=vi.fn(()=>({select:()=>({eq:()=>({eq:()=>({is:()=>({maybeSingle})})})})}))
+    const cloud={rpc,from} as unknown as Pick<SupabaseClient,'rpc'|'from'>
+    expect((await syncAccountDrafts(storage,cloud,accountA,()=>true)).nameConflict).toBe(true)
+    expect(rpc.mock.calls[0][0]).toBe('create_e4_list_equivalent_v2')
+    const decision=await storage.queueAccountDraftCreationDecision(accountA,list.id,draft.operationId,candidate,'separate','На дачу (2)')
+    rpc.mockRejectedValueOnce(new Error('Lost rejection'))
+    expect((await syncAccountDrafts(storage,cloud,accountA,()=>true)).failed).toBe(true)
+    await storage.close();reopened=createStorage(dbName)
+    expect(await reopened.readAccountDraftLists(accountA)).toMatchObject([{creationDecision:decision}])
+    rpc.mockResolvedValueOnce({data:{operation_id:decision.operationId,conflict_operation_id:draft.operationId,
+      owner_id:accountA,outcome:'rejected',reason:'occupied',incoming,candidate},error:null})
+    expect((await syncAccountDrafts(reopened,cloud,accountA,()=>true)).nameConflict).toBe(true)
+    expect(rpc.mock.calls[1]).toEqual(rpc.mock.calls[2])
+    const [review]=await reopened.readAccountDraftLists(accountA)
+    expect(review.creationDecision).toBeUndefined()
+    expect(review.creationConflict).toEqual({candidate,notice:'occupied'})
+    expect(await reopened.readAccountItems(accountA)).toEqual([item])
+    const final=await reopened.queueAccountDraftCreationDecision(accountA,list.id,draft.operationId,candidate,'keep_existing')
+    const targetWire={id:remoteId,owner_id:accountA,name:candidate.name,kind:candidate.kind,
+      symbol:candidate.symbol,position:0,revision:4,sort_mode:'recent',sort_revision:0}
+    rpc.mockResolvedValueOnce({data:{...wire,operation_id:final.operationId,conflict_operation_id:draft.operationId,outcome:'adopted'},error:null})
+    maybeSingle.mockRejectedValueOnce(new Error('Lost live read')).mockResolvedValueOnce({data:targetWire,error:null})
+    expect((await syncAccountDrafts(reopened,cloud,accountA,()=>true)).failed).toBe(true)
+    expect(await reopened.readAccountDraftLists(accountA)).toMatchObject([{creationReceipt:{operationId:final.operationId,outcome:'adopted'}}])
+    expect((await syncAccountDrafts(reopened,cloud,accountA,()=>true)).promoted).toHaveLength(1)
+    expect(rpc).toHaveBeenCalledTimes(4)
+    expect(await reopened.readAccountDraftLists(accountA)).toEqual([])
+    expect(await reopened.readAccountPending(accountA)).toMatchObject([{itemId:item.id,recoverEquivalent:true,afterListAdoption:true}])
+  }finally{await (reopened??storage).close();vi.unstubAllEnvs()}
 })

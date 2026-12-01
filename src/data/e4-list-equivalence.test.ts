@@ -74,3 +74,18 @@ describe('059 list equivalence receipt boundary',()=>{
     })).kind).toBe('resolved')
   })
 })
+
+
+it('validates a durable rejected decision instead of treating it as a new choice or successful list',async()=>{
+  const decision:ListCreationDecision={operationId:decisionId,conflictOperationId:root,expected:existing,choice:'separate',newName:'Продукты (2)'}
+  const rejected={operation_id:decisionId,conflict_operation_id:root,owner_id:accountId,outcome:'rejected',reason:'occupied',incoming,candidate:existing}
+  await expect(resolveCloudListCreation(client(rejected).client,intent,decision)).rejects.toMatchObject({
+    name:'ListCreationRejectedError',rejection:{operationId:decisionId,conflictOperationId:root,reason:'occupied',candidate:existing}
+  })
+  const changed={...rejected,reason:'changed',candidate:null}
+  await expect(resolveCloudListCreation(client(changed).client,intent,decision)).rejects.toMatchObject({
+    name:'ListCreationRejectedError',rejection:{reason:'changed',candidate:null}
+  })
+  for(const bad of [{...rejected,operation_id:alternate},{...rejected,owner_id:alternate},{...rejected,reason:'changed'}])
+    await expect(resolveCloudListCreation(client(bad).client,intent,decision)).rejects.toThrow('Invalid list decision rejection')
+})
