@@ -721,4 +721,112 @@ if(process.env.SYNC_UI_FEATURES==='1'){
       expect(archives(f)).toEqual(archived)
     })
   })
+
+
+  // Targeted decision entry point in production App; prior tests unchanged.
+  for(const choice of ['keep_existing','apply_incoming','separate'] as const){
+    test('feature-on: conflicting draft choice '+choice+' preserves purchases and properties',async({page})=>{
+      await fresh(page,'permanent',async f=>{
+        const snapshot=async()=>page.evaluate(async f=>{
+          const r=window.recovery,db=r.createStorage(f.dbName)
+          try{
+            const batch=await r.readSyncEventBatch(r.makeRecoverySqlClient(),f.accountId,undefined,()=>true)
+            if(batch.kind!=='snapshot')throw new Error('Expected actual SQL snapshot')
+            const cursor=await db.readAccountFeedPosition(f.accountId)
+            if(!await db.applyAccountFeed(f.accountId,cursor,batch.position,batch.changes,true,()=>true,batch))
+              throw new Error('Snapshot not applied')
+          }finally{await db.close()}
+        },f)
+        const mountApp=async()=>{
+          await page.evaluate(async f=>{
+            localStorage.setItem('shopping-workspace:'+f.accountId+':list',f.listId)
+            await window.recovery.mountFeatureListApp(window.recovery.createStorage(f.dbName),f.accountId)
+          },f)
+        }
+        const readDraft=()=>page.evaluate(async f=>{
+          const db=window.recovery.createStorage(f.dbName)
+          try{return (await db.readAccountDraftLists(f.accountId))[0]}
+          finally{await db.close()}
+        },f)
+        await snapshot()
+        await mountApp()
+        await page.getByRole('button',{name:'Новый список',exact:true}).click()
+        await expect(page.getByRole('heading',{name:'Список',exact:true})).toBeVisible()
+        await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Чай\nСахар')
+        await page.getByRole('button',{name:'Добавить товар'}).click()
+        await expect(page.getByRole('checkbox',{name:'Чай',exact:true})).toBeVisible()
+        await expect(page.getByRole('checkbox',{name:'Сахар',exact:true})).toBeVisible()
+        const draft=await readDraft()
+        const remoteKind=draft.kind==='permanent'?'oneoff':'permanent'
+        const remoteSymbol=draft.symbol==='🎁'?'🛒':'🎁'
+        const target=rpc(f.accountId,'create_e4_list_equivalent_v2',{p_operation:uid(),p_name:draft.name,
+          p_kind:remoteKind,p_symbol:remoteSymbol}).list_id as string
+        const tea=uid(),coffee=uid()
+        add(f,target,tea,'Чай',false,null,null)
+        add(f,target,coffee,'Кофе',false,null,null)
+        const targetItems=()=>sql(`SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.id),'[]') FROM public.shopping_items i
+          WHERE list_id='${target}' AND deleted_at IS NULL;`)
+        const targetBefore=targetItems(),archiveBefore=archives(f)
+        const first=await page.evaluate(async f=>{
+          const r=window.recovery,db=r.createStorage(f.dbName)
+          try{return await r.syncAccountDrafts(db,r.makeRecoverySqlClient(),f.accountId,()=>true)}
+          finally{await db.close()}
+        },f)
+        expect(first).toMatchObject({nameConflict:true,failed:false,promoted:[]})
+        expect((await readDraft()).creationConflict?.candidate).toMatchObject({id:target,kind:remoteKind,symbol:remoteSymbol})
+        expect(targetItems()).toBe(targetBefore)
+        await snapshot()
+        await page.reload();await page.addScriptTag({content:f.script});await mountApp()
+        await page.getByRole('button',{name:'Открыть синхронизацию',exact:true}).click()
+        const w=page.getByRole('dialog',{name:'Синхронизация'})
+        const labels={keep_existing:'Сохранить свойства существующего списка',
+          apply_incoming:'Применить свойства нового списка',separate:'Сохранить оба списка'}
+        for(const label of Object.values(labels))await expect(w.getByRole('button',{name:label,exact:true})).toBeVisible()
+        await choose(w,labels[choice])
+        const independentName='Независимый список'
+        if(choice==='separate'){
+          const dialog=page.getByRole('dialog',{name:'Сохранить оба списка'})
+          await expect(dialog.getByLabel('Новое имя')).toHaveValue(draft.name+' (2)')
+          await dialog.getByLabel('Новое имя').fill(independentName)
+          await dialog.getByRole('button',{name:'Сохранить',exact:true}).click()
+        }
+        await expect.poll(async()=> (await readDraft())?.creationDecision?.choice).toBe(choice)
+        // The exact decision survives restart before any transport.
+        await page.reload();await page.addScriptTag({content:f.script})
+        const decided=await readDraft()
+        expect(decided.operationId).toBe(draft.operationId)
+        expect(decided.creationDecision).toMatchObject({choice,expected:{id:target,kind:remoteKind,symbol:remoteSymbol},
+          ...(choice==='separate'?{newName:independentName}:{})})
+        expect(targetItems()).toBe(targetBefore)
+        const result=await page.evaluate(async f=>{
+          const r=window.recovery,db=r.createStorage(f.dbName),client=r.makeRecoverySqlClient()
+          try{
+            const result=await r.syncAccountDrafts(db,client,f.accountId,()=>true)
+            if(result.failed||result.nameConflict||result.promoted.length!==1)throw new Error('Conflict choice not promoted')
+            await r.flushAccountBatch(db,client as never,f.accountId,()=>true,()=>{},undefined,undefined,true)
+            return {result,pending:await db.readAccountPending(f.accountId),drafts:await db.readAccountDraftLists(f.accountId)}
+          }finally{await db.close()}
+        },f)
+        expect(result.pending).toEqual([]);expect(result.drafts).toEqual([])
+        const resolved=result.result.promoted[0].remote.id
+        const readProps=(id:string)=>sql(`SELECT kind,symbol FROM public.shopping_lists WHERE id='${id}' AND deleted_at IS NULL;`)
+        const names=(id:string)=>sql(`SELECT coalesce(jsonb_agg(name ORDER BY name),'[]') FROM public.shopping_items
+          WHERE list_id='${id}' AND deleted_at IS NULL;`)
+        if(choice==='separate'){
+          expect(resolved).not.toBe(target)
+          expect(sql(`SELECT name FROM public.shopping_lists WHERE id='${resolved}' AND deleted_at IS NULL;`)).toBe(independentName)
+          expect(readProps(resolved)).toBe(draft.kind+'|'+draft.symbol)
+          expect(JSON.parse(names(resolved)).sort()).toEqual(['Сахар','Чай'].sort())
+          expect(targetItems()).toBe(targetBefore)
+        }else{
+          expect(resolved).toBe(target)
+          expect(JSON.parse(names(target)).sort()).toEqual(['Кофе','Сахар','Чай'].sort())
+          expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${target}' AND id IN ('${tea}','${coffee}') AND deleted_at IS NULL;`)).toBe('2')
+        }
+        expect(readProps(target)).toBe(choice==='apply_incoming'?draft.kind+'|'+draft.symbol:remoteKind+'|'+remoteSymbol)
+        expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${f.accountId}' AND name=${literal(draft.name)} AND deleted_at IS NULL;`)).toBe('1')
+        expect(archives(f)).toEqual(archiveBefore)
+      })
+    })
+  }
 }
