@@ -7,6 +7,7 @@ on:
       - 'cloud/recovery/**'
       - 'tests/recovery/**'
       - 'tests/list-intent-sql.spec.ts'
+      - 'src/data/list-intent.hosted.test.ts'
       - 'tests/support/recovery-harness.ts'
       - 'tests/support/list-intent-workspace.tsx'
       - 'tests/sql/bootstrap_pg.sql'
