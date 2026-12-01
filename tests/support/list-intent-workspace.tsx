@@ -1,3 +1,4 @@
+import { createAccountSync } from '../../src/data/account-sync'
 import { App } from '../../src/App'
 import { PurchaseHistory } from '../../src/PurchaseHistory'
 import { useEffect, useState } from 'react'
@@ -44,4 +45,37 @@ export async function mountArchivePriorityApp(storage:Storage,accountId:string,l
   createRoot(container).render(<App storage={storage} accountId={accountId} accountCloudLists={lists}
     cloudBoundLists={Object.fromEntries(lists.map(row=>[row.id,row.id]))}
     cloudArchive={<PurchaseHistory snapshots={archive}/>} cloudArchiveCount={archive?.length??0}/>)
+}
+
+// Browser transport to an allowlisted RPC bridge in the disposable SQL
+// runner. Archive reads keep the actual production adapter and validation.
+export function makeRecoverySqlClient():Pick<SupabaseClient,'rpc'|'from'>{
+  const bridge=window as unknown as {
+    recoveryRpc(method:string,args:Record<string,unknown>):Promise<unknown>
+    recoveryArchive(table:string,ids:string[],start:number,end:number):Promise<unknown>
+  }
+  return {rpc:(method:string,args:Record<string,unknown>)=>bridge.recoveryRpc(method,args),
+    from:(table:string)=>{
+      let ids:string[]=[]
+      const query={select:()=>query,eq:()=>query,in:(_column:string,values:string[])=>{ids=values;return query},
+        order:()=>query,range:(start:number,end:number)=>bridge.recoveryArchive(table,ids,start,end)}
+      return query
+    }} as never
+}
+
+export function mountNameConflictApp(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,
+  lists:{id:string;name:string;kind:'permanent'|'oneoff'}[]){
+  const container=document.createElement('div')
+  document.body.replaceChildren(container)
+  function Harness(){
+    const [revision,setRevision]=useState(0)
+    return <App storage={storage} accountId={accountId} accountCloudLists={lists}
+      cloudBoundLists={Object.fromEntries(lists.map(row=>[row.id,row.id]))} refreshRevision={revision}
+      onResolveItemName={async decision=>{
+        const listId=decision.change.listId
+        await createAccountSync(storage,client,{accountId,localListId:listId,remoteListId:listId,isActive:()=>true}).resolveItemName(decision)
+        setRevision(n=>n+1)
+      }}/>
+  }
+  createRoot(container).render(<Harness/>)
 }

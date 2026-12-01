@@ -1,0 +1,354 @@
+// Real WebKit IndexedDB + authenticated PostgreSQL RPC/COMMIT, no managed
+// lab or network credentials. Run only on the recovery workflow after 056.
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { test,expect,type Page } from '@playwright/test'
+import { buildRecoveryHarness } from './support/recovery-harness'
+import type { ListOrigin,SavedListIntent,ListIntentMode } from '../src/data/list-intent-origin'
+
+const uid=()=>randomUUID()
+const literal=(v:unknown)=>v===null?'null':typeof v==='boolean'||typeof v==='number'?String(v):
+  "'"+String(v).replaceAll("'","''")+"'"
+function sql(input:string):string{
+  if(process.env.SYNC_UI_SQL!=='1'||process.env.PGDATABASE!=='shoppingapp_recovery_ci'||
+    !['localhost','127.0.0.1'].includes(process.env.PGHOST??''))throw new Error('Disposable SQL only')
+  return execFileSync('psql',['-X','-qAt','-v','ON_ERROR_STOP=1'],{input,encoding:'utf8',timeout:15000}).trim()
+}
+const asActor=(owner:string,query:string)=>sql(`BEGIN; SET LOCAL ROLE authenticated;
+  DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','${owner}',true); END $$;
+  ${query}; COMMIT;`)
+const allowed:Record<string,readonly string[]>={
+  capture_e4_list_origin_v2:['p_list'],capture_e4_merge_origins_v2:['p_source','p_target'],
+  apply_e4_list_intent_v2:['p_marker','p_operation','p_payload'],
+  cancel_e4_list_intent_v2:['p_marker','p_operation','p_payload'],
+  inspect_e4_list_receipt_v2:['p_marker','p_operation','p_nonce'],
+  inspect_e4_removal_v2:['p_marker','p_list','p_item'],
+  resolve_e4_list_conflict_v2:['p_marker','p_operation','p_nonce','p_conflict','p_revision','p_decision_nonce','p_choice','p_details'],
+  snapshot_e4_account_changes:['p_account'],
+  pull_e4_account_changes_v2:['p_account','p_after','p_limit','p_through'],
+  apply_e4_item_change:['p_operation','p_list','p_action','p_item','p_name','p_purchased','p_expected_version','p_quantity','p_unit'],
+  apply_item_change:['p_operation','p_list','p_action','p_item','p_name','p_purchased','p_expected_version'],
+  apply_e4_list_metadata:['p_operation','p_list','p_expected_revision','p_name','p_kind','p_position'],
+  resolve_e4_item_name_conflict:['p_operation','p_list','p_keep','p_keep_version','p_change','p_change_version','p_name'],
+}
+function rpc(owner:string,method:string,args:Record<string,unknown>){
+  if(!Object.hasOwn(allowed,method)||Object.keys(args).some(k=>!allowed[method].includes(k)))throw new Error('Unexpected RPC '+method)
+  const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+
+    (k==='p_payload'||k==='p_details'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
+  return JSON.parse(asActor(owner,`SELECT public.${method}(${params.join(',')})`))
+}
+function archive(owner:string,table:string,ids:string[],start:number,end:number){
+  if(!ids.length||ids.some(id=>!/^[0-9a-f-]{36}$/.test(id))||!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||
+    start<0||end<start||end-start>=500)throw new Error('Invalid archive scope')
+  const idsSql=ids.map(literal).join(',')
+  const select=table==='e4_archive_completions'?
+    `SELECT id,owner_id,source_list_id,source_list_name,completed_at,operation_id FROM public.e4_archive_completions
+       WHERE owner_id='${owner}' AND id IN (${idsSql}) ORDER BY id`:
+    table==='e4_archive_items'?
+    `SELECT i.completion_id,i.source_item_id,i.name,i.quantity,i.unit,i.ordinal FROM public.e4_archive_items i
+       JOIN public.e4_archive_completions c ON c.id=i.completion_id
+       WHERE c.owner_id='${owner}' AND i.completion_id IN (${idsSql}) ORDER BY i.completion_id,i.ordinal`:null
+  if(!select)throw new Error('Unexpected archive table')
+  return JSON.parse(asActor(owner,`SELECT coalesce(jsonb_agg(to_jsonb(q)),'[]') FROM
+    (${select} OFFSET ${start} LIMIT ${end-start+1}) q`))
+}
+type Kind='permanent'|'oneoff'
+type Mode=Exclude<ListIntentMode,'merge'>
+type Fixture={accountId:string;listId:string;targetId:string;otherId:string;itemId:string;targetItem:string;otherItem:string;
+  dbName:string;operationId:string;kind:Kind;script:string;origins:ListOrigin[]}
+const completionKey=(f:Fixture)=>({accountId:f.accountId,localListId:f.listId,remoteListId:f.listId,operationId:f.operationId,kind:'completion' as const})
+const mergeKey=(f:Fixture)=>({...completionKey(f),kind:'merge' as const})
+async function fresh(page:Page,kind:Kind,body:(f:Fixture)=>Promise<void>,empty=false){
+  const accountId=uid(),listId=uid(),targetId=uid(),otherId=uid(),itemId=uid(),targetItem=uid(),otherItem=uid(),dbName='sync-ui-real-'+uid()
+  const f:Fixture={accountId,listId,targetId,otherId,itemId,targetItem,otherItem,dbName,operationId:uid(),kind,script:'',origins:[]}
+  expect(sql("SELECT phase FROM shoppingapp_sync.protocol;")).toBe('v2')
+  expect(sql("SELECT enabled FROM shoppingapp_sync.evidence_gc_control;")).toBe('f')
+  sql(`INSERT INTO auth.users(id) VALUES ('${accountId}');
+    INSERT INTO public.shopping_lists(id,owner_id,name,kind,position) VALUES
+    ('${listId}','${accountId}','Исходный список','${kind}',0),
+    ('${targetId}','${accountId}','Список-получатель','permanent',1),
+    ('${otherId}','${accountId}','Другой список','permanent',2);`)
+  try{
+    if(!empty)add(f,listId,itemId,'Молоко',true,2,'л')
+    add(f,targetId,targetItem,'Чай',false,null,null)
+    add(f,otherId,otherItem,'Хлеб',false,null,null)
+    await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>({data:rpc(accountId,method,args),error:null}))
+    await page.exposeFunction('recoveryArchive',(table:string,ids:string[],start:number,end:number)=>({data:archive(accountId,table,ids,start,end),error:null}))
+    f.script=await buildRecoveryHarness()
+    await page.goto('/shopping-app/')
+    await page.addScriptTag({content:f.script})
+    f.origins=await page.evaluate(async({accountId,listId,targetId,otherId,dbName})=>{
+      const r=window.recovery,client=r.makeRecoverySqlClient(),db=r.createStorage(dbName)
+      try{
+        const pair=await r.captureMergeOrigins(client,accountId,listId,targetId,()=>true)
+        const origins=[pair.source,pair.target,await r.captureListOrigin(client,accountId,otherId,()=>true)]
+        for(const [position,origin] of origins.entries()){
+          const id=origin.listId
+          await db.bindAccountList(accountId,id,id)
+          await db.cacheAccountListMetadata(accountId,[{id,ownerId:accountId,name:origin.snapshot.name,
+            kind:origin.snapshot.kind,position,revision:origin.snapshot.revision}])
+          await db.importRemoteOnlyBatch(accountId,id,origin.snapshot.items.map(i=>({version:i.version,
+            item:{id:i.id,listId:id,name:i.name,purchased:i.purchased,quantity:i.quantity??undefined,unit:i.unit??undefined,createdAt:Date.parse(i.createdAt)}})))
+        }
+        if(!await db.cacheAccountListOrigins(accountId,origins))throw new Error('Origin did not persist')
+        return origins
+      }finally{await db.close()}
+    },f)
+    await body(f)
+  }finally{
+    // Only the UUID generated above in the disposable database.
+    sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${accountId}'); SELECT shoppingapp_deletion.finish_one();`)
+    expect(sql(`SELECT count(*) FROM auth.users WHERE id='${accountId}';`)).toBe('0')
+    expect(sql("SELECT enabled FROM shoppingapp_sync.evidence_gc_control;")).toBe('f')
+  }
+}
+function add(f:Fixture,list:string,item:string,name:string,purchased:boolean,quantity:number|null,unit:string|null){
+  return rpc(f.accountId,'apply_e4_item_change',{p_operation:uid(),p_list:list,p_action:'add',p_item:item,
+    p_name:name,p_purchased:purchased,p_expected_version:null,p_quantity:quantity,p_unit:unit})
+}
+function changeType(f:Fixture,kind:Kind){
+  const revision=Number(sql(`SELECT revision FROM public.shopping_lists WHERE id='${f.listId}';`))
+  return rpc(f.accountId,'apply_e4_list_metadata',{p_operation:uid(),p_list:f.listId,p_expected_revision:revision,p_kind:kind})
+}
+function remoteApply(f:Fixture,saved:SavedListIntent){
+  return rpc(f.accountId,'apply_e4_list_intent_v2',{p_marker:saved.identity.marker,p_operation:saved.identity.operationId,p_payload:saved.payload})
+}
+async function prepare(page:Page,f:Fixture,mode:Mode,remoteMode?:Mode){
+  return page.evaluate(async({f,mode,remoteMode,key,remoteNonce})=>{
+    const r=window.recovery,db=r.createStorage(f.dbName)
+    try{
+      const saved=await r.makeSavedListIntent(f.origins[0],key.operationId,mode)
+      await db.queueAccountCompletion({...key,name:f.origins[0].snapshot.name,mode,createdAt:Date.now()},false,saved)
+      return remoteMode?await r.makeSavedListIntent(f.origins[0],remoteNonce,remoteMode):undefined
+    }finally{await db.close()}
+  },{f,mode,remoteMode,key:completionKey(f),remoteNonce:uid()})
+}
+async function advance(page:Page,f:Fixture,key=completionKey(f) as ReturnType<typeof completionKey>|ReturnType<typeof mergeKey>){
+  return page.evaluate(async({f,key})=>{
+    const r=window.recovery,db=r.createStorage(f.dbName)
+    try{return await r.createListIntentWorker(db,r.makeRecoverySqlClient(),f.accountId,()=>true).advance(key)}
+    finally{await db.close()}
+  },{f,key})
+}
+async function mount(page:Page,f:Fixture){
+  await page.reload();await page.addScriptTag({content:f.script})
+  await page.evaluate(f=>{
+    const r=window.recovery
+    r.mountListIntentWorkspace(r.createStorage(f.dbName),r.makeRecoverySqlClient(),f.accountId)
+  },f)
+  return page.getByRole('dialog',{name:'Синхронизация'})
+}
+const review=async(w:ReturnType<Page['getByRole']>)=>{
+  await w.getByRole('button',{name:'Сверить с облаком',exact:true}).click()
+  await expect(w.getByText('Сохранённое намерение',{exact:true}).first()).toBeVisible()
+}
+const choose=async(w:ReturnType<Page['getByRole']>,name:string)=>{
+  const button=w.getByRole('button',{name,exact:true})
+  await expect(button).toHaveCount(1)
+  await button.click()
+}
+const finish=async(w:ReturnType<Page['getByRole']>)=>{
+  await choose(w,'Согласовать результат')
+  await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+}
+async function local(page:Page,f:Fixture){
+  return page.evaluate(async f=>{
+    const db=window.recovery.createStorage(f.dbName)
+    try{return {requests:await db.readAccountCompletionRequests(f.accountId),merges:await db.readQueuedListMerges(f.accountId),
+      items:await db.readAccountItems(f.accountId),archive:await db.readAccountArchive(f.accountId),
+      mappings:await db.readAccountListMappings(f.accountId),locked:await db.hasAccountSyncWork(f.accountId)}}
+    finally{await db.close()}
+  },f)
+}
+function archives(f:Fixture){
+  return JSON.parse(sql(`SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.completion_id,i.ordinal),'[]')
+    FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${f.accountId}';`))
+}
+async function assertReleased(page:Page,f:Fixture,active:boolean,count:number,kind?:Kind){
+  const state=await local(page,f)
+  expect(state.requests).toEqual([]);expect(state.merges).toEqual([]);expect(state.locked).toBe(false)
+  const mapping=state.mappings.find(m=>m.remoteListId===f.listId)
+  expect(!!mapping?.metadata).toBe(active)
+  if(kind)expect(mapping?.metadata?.kind).toBe(kind)
+  expect(state.items.filter(i=>i.listId===f.listId)).toHaveLength(count)
+  expect(state.items.filter(i=>i.id===f.otherItem)).toHaveLength(1)
+  expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE id='${f.listId}' AND deleted_at IS NULL;`)).toBe(active?'1':'0')
+  expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${f.listId}' AND deleted_at IS NULL;`)).toBe(String(count))
+  return state
+}
+test.describe.configure({timeout:90_000})
+
+test('SQL UI: deletion vs new purchases, stale choice refresh and explicit preservation',async({page})=>{
+  await fresh(page,'oneoff',async f=>{
+    await prepare(page,f,'delete_list')
+    const bread=uid()
+    add(f,f.listId,f.itemId,'Молоко',false,2,'л');add(f,f.listId,bread,'Булка',false,null,null)
+    expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'conflict'}}})
+    let w=await mount(page,f);await review(w)
+    await expect(w.getByRole('button',{name:'Булка · Сохранить',exact:true})).toBeVisible()
+    rpc(f.accountId,'apply_e4_item_change',{p_operation:uid(),p_list:f.listId,p_action:'update',p_item:f.itemId,
+      p_name:'Молоко',p_purchased:false,p_expected_version:1,p_quantity:3,p_unit:'л'})
+    await choose(w,'Молоко · Сохранить')
+    await expect.poll(async()=>{const r=(await local(page,f)).requests[0]?.v2?.receipt;return r?.conflicts.find(c=>c.subject_id===f.itemId)?.revision}).toBe(2)
+    expect((await local(page,f)).requests[0]?.v2?.receipt?.objects).toEqual([])
+    w=await mount(page,f);await review(w);await expect(w.getByText(/Молоко · 3 л/)).toBeVisible()
+    await choose(w,'Молоко · Сохранить')
+    await expect.poll(async()=>(await local(page,f)).requests[0]?.v2?.receipt?.objects.length).toBe(1)
+    await review(w);await choose(w,'Булка · Сохранить')
+    await expect.poll(async()=>(await local(page,f)).requests[0]?.v2?.receipt?.objects.length).toBe(2)
+    await review(w);await expect(w.getByRole('button',{name:'Исходный список · Удалить',exact:true})).toHaveCount(0)
+    await choose(w,'Исходный список · Сохранить')
+    await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    const result=await assertReleased(page,f,true,2)
+    expect(result.items.find(i=>i.id===f.itemId)?.quantity).toBe(3)
+    expect(archives(f)).toEqual([])
+  },true)
+})
+
+for(const [remote,localMode] of [['delete_list','all_purchased'],['all_purchased','delete_list'],
+  ['none_purchased','delete_list'],['delete_list','none_purchased']] as const){
+  test('SQL UI: oneoff '+remote+' then '+localMode,async({page})=>{
+    await fresh(page,'oneoff',async f=>{
+      const prior=await prepare(page,f,localMode,remote)
+      expect(remoteApply(f,prior!).state).toBe('done')
+      const before=archives(f)
+      const conflict=remote==='delete_list'&&localMode==='all_purchased'
+      expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:conflict?'conflict':'done'}}})
+      const w=await mount(page,f)
+      if(conflict){
+        await review(w)
+        await expect(w.getByRole('button',{name:'Молоко · Восстановить отдельную покупку',exact:true})).toHaveCount(0)
+        await choose(w,'Молоко · Принять текущее состояние')
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+      }else await finish(w)
+      const state=await assertReleased(page,f,false,0)
+      expect(archives(f)).toEqual(before)
+      expect(before).toHaveLength(remote==='all_purchased'?1:0)
+      expect(state.archive?.flatMap(a=>a.items).length??0).toBe(before.length)
+    })
+  })
+}
+
+for(const [kind,before] of [['permanent',true],['permanent',false],['oneoff',true]] as const){
+  test('SQL UI: '+kind+' completion, type change '+(before?'before':'after'),async({page})=>{
+    await fresh(page,kind,async f=>{
+      const next=kind==='permanent'?'oneoff':'permanent'
+      await prepare(page,f,'all_purchased')
+      if(before)changeType(f,next)
+      expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:kind==='oneoff'?'partial':'done'}}})
+      if(!before)changeType(f,next)
+      const archived=archives(f);expect(archived).toHaveLength(1)
+      const w=await mount(page,f)
+      if(kind==='oneoff'){
+        await review(w)
+        await expect(w.getByRole('button',{name:'Отменить операцию',exact:true})).toHaveCount(0)
+        await expect(w.getByRole('button',{name:/Молоко ·/})).toHaveCount(0)
+        await choose(w,'Исходный список · Сохранить')
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+      }else await finish(w)
+      const state=await assertReleased(page,f,true,0,next)
+      expect(state.archive?.flatMap(a=>a.items)).toEqual([expect.objectContaining({name:'Молоко',quantity:2,unit:'л'})])
+      expect(archives(f)).toEqual(archived)
+    })
+  })
+}
+
+for(const scope of ['source','target'] as const){
+  test('SQL UI: dependent merge against pending completion on '+scope,async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      const remote=await page.evaluate(async({f,key,nonce,scope})=>{
+        const r=window.recovery,db=r.createStorage(f.dbName)
+        try{
+          const source=f.origins[0],target=f.origins[1]
+          const expected=await db.readLocalListMerge(f.accountId,f.listId,f.targetId)
+          const merge=await r.makeSavedListIntent(source,key.operationId,'merge',{target,choices:{}})
+          // Completion-first barrier, then release the unsent operation.
+          const local=await r.makeSavedListIntent(source,nonce,'all_purchased')
+          const localKey={...key,operationId:nonce,kind:'completion' as const}
+          await db.queueAccountCompletion({...localKey,name:source.snapshot.name,mode:'all_purchased',createdAt:Date.now()},false,local)
+          let refused=false
+          try{await db.queueLocalListMerge(f.accountId,expected,new Map(),key.operationId,merge)}catch(error){refused=String(error).includes('Дождитесь завершения операции')}
+          if(!refused)throw new Error('Merge overtook completion')
+          if((await r.createListIntentWorker(db,r.makeRecoverySqlClient(),f.accountId,()=>true).cancel(localKey)).kind!=='cancelled')
+            throw new Error('Unsent cancellation failed')
+          await db.queueLocalListMerge(f.accountId,expected,new Map(),key.operationId,merge)
+          for(const origin of [source,target]){
+            const blocked=await r.makeSavedListIntent(origin,crypto.randomUUID(),'delete_list')
+            let rejected=false
+            try{await db.queueAccountCompletion({accountId:f.accountId,localListId:origin.listId,remoteListId:origin.listId,
+              operationId:blocked.identity.nonce,name:origin.snapshot.name,mode:'delete_list',createdAt:Date.now()},false,blocked)}
+            catch(error){rejected=String(error).includes('Объединение')}
+            if(!rejected)throw new Error('Deletion overtook merge')
+          }
+          const independent=(await db.readAccountItems(f.accountId)).find(i=>i.id===f.otherItem)!
+          await db.saveAccountItem(f.accountId,{...independent,purchased:true})
+          return await r.makeSavedListIntent(scope==='source'?source:target,crypto.randomUUID(),'all_purchased')
+        }finally{await db.close()}
+      },{f,key:mergeKey(f),nonce:uid(),scope})
+      const origin=scope==='source'?f.origins[0]:f.origins[1],item=origin.snapshot.items[0]
+      rpc(f.accountId,'apply_e4_item_change',{p_operation:uid(),p_list:origin.listId,p_action:'update',p_item:item.id,
+        p_name:item.name,p_purchased:item.purchased,p_expected_version:item.version,p_quantity:4,p_unit:'л'})
+      expect(remoteApply(f,remote).state).toBe('conflict')
+      expect(await advance(page,f,mergeKey(f))).toMatchObject({kind:'saved',state:{receipt:{state:'conflict',effects:0}}})
+      const w=await mount(page,f);await review(w)
+      await choose(w,'Исходный список · Пересмотреть объединение')
+      await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+      const state=await assertReleased(page,f,true,1)
+      expect(state.items.find(i=>i.id===f.targetItem)?.listId).toBe(f.targetId)
+      expect(state.items.find(i=>i.id===f.otherItem)?.purchased).toBe(true)
+      expect(archives(f)).toEqual([])
+      expect(rpc(f.accountId,'inspect_e4_list_receipt_v2',{p_marker:remote.identity.marker,p_operation:remote.identity.operationId,
+        p_nonce:remote.identity.nonce}).state).toBe('conflict')
+      expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${f.accountId}' AND deleted_at IS NULL;`)).toBe('3')
+    })
+  })
+}
+
+for(const cancelFirst of [true,false]){
+  test('SQL UI: same-name purchase and cancellation, cancel first '+cancelFirst,async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      const duplicate=uid(),operationId=uid()
+      await page.evaluate(async({f,operationId})=>{
+        const db=window.recovery.createStorage(f.dbName)
+        try{
+          const item=(await db.readAccountItems(f.accountId)).find(i=>i.id===f.itemId)!
+          await db.saveAccountEdit(f.accountId,{kind:'cloud-delete',operationId,itemId:item.id,localListId:f.listId,
+            remoteListId:f.listId,base:item,expectedVersion:1})
+          if((await db.readAccountItems(f.accountId)).some(i=>i.id===item.id))throw new Error('Local deletion not queued')
+        }finally{await db.close()}
+      },{f,operationId})
+      const cancel=()=>page.evaluate(async({f,operationId})=>{
+        const db=window.recovery.createStorage(f.dbName)
+        try{return await db.cancelUnsentAccountItemEdit(f.accountId,operationId,f.itemId)}finally{await db.close()}
+      },{f,operationId})
+      if(cancelFirst)expect(await cancel()).toBe('cancelled')
+      rpc(f.accountId,'apply_item_change',{p_operation:uid(),p_list:f.listId,p_action:'add',p_item:duplicate,
+        p_name:'Молоко',p_purchased:false,p_expected_version:null})
+      if(!cancelFirst)expect(await cancel()).toBe('cancelled')
+      await page.reload();await page.addScriptTag({content:f.script})
+      await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName),client=r.makeRecoverySqlClient()
+        const batch=await r.readSyncEventBatch(client,f.accountId,undefined,()=>true)
+        if(batch.kind!=='snapshot')throw new Error('Expected snapshot')
+        if(!await db.applyAccountFeed(f.accountId,undefined,batch.position,batch.changes,true,()=>true,batch))
+          throw new Error('Snapshot not applied')
+        localStorage.setItem('shopping-workspace:'+f.accountId+':list',f.listId)
+        r.mountNameConflictApp(db,client,f.accountId,f.origins.map(o=>({id:o.listId,name:o.snapshot.name,kind:o.snapshot.kind})))
+      },f)
+      const marker=page.getByRole('img',{name:'Совпадение названий товаров'})
+      await expect(marker).toBeVisible()
+      expect((await local(page,f)).items.filter(i=>i.listId===f.listId).map(i=>i.id).sort()).toEqual([f.itemId,duplicate].sort())
+      await page.getByRole('list',{name:'Совпадения названий'}).getByRole('button').click()
+      const dialog=page.getByRole('dialog',{name:'Совпадение названий'})
+      await dialog.getByRole('region',{name:/^Позиция/}).filter({hasText:'Не куплено'}).getByRole('button',{name:'Переименовать'}).click()
+      await dialog.getByLabel('Новое название').fill('Молоко отдельно')
+      await dialog.getByRole('button',{name:'Сохранить название'}).click()
+      await expect(marker).toHaveCount(0)
+      const state=await assertReleased(page,f,true,2)
+      expect(state.items.find(i=>i.id===duplicate)?.name).toBe('Молоко отдельно')
+      expect(state.items.find(i=>i.id===f.itemId)?.name).toBe('Молоко')
+      expect(sql(`SELECT name FROM public.shopping_items WHERE id='${duplicate}' AND deleted_at IS NULL;`)).toBe('Молоко отдельно')
+      expect(archives(f)).toEqual([])
+    })
+  })
+}

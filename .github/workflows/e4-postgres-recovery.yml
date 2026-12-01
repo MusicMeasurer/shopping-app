@@ -15,7 +15,7 @@ permissions:
 jobs:
   restore-baseline:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16
@@ -221,3 +221,22 @@ jobs:
 
       - name: Verify real v2 completion races and account cleanup
         run: python tests/recovery/test_e4_sync_apply_concurrency.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Install only WebKit for actual disposable SQL browser acceptance
+        run: npx playwright install --with-deps webkit
+      - run: npm run build
+      - name: Combined SYNC-UI client and authenticated SQL acceptance
+        env:
+          SYNC_UI_SQL: '1'
+        run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: sync-ui-disposable-sql-browser
+          path: test-results/
+          if-no-files-found: ignore
