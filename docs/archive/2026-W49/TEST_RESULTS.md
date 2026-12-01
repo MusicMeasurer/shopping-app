@@ -493,3 +493,12 @@ Read-only SQL от postgres в shoppingapp-migration-lab: последняя м�
 ## 01.12 · 4.3.4 — фактический переход на v2 и postflight
 
 [Полный протокол активации](SYNC_UI_43_CUTOVER.md#cutover-v2-activated-20261201). Exact кандидат 1f3e1578513deb503245288aaa55ec27541c8b30. Предконтроль: 15/15 тел, 4 assertions, 0 активных workflow в последних 25 запусках ветки, 0 других клиентских транзакций на SQL снимке. Выполнен exact 055_e4_activate_v2.sql. Отдельный read-only postflight: v2, 10/10 authenticated, 0 anon/service_role, 2/2 legacy replay ACL, 20 private RLS, 15/15 тел, GC disabled, 0 GC jobs, 2 штатных задания, 055 (20261201011454). Origin/intent/fence/late receipt по 0 до и после. 3 assertions прошли. HTTP gate и managed Hosted v2 ожидают ручного dispatch; скриншот пользователя подтвердил наличие меню, дан сигнал на запуск. Считать только активацию и postflight выполненными, не закрывать 4.3.4/5.1/ФТ-17 до их критериев. Legacy Hosted не запускать.
+
+
+<a name="hosted-v2-056-20261201"></a>
+
+## 01.12 · Hosted v2 46564971974 и forward recovery
+
+Exact 1f3e157, ручной workflow_dispatch, job 142361523339: инфраструктура и artifacts success, managed Vitest failed. HTTP phase/Auth A/B/anon and legacy gate, создание и origin capture пройдены; apply и scoped cleanup 403/42501 на COMMIT в deferred trigger ensure_execution_released. Дефект подтверждён postgres logs; ранний abort, остальные сценарии не проверены. Oneoff fixture eac3e687-ff2f-4861-879f-d1efeba90c06 active, 1 item, 0 intent/archive. Диагностический rollback RPC дал done/effects=2 внутри транзакции; readback подтвердил отсутствие committed domain/receipt effect. [Причина, evidence, границы](SYNC_UI_43_CUTOVER.md#cutover-hosted-056-20261201).
+
+Forward draft 056 candidate [174f4d4](https://github.com/MusicMeasurer/shopping-app/commit/174f4d4f1371a46a817fef471766a18b4f308f9d): [recovery 46565694984](https://github.com/MusicMeasurer/shopping-app/actions/runs/46565694984) и [CI 46565694927](https://github.com/MusicMeasurer/shopping-app/actions/runs/46565694927) in progress; [disposable 46565694931](https://github.com/MusicMeasurer/shopping-app/actions/runs/46565694931), [static 46565694988](https://github.com/MusicMeasurer/shopping-app/actions/runs/46565694988), [inventory 46565695030](https://github.com/MusicMeasurer/shopping-app/actions/runs/46565695030) success. Read-only preflight 056 на managed 055 passed, установка/новый Hosted v2 не выполнены. 4.3.4/5.1 открыты, legacy Hosted запрещён.
