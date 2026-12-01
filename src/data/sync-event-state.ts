@@ -16,6 +16,8 @@ export interface AccountSemanticState {
   pending?: RecoveryCandidate
   presented?: RecoveryCandidate
   own: { id: string; at: number }[]
+  /** Confirmed archive-priority outcomes awaiting the existing nonmodal toast. */
+  archivePriorityNotice?: { key: string; count: number }
 }
 export const newSemanticState = (accountId: string): AccountSemanticState => ({ accountId, activity: [], own: [] })
 const ownRetention = 8 * 24 * 60 * 60 * 1000

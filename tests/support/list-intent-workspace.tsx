@@ -1,3 +1,4 @@
+import { App } from '../../src/App'
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -32,4 +33,12 @@ export function mountListIntentWorkspace(storage:Storage,client:Pick<SupabaseCli
     }}/>
   }
   root.render(<Harness/>)
+}
+
+/** Actual application workspace in a controlled browser test, no live cloud. */
+export function mountArchivePriorityApp(storage:Storage,accountId:string,lists:{id:string;name:string;kind:'permanent'|'oneoff'}[]){
+  const container=document.createElement('div')
+  document.body.replaceChildren(container)
+  createRoot(container).render(<App storage={storage} accountId={accountId} accountCloudLists={lists}
+    cloudBoundLists={Object.fromEntries(lists.map(row=>[row.id,row.id]))}/>)
 }

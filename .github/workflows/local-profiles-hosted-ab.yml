@@ -2,7 +2,9 @@ name: Local profiles hosted A/B integration (disposable lab)
 
 on:
   push:
-    branches: [feature/local-profiles-foundation, feature/e4-accepted-reintegration]
+    # The integration branch uses managed v2 after the approved cutover.
+    # Its legacy suite must not run automatically on the shared lab.
+    branches: [feature/local-profiles-foundation]
     paths:
       - 'cloud/drafts/042_e4_account_deletion_mail_acl.sql'
       - 'tests/recovery/test_e4_account_deletion_mail_acl.sql'
@@ -33,6 +35,7 @@ concurrency:
 
 jobs:
   hosted-ab:
+    if: ${{ github.ref_name != 'feature/e4-accepted-reintegration' }}
     name: Real Auth A/B, RLS, RPC, offline queue and receipts
     runs-on: ubuntu-latest
     container: mcr.microsoft.com/playwright:v1.64.1-noble
@@ -91,6 +94,6 @@ jobs:
 
   cloud-browser:
     needs: hosted-ab
-    if: ${{ !cancelled() && github.ref_name == 'feature/e4-accepted-reintegration' }}
+    if: ${{ needs.hosted-ab.result == 'success' && github.ref_name == 'feature/e4-accepted-reintegration' }}
     uses: ./.github/workflows/e3-e4-cloud-browser.yml
     secrets: inherit

@@ -2368,8 +2368,18 @@ export function createStorage(name = 'shopping-app') {
         if(recordsReceipt&&transition.receipt.state!=='unknown'){
           // Both completion and merge use the derived server key in feed.
           const semantic=tx.objectStore('accountSyncEvents')
-          await semantic.put(rememberOwnOperation(await semantic.get(key.accountId)??newSemanticState(key.accountId),
-            next.saved.identity.operationId))
+          const before=await semantic.get(key.accountId)??newSemanticState(key.accountId)
+          const updated=rememberOwnOperation(before,next.saved.identity.operationId)
+          // Receipts are cumulative and archive proofs were verified above.
+          // Count only newly confirmed archive-priority rows, atomically with
+          // receipt persistence. Replays and inspection cannot reannounce them.
+          const priority=next.receipt?.objects.filter(r=>r.outcome==='archived'&&r.provenance==='archive_priority')??[]
+          const added=priority.filter(r=>!state.receipt?.objects.some(old=>old.item_id===r.item_id)).length
+          if(added)updated.archivePriorityNotice={
+            key:next.saved.identity.operationId+':'+priority.length,
+            count:(before.archivePriorityNotice?.count??0)+added,
+          }
+          await semantic.put(updated)
         }
         if(request)await requests.put({...request,v2:next})
         else if(mapping&&merge)await mappings.put({...mapping,pendingMerge:{...merge,v2:next}})
@@ -2548,6 +2558,18 @@ export function createStorage(name = 'shopping-app') {
       const state = deleted ? undefined : await tx.objectStore('accountSyncEvents').get(accountId)
       await tx.done
       return state
+    },
+    /** UI-only acknowledgement: never changes a receipt, archive or queue.
+     * An old timer must not consume a newer notice or a different account. */
+    async acknowledgeArchivePriorityNotice(accountId:string,expectedKey:string):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountSyncEvents'],'readwrite')
+      const states=tx.objectStore('accountSyncEvents')
+      const before=await tx.objectStore('accountDeletions').get(accountId)?undefined:await states.get(accountId)
+      if(!before||before.archivePriorityNotice?.key!==expectedKey){await tx.done;return false}
+      const {archivePriorityNotice:_notice,...rest}=before
+      await states.put(rest)
+      await tx.done
+      return true
     },
     async recordAccountSyncContext(accountId: string, localListId: string, itemId?: string): Promise<void> {
       const tx = (await database).transaction(['accountDeletions', 'accountSyncEvents', 'accountListMappings', 'accountDraftLists'], 'readwrite')

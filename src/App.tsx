@@ -13,7 +13,7 @@ import { SyncContextNotice } from './SyncContextNotice'
 import { ListMergeDialog } from './ListMergeDialog'
 import type { ListMergeActions } from './domain/list-merge'
 import { PurchaseHistory } from './PurchaseHistory'
-import { ListActionNotice, type ListActionMessage } from './ListActionNotice'
+import { ArchivePriorityNotice, ListActionNotice, type ListActionMessage } from './ListActionNotice'
 import { duplicatedItems, itemNameKey, type ItemNameDecision } from './domain/item-names'
 import { ItemNameConflictDialog } from './ItemNameConflictDialog'
 import type { ItemDeletionConflict } from './data/item-conflict'
@@ -806,6 +806,15 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     semanticRead.revision === refreshRevision && semanticRead.lists === semanticListSignature &&
     semanticRead.draftRevision === draftRevision && semanticRead.refresh === semanticRefresh)
   const semanticState = semanticEnabled && semanticRead?.accountId === accountId ? semanticRead?.state : undefined
+  const archivePriority=semanticState?.archivePriorityNotice
+  const archivePriorityKey=archivePriority?.key
+  const acknowledgePriority=useCallback(()=>{
+    if(!accountId||!archivePriorityKey)return
+    const lifetime=semanticLifetime.current
+    void storage.acknowledgeArchivePriorityNotice(accountId,archivePriorityKey).then(()=>{
+      if(semanticLifetime.current===lifetime)setSemanticRefresh(value=>value+1)
+    }).catch(()=>{/* Keep the durable notice for a later presentation. */})
+  },[accountId,archivePriorityKey,storage])
   const semanticPending = semanticState?.pending
   const semanticPresented = semanticState?.presented
   const semanticNotice = semanticPresented?.fate.notice
@@ -1683,7 +1692,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       </form>
     </WorkspaceDialog>}
     {cloudListError && !renaming && <p role="alert">{cloudListError}</p>}
-    {notice && <ListActionNotice key={notice.at} message={notice} />}
+    {archivePriority && accountId ? <ArchivePriorityNotice key={accountId+':'+archivePriority.key} count={archivePriority.count} onPresented={acknowledgePriority}/> :
+      notice && <ListActionNotice key={notice.at} message={notice} />}
     {completionError && <p role="alert" className="error">{completionError}</p>}
     {listError && !renaming && !draftRename && <p role="alert" className="error">{listError}</p>}
     {!showArchive && localCopy && queuedMerges.some(row => row.target.localListId === active) &&

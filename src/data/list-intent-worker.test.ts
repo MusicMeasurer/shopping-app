@@ -708,3 +708,69 @@ it('compares a claimed legacy completion after reload without adopting even a ma
     expect(await worker.reviewLegacy(key)).toBeUndefined()
   } finally { await reopened.close() }
 })
+
+
+it('records confirmed archive priority once, keeps the notice after restart and settles without a user decision',async()=>{
+  const {db,name,key,saved,item,envelope}=await fixture('none_purchased')
+  const account=key.accountId,list=key.remoteListId,archiveId=crypto.randomUUID(),priorOperation=crypto.randomUUID(),
+    completedAt=new Date().toISOString()
+  const metadata={id:list,ownerId:account,name:'Groceries',kind:'permanent' as const,position:0,revision:2}
+  const base={name:item.name,purchased:true,quantity:null,unit:null,version:1}
+  await db.applyAccountFeed(account,undefined,'10',[
+    {entity:'list',listId:list,metadata},
+    {entity:'item',listId:list,itemId:item.id,item:{...item,listId:list,version:1,createdAt:new Date(item.createdAt).toISOString()}},
+  ],true,()=>true,{kind:'snapshot',accountId:account,position:'10',changes:[]})
+  const result={...envelope('done',1),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'archived',provenance:'archive_priority',base_snapshot:base,
+    final_snapshot:{...base,version:2,deleted:true},archive_id:archiveId,archive_ordinal:0,
+    destination_list_id:null,destination_item_id:null}],lists:[{list_id:list,base_revision:2,final_revision:3,
+      outcome:'preserved',provenance:'applied',target_list_id:null,final_snapshot:{available:true,deleted:false,
+        revision:3,name:'Groceries',kind:'permanent',items:{}}}]}
+  let validProof=false
+  const from=(table:string)=>{
+    const data=table==='e4_archive_completions'?[{id:archiveId,owner_id:account,source_list_id:list,
+      source_list_name:'Groceries',operation_id:priorOperation,completed_at:completedAt}]:
+      [{completion_id:archiveId,source_item_id:item.id,name:item.name,ordinal:0,quantity:null,unit:null}]
+    const query={select:()=>query,eq:()=>query,in:()=>query,order:()=>query,range:async()=>({data:validProof?data:[],error:null})}
+    return query
+  }
+  const rpc=vi.fn(async(method:string)=>{
+    if(method==='apply_e4_list_intent_v2'||method==='inspect_e4_list_receipt_v2')return {data:result,error:null}
+    if(method==='pull_e4_account_changes_v2')return {data:{head:'12',through:'12',events:[
+      {event_position:'11',entity:'item',list_id:list,entity_id:item.id,deleted:true,snapshot:null,
+        semantics:{operation_id:saved.identity.operationId,event_reason:'archived',source_name:item.name,archive_id:archiveId}},
+      {event_position:'12',entity:'list',list_id:list,entity_id:list,deleted:false,
+        snapshot:{id:list,owner_id:account,name:'Groceries',kind:'permanent',position:0,revision:3}},
+    ]},error:null}
+    throw new Error('Unexpected request '+method)
+  })
+  const worker=createListIntentWorker(db,{rpc,from} as never,account,()=>true)
+  await expect(worker.advance(key)).rejects.toThrow('Архивная квитанция не подтверждена')
+  expect((await db.readAccountSemanticState(account))?.archivePriorityNotice).toBeUndefined()
+  expect(await db.hasAccountSyncWork(account)).toBe(true)
+  validProof=true
+  expect(await worker.advance(key)).toMatchObject({kind:'saved',state:{receipt:{state:'done'}}})
+  const pending=(await db.readAccountSemanticState(account))?.archivePriorityNotice
+  expect(pending).toEqual({key:saved.identity.operationId+':1',count:1})
+  const history=await db.readAccountArchive(account)
+  expect(history).toMatchObject([{id:archiveId,operationId:priorOperation,items:[{name:item.name,ordinal:0}]}])
+  await db.close()
+  const reopened=createStorage(name)
+  const again=createListIntentWorker(reopened,{rpc,from} as never,account,()=>true)
+  expect((await reopened.readAccountSemanticState(account))?.archivePriorityNotice).toEqual(pending)
+  await again.advance(key)
+  expect(await again.reconcile(key)).toBe(true)
+  expect(await reopened.hasAccountSyncWork(account)).toBe(false)
+  expect(await reopened.readAccountItems(account)).toEqual([])
+  expect(await reopened.readAccountArchive(account)).toEqual(history)
+  expect((await reopened.readAccountSemanticState(account))?.archivePriorityNotice).toEqual(pending)
+  expect(await reopened.acknowledgeArchivePriorityNotice(crypto.randomUUID(),pending!.key)).toBe(false)
+  expect(await reopened.acknowledgeArchivePriorityNotice(account,'stale')).toBe(false)
+  expect(await reopened.acknowledgeArchivePriorityNotice(account,pending!.key)).toBe(true)
+  expect(await reopened.acknowledgeArchivePriorityNotice(account,pending!.key)).toBe(false)
+  expect(await again.reconcile(key)).toBe(false)
+  expect((await reopened.readAccountSemanticState(account))?.archivePriorityNotice).toBeUndefined()
+  expect(rpc.mock.calls.map(([method])=>method)).toEqual([
+    'apply_e4_list_intent_v2','inspect_e4_list_receipt_v2','pull_e4_account_changes_v2'])
+  await reopened.close()
+})

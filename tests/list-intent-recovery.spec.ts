@@ -5,7 +5,7 @@ import { build } from 'vite'
 import type { flushAccountBatch } from '../src/data/account-batch'
 import type { createStorage } from '../src/data/storage'
 import type { createListIntentWorker } from '../src/data/list-intent-worker'
-import type { mountListIntentWorkspace } from './support/list-intent-workspace'
+import type { mountListIntentWorkspace, mountArchivePriorityApp } from './support/list-intent-workspace'
 import type { makeSavedListIntent, captureListOrigin } from '../src/data/list-intent-origin'
 
 declare global {
@@ -17,6 +17,7 @@ declare global {
       makeSavedListIntent: typeof makeSavedListIntent
       captureListOrigin: typeof captureListOrigin
       mountListIntentWorkspace: typeof mountListIntentWorkspace
+      mountArchivePriorityApp: typeof mountArchivePriorityApp
     }
     recoveryRpc(method:string,args:Record<string,unknown>):Promise<{data:unknown;error:null|string}>
   }
@@ -24,15 +25,15 @@ declare global {
 
 async function buildRecoveryHarness(){
   const bundle=await build({
-    configFile:false,logLevel:'error',esbuild:{jsx:'automatic'},define:{'process.env.NODE_ENV':'"production"'},
+    configFile:false,logLevel:'error',esbuild:{jsx:'automatic'},define:{'process.env.NODE_ENV':'"production"','import.meta.env.VITE_SYNC_EVENTS':'"true"'},
     plugins:[{name:'list-intent-recovery-test',resolveId(id){if(id==='recovery-test'||id.endsWith('/recovery-test'))return '\0recovery-test'},
       load(id){if(id==='\0recovery-test')return `
         import {createStorage} from '/src/data/storage'
         import {flushAccountBatch} from '/src/data/account-batch'
         import {createListIntentWorker} from '/src/data/list-intent-worker'
         import {makeSavedListIntent,captureListOrigin} from '/src/data/list-intent-origin'
-        import {mountListIntentWorkspace} from '/tests/support/list-intent-workspace'
-        window.recovery={createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,mountListIntentWorkspace}
+        import {mountListIntentWorkspace,mountArchivePriorityApp} from '/tests/support/list-intent-workspace'
+        window.recovery={createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,mountListIntentWorkspace,mountArchivePriorityApp}
       `}}],
     build:{write:false,lib:{entry:'recovery-test',name:'RecoveryTest',formats:['iife']}},
   })
@@ -269,4 +270,55 @@ test('legacy completion review leaves a prepared operation locked when its list 
     finally{await db.close()}
   },{dbName,accountId})
   expect(durable).toMatchObject({pending:[{operationId,expectedRevision:1}],items:[{id:itemId,name:'Молоко'}]})
+})
+
+
+test('confirmed archive priority is informational, survives reload and does not block independent purchases in WebKit',async({page})=>{
+  const accountId=randomUUID(),listId=randomUUID(),foreign=randomUUID(),dbName='archive-priority-'+randomUUID()
+  const noticeKey=randomUUID()+':1'
+  const script=await buildRecoveryHarness()
+  await page.goto('/shopping-app/')
+  await page.addScriptTag({content:script})
+  await page.evaluate(async({accountId,listId,foreign,dbName,noticeKey})=>{
+    const db=window.recovery.createStorage(dbName)
+    await db.bindAccountList(accountId,listId,listId)
+    await db.cacheAccountListMetadata(accountId,[{id:listId,ownerId:accountId,name:'Independent',kind:'permanent',position:0,revision:1}])
+    await db.saveAccountItem(accountId,{id:crypto.randomUUID(),listId,name:'Independent purchase',purchased:false,createdAt:Date.now()})
+    await db.close()
+    // Presentation boundary: the worker/storage test verifies how this
+    // account-scoped notice is created from authenticated archive proof.
+    const request=indexedDB.open(dbName)
+    const raw=await new Promise<IDBDatabase>((resolve,reject)=>{
+      request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)
+    })
+    await new Promise<void>((resolve,reject)=>{
+      const tx=raw.transaction('accountSyncEvents','readwrite')
+      tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error)
+      const store=tx.objectStore('accountSyncEvents')
+      store.put({accountId,activity:[],own:[],archivePriorityNotice:{key:noticeKey,count:1}})
+      store.put({accountId:foreign,activity:[],own:[],archivePriorityNotice:{key:'foreign:1',count:99}})
+    })
+    raw.close()
+  },{accountId,listId,foreign,dbName,noticeKey})
+  // Restart before first presentation, with real IndexedDB preserved.
+  await page.reload()
+  await page.addScriptTag({content:script})
+  await page.evaluate(({accountId,listId,dbName})=>{
+    window.recovery.mountArchivePriorityApp(window.recovery.createStorage(dbName),accountId,[{id:listId,name:'Independent',kind:'permanent'}])
+  },{accountId,listId,dbName})
+  const notice=page.locator('.list-action-notice').filter({hasText:'Подтверждённый архив сохранён.'})
+  await expect(notice).toBeVisible()
+  await expect(notice).toContainText('(1)')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('checkbox',{name:'Independent purchase',exact:true})).toBeEnabled()
+  await expect(notice).toHaveCount(0,{timeout:10000})
+  const persisted=await page.evaluate(async({accountId,foreign,dbName})=>{
+    const db=window.recovery.createStorage(dbName)
+    try{
+      return {local:(await db.readAccountSemanticState(accountId))?.archivePriorityNotice,
+        foreign:(await db.readAccountSemanticState(foreign))?.archivePriorityNotice}
+    }finally{await db.close()}
+  },{accountId,foreign,dbName})
+  expect(persisted.local).toBeUndefined()
+  expect(persisted.foreign).toEqual({key:'foreign:1',count:99})
 })
