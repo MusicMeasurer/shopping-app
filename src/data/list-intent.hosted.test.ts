@@ -162,6 +162,84 @@ describe.skipIf(env.E4_V2_HOSTED !== 'true')('managed v2 recovery', () => {
       const added=await a.rpc('add_e4_late_purchase_v2',{...order,p_operation:id(),p_item:id(),p_quantity:3})
       expect(added.error).toBeNull()
       expect(added.data).toMatchObject({outcome:'added'})
+
+      // Targeted managed HTTP smoke for the reviewed 057–060 contracts.
+      // All created lists use this run's unique label and the existing scoped cleanup.
+      async function rpc(method:string,args:Record<string,unknown>){
+        const result=await a.rpc(method,args)
+        if(result.error)throw new Error(method+': '+result.error.code+' '+result.error.message)
+        return result.data
+      }
+      const label=`v2 CI ${run} properties`
+      const createArgs={p_operation:id(),p_name:label,p_kind:'permanent',p_symbol:'🍎'}
+      const properties=await rpc('create_e4_list_symbol_v2',createArgs)
+      const listId=properties.list_id as string
+      fixtures.add(listId)
+      expect(properties).toMatchObject({symbol:'🍎',revision:0})
+      expect(await rpc('create_e4_list_symbol_v2',createArgs)).toEqual(properties)
+      const symbolArgs={p_operation:id(),p_list:listId,p_expected_revision:0,p_symbol:'🎁'}
+      const symbol=await rpc('apply_e4_list_symbol_v2',symbolArgs)
+      expect(symbol).toMatchObject({symbol:'🎁',revision:1})
+      expect(await rpc('apply_e4_list_symbol_v2',symbolArgs)).toEqual(symbol)
+      expect((await b.rpc('apply_e4_list_symbol_v2',{...symbolArgs,p_operation:id(),p_expected_revision:1})).error).toBeTruthy()
+      expect((await anon.rpc('apply_e4_list_symbol_v2',symbolArgs)).error).toBeTruthy()
+      const sortArgs={p_operation:id(),p_list:listId,p_sort_mode:'quantity-desc'}
+      const sorted=await rpc('apply_e4_list_sort_v2',sortArgs)
+      expect(sorted).toMatchObject({sort_mode:'quantity-desc',sort_revision:1})
+      expect(await rpc('apply_e4_list_sort_v2',sortArgs)).toEqual(sorted)
+      expect((await b.rpc('apply_e4_list_sort_v2',{...sortArgs,p_operation:id()})).error).toBeTruthy()
+      const equal=await rpc('create_e4_list_equivalent_v2',{...createArgs,p_operation:id(),p_symbol:'🎁'})
+      expect(equal).toMatchObject({outcome:'equivalent',list_id:listId})
+      const conflictArgs={...createArgs,p_operation:id(),p_kind:'oneoff'}
+      const collision=await rpc('create_e4_list_equivalent_v2',conflictArgs)
+      expect(collision).toMatchObject({outcome:'conflict',list_id:listId})
+      const observed=await rpc('inspect_e4_list_creation_conflict_v2',{p_operation:conflictArgs.p_operation})
+      expect(observed.candidate).toEqual(collision.candidate)
+      expect((await b.rpc('inspect_e4_list_creation_conflict_v2',{p_operation:conflictArgs.p_operation})).error).toBeTruthy()
+      const resolveArgs={p_operation:id(),p_conflict:conflictArgs.p_operation,p_expected:observed.candidate,
+        p_choice:'keep_existing',p_new_name:null}
+      const adopted=await rpc('resolve_e4_list_creation_conflict_v2',resolveArgs)
+      expect(adopted).toMatchObject({outcome:'adopted',list_id:listId,symbol:'🎁'})
+      expect(await rpc('resolve_e4_list_creation_conflict_v2',resolveArgs)).toEqual(adopted)
+      const preserved=await a.from('shopping_lists').select('kind,symbol,revision,sort_mode,sort_revision').eq('id',listId).single()
+      expect(preserved.error).toBeNull()
+      expect(preserved.data).toMatchObject({kind:'permanent',symbol:'🎁',revision:1,sort_mode:'quantity-desc',sort_revision:1})
+      // Saved restoration uses a different, uniquely owned source. No archive
+      // or purchase is created by the empty-list restoration itself.
+      const restoreSource=await rpc('create_e4_list_equivalent_v2',{...createArgs,p_operation:id(),p_name:`v2 CI ${run} restore`})
+      fixtures.add(restoreSource.list_id)
+      expect(restoreSource.outcome).toBe('created')
+      await item(restoreSource.list_id,'Restore milk')
+      const savedOrigin=await origin(restoreSource.list_id)
+      expect(savedOrigin.snapshot.symbol).toBe('🍎')
+      const removeSource=await makeSavedListIntent(savedOrigin,id(),'delete_list')
+      expect((await transport.apply(removeSource)).state).toBe('done')
+      const restoreIntent=await makeSavedListIntent(savedOrigin,id(),'all_purchased')
+      const pendingRestore=await transport.apply(restoreIntent)
+      if(pendingRestore.state==='unknown')throw new Error('Missing restore conflict')
+      const itemIssue=pendingRestore.conflicts.find(row=>row.subject_kind==='item')
+      if(typeof itemIssue?.conflict_id!=='string'||typeof itemIssue.revision!=='number')throw new Error('Missing restore item conflict')
+      const reviewed=await transport.resolve(restoreIntent,{conflictId:itemIssue.conflict_id,revision:itemIssue.revision,
+        nonce:id(),choice:'accept_current',details:{}})
+      if(reviewed.state==='unknown')throw new Error('Missing restore review')
+      const listIssue=reviewed.conflicts.find(row=>row.subject_kind==='list')
+      if(typeof listIssue?.conflict_id!=='string'||typeof listIssue.revision!=='number')throw new Error('Missing restore list conflict')
+      const restoreDecision={conflictId:listIssue.conflict_id,revision:listIssue.revision,nonce:id(),
+        choice:'restore_list',details:{restore_version:1,action:'start'}}
+      const recovered=await transport.resolve(restoreIntent,restoreDecision)
+      if(recovered.state==='unknown')throw new Error('Missing restore receipt')
+      const restoredList=recovered.decisions.find(row=>row.choice==='restore_list')
+      if(typeof restoredList?.new_list_id!=='string')throw new Error('Missing restored fixture id')
+      fixtures.add(restoredList.new_list_id)
+      expect(recovered.state).toBe('done')
+      expect(await transport.resolve(restoreIntent,restoreDecision)).toEqual(recovered)
+      const restoredRow=await a.from('shopping_lists').select('name,symbol,kind').eq('id',restoredList.new_list_id).single()
+      expect(restoredRow.error).toBeNull()
+      expect(restoredRow.data).toMatchObject({name:`v2 CI ${run} restore`,symbol:'🍎',kind:'permanent'})
+      const restoredItems=await a.from('shopping_items').select('id').eq('list_id',restoredList.new_list_id).is('deleted_at',null)
+      expect(restoredItems.error).toBeNull()
+      expect(restoredItems.data).toEqual([])
+      console.log('057–060 managed HTTP smoke: symbol/sort, equivalence/conflict, saved restore and replay verified')
     }finally{
       const cleanup=await Promise.allSettled([...fixtures].map(async listId=>{
         const list=await a.from('shopping_lists').select('id,deleted_at').eq('id',listId).maybeSingle()
