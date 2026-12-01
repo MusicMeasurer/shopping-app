@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 from test_e4_cloud_list_symbol import run_as, expect_failure
@@ -128,6 +129,68 @@ def main():
             assert sql(f"SELECT jsonb_agg(to_jsonb(i)) FROM public.shopping_items i WHERE list_id='{target}';") == before_items
         assert sql(f"SELECT to_jsonb(l) FROM public.shopping_lists l WHERE id='{source}';") == before
         assert sql(f"SELECT count(*) FROM shoppingapp_sync.list_restore_observation WHERE owner_id='{owner}' AND operation_id='{op}';") == "0"
+    # A formerly conflicting candidate may disappear, be replaced, or become
+    # equivalent. The previous revision never regains authority.
+    for mode in ("absent", "became_equal", "replaced"):
+        f = fixture(owner, "Review " + mode)
+        source, marker, op, nonce, pending = f
+        c = pending["conflicts"][0]
+        target = create(owner, "Review " + mode, "oneoff", "🎁")
+        first = {"restore_version": 1, "action": "start"}
+        start = resolve(owner, f, c, first)
+        review = start["conflicts"][0]
+        candidate = review["restore_review"]["candidate"]
+        stale = {"restore_version": 1, "action": "apply_incoming", "expected": candidate}
+        stale_nonce = str(uuid4())
+        if mode == "became_equal":
+            run_as(owner, f"SELECT public.apply_e4_list_metadata('{uuid4()}','{target}',0,null,'permanent');")
+            run_as(owner, f"SELECT public.apply_e4_list_symbol_v2('{uuid4()}','{target}',1,'🍎');")
+        else:
+            run_as(owner, f"SELECT public.apply_e4_list_metadata('{uuid4()}','{target}',0,'Renamed {mode}');")
+            if mode == "replaced":
+                target = create(owner, "Review " + mode, "oneoff", "🧹")
+        changed = resolve(owner, f, review, stale, stale_nonce)
+        next_review = changed["conflicts"][0]
+        actual = next_review["restore_review"]["candidate"]
+        assert next_review["revision"] > review["revision"]
+        assert next_review["restore_review"]["reason"] == "changed"
+        assert resolve(owner, f, review, stale, stale_nonce) == changed
+        if mode == "absent":
+            assert actual is None
+            action = "create"
+        elif mode == "became_equal":
+            assert actual["id"] == target and actual["symbol"] == "🍎"
+            action = "adopt_equivalent"
+        else:
+            assert actual["id"] == target and actual["id"] != candidate["id"]
+            action = "keep_existing"
+        final = resolve(owner, f, next_review, {"restore_version": 1, "action": action, "expected": actual})
+        assert final["state"] == "done"
+        d = next(d for d in final["decisions"] if d["choice"] == "restore_list")
+        assert ("new_list_id" if mode == "absent" else "equivalent_list_id") in d["result"]
+
+    # Real concurrent independent create and saved-intent restoration: exactly
+    # one physical list, whichever transaction gets the account fence first.
+    f = fixture(owner, "Concurrent recovery")
+    c = f[-1]["conflicts"][0]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(resolve, owner, f, c, {"restore_version": 1, "action": "start"})
+        b = pool.submit(create, owner, "Concurrent recovery")
+        recovered, created = a.result(), b.result()
+    assert recovered["state"] == "done"
+    d = next(d for d in recovered["decisions"] if d["choice"] == "restore_list")
+    assert d["result"].get("equivalent_list_id", d["result"].get("new_list_id")) == created
+    assert sql(f"SELECT count(*) FROM public.shopping_lists WHERE owner_id='{owner}' AND name='Concurrent recovery' AND deleted_at IS NULL;") == "1"
+
+    f = fixture(owner, "Legacy guard")
+    source, marker, op, nonce, pending = f
+    c = pending["conflicts"][0]
+    target = create(owner, "Legacy guard", "oneoff", "🎁")
+    review = resolve(owner, f, c, {"restore_version": 1, "action": "start"})["conflicts"][0]
+    cid, revision = review["conflict_id"], review["revision"]
+    expect_failure(owner, f"SELECT public.resolve_e4_list_conflict_v2('{marker}','{op}','{nonce}','{cid}',{revision},'{uuid4()}','restore_list','{{}}');", "Versioned list restoration required")
+    expect_failure(foreign, f"SELECT public.resolve_e4_list_restore_v2('{marker}','{op}','{nonce}','{cid}',{revision},'{uuid4()}','restore_list','{{\"restore_version\":1,\"action\":\"start\"}}');", "Invalid operation")
+    assert sql(f"SELECT count(*) FROM shoppingapp_sync.list_result WHERE owner_id='{owner}' AND operation_id='{op}';") == "0"
     assert sql("SELECT enabled FROM shoppingapp_sync.evidence_gc_control;") == "f"
     for actor in (owner, foreign):
         sql(f"INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('{actor}'); SELECT shoppingapp_deletion.finish_one();")

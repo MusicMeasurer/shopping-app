@@ -825,3 +825,68 @@ it('060 reconciles an equivalent list without consuming the reserved ID or the i
     expect(await db.readAccountArchive(account)).toBeNull()
   }finally{await db.close()}
 })
+
+
+it('060 presents a reviewed candidate, proposes a free name and sends the exact editable choice via the durable worker',async()=>{
+  for(const flag of ['VITE_CLOUD_LIST_EQUIVALENCE','VITE_LIST_INTENTS_V2','VITE_CLOUD_LIST_SYMBOLS','VITE_CLOUD_LIST_SORT','VITE_SYNC_EVENTS'])
+    vi.stubEnv(flag,'true')
+  const {db,key,saved,item,envelope}=await fixture()
+  const account=key.accountId,list=key.remoteListId,target=crypto.randomUUID(),occupied=crypto.randomUUID()
+  const cid=crypto.randomUUID(),candidate={id:target,name:'Groceries',kind:'oneoff',symbol:'🎁',revision:4}
+  const incoming={name:'Groceries',kind:'permanent',symbol:'🛒'}
+  const source={available:true,deleted:true,revision:3,name:'Groceries',kind:'permanent',items:{}}
+  const conflict={conflict_id:cid,list_id:list,subject_kind:'list',subject_id:list,revision:1,
+    observed:{[list]:source},choices:['accept_current','restore_list']}
+  const initial={...envelope('partial',1),conflicts:[conflict]}
+  const reviewed={...initial,conflicts:[{...conflict,revision:2,restore_review:{incoming,candidate,reason:'conflict'}}]}
+  const newList=crypto.randomUUID(),newName='Groceries cottage'
+  const details={restore_version:1,action:'separate',expected:candidate,new_name:newName}
+  const base={name:item.name,purchased:true,version:1,quantity:null,unit:null}
+  const final={...envelope('done',3),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'reconciled',provenance:'resolved',base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}],
+    lists:[{list_id:list,base_revision:2,final_revision:3,outcome:'reconciled',provenance:'resolved',target_list_id:null,final_snapshot:source}],
+    decisions:[{decision_id:crypto.randomUUID(),conflict_id:cid,conflict_revision:2,choice:'restore_list',details,
+      new_list_id:newList,new_item_id:null,result:{choice:'restore_list',subject_id:list,incoming,
+        new_list_id:newList,restored_snapshot:{id:newList,name:newName,kind:'permanent',symbol:'🛒',revision:0}}}]}
+  let serverReceipt:unknown=initial
+  const rpc=vi.fn(async(method:string,args:Record<string,unknown>)=>{
+    if(method==='apply_e4_list_intent_v2'||method==='inspect_e4_list_receipt_v2')return {data:serverReceipt,error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'deleted',list_id:list,item_id:null,expired:false,
+      revision:3,evidence_operation_id:crypto.randomUUID()},error:null}
+    if(method==='resolve_e4_list_restore_v2'){
+      const d=args.p_details as Record<string,unknown>
+      if(d.action==='start'){serverReceipt=reviewed;return {data:reviewed,error:null}}
+      expect(d).toEqual(details)
+      expect((await db.readAccountCompletionRequests(account))[0].v2?.command?.decision?.details).toEqual(details)
+      serverReceipt=final;return {data:final,error:null}
+    }
+    if(method==='snapshot_e4_account_changes')return {data:{position:'9',lists:[
+      {id:target,owner_id:account,name:candidate.name,kind:candidate.kind,symbol:candidate.symbol,position:0,revision:4},
+      {id:occupied,owner_id:account,name:'Groceries (2)',kind:'permanent',symbol:'🛒',position:1,revision:0},
+      ...(serverReceipt===final?[{id:newList,owner_id:account,name:newName,kind:'permanent',symbol:'🛒',position:2,revision:0}]:[])
+    ],items:[]},error:null}
+    throw new Error('Unexpected RPC '+method)
+  })
+  try{
+    const {createListIntentIntegration}=await import('./list-intent-integration')
+    const {projectIntentReview}=await import('../list-intent-workspace')
+    const integration=createListIntentIntegration(db,{rpc} as never,account,()=>true,()=>{})
+    const getWork=async()=>(await db.readListSyncWork(account)).find(row=>row.id===key.operationId)!
+    const initialWork=await getWork()
+    await integration.process(key,initialWork.listIds)
+    const work=await getWork()
+    const row={id:key.operationId,listIds:work.listIds,state:'conflict' as const,counted:true,title:'Завершение списка',description:''}
+    let view=await integration.actions.run(work.listIntent!,work.listIds,'intent-review')
+    expect(projectIntentReview(row,work.listIntent!,view,true).actions?.map(a=>a.id)).toContain('intent-restore:'+cid+':1:start')
+    view=await integration.actions.run(work.listIntent!,work.listIds,'intent-restore:'+cid+':1:start',view)
+    const next=await getWork(),actions=projectIntentReview(row,next.listIntent!,view,true).actions!
+    const prefix='intent-restore:'+cid+':2:'
+    expect(actions.map(a=>a.id)).toEqual(expect.arrayContaining([prefix+'keep_existing',prefix+'apply_incoming',prefix+'separate']))
+    expect(actions.find(a=>a.id===prefix+'separate')?.nameInput?.initial).toBe('Groceries (3)')
+    await expect(integration.actions.run(next.listIntent!,next.listIds,'intent-restore:'+cid+':1:start',view)).rejects.toThrow()
+    expect(await integration.actions.run(next.listIntent!,next.listIds,prefix+'separate',view,newName)).toBeUndefined()
+    expect(await db.readAccountCompletionRequests(account)).toEqual([])
+    expect(await db.readAccountFeedLists(account)).toEqual(expect.arrayContaining([expect.objectContaining({id:newList,name:newName})]))
+  }finally{await db.close();vi.unstubAllEnvs()}
+})
