@@ -869,3 +869,33 @@ Exact c17f38d: [Recovery 46730423238 attempt 2](https://github.com/MusicMeasurer
 Exact [641bae3](https://github.com/MusicMeasurer/shopping-app/commit/641bae30ed5b2dc0688c5a9732938e35d0fc58aa), [CI 46736297817](https://github.com/MusicMeasurer/shopping-app/actions/runs/46736297817): completed/success, jobs 142960977171 (48 WebKit), 142960977808 (22 WebKit), 142960977908 (589 unit passed / 5 skipped; 79 files passed / 3 skipped; build). [Recovery 46736297644](https://github.com/MusicMeasurer/shopping-app/actions/runs/46736297644), job 142960976944 completed/success: 61–62 success, 63 21 passed (1.1m), 64–67 success, 68 5 passed (20.7s; 20:23:49 UTC). В т.ч. separate с реальной batch RPC/COMMIT, keep/apply, сохранённый restore и symbol/sort/equivalent draft. Проверен точный SHA, весь job и целевые логи. Не было локального прогона, managed HTTP и физической проверки.
 
 [Матрица, границы и переход к Д](DEVELOPMENT-02.md#feature-on-g-accepted-20261202).
+
+
+<a name="managed-d-installed-20261202"></a>
+### 02.12 · 5.1-Д — итоговые проверки exact 435b3d9 и postflight managed lab
+
+Exact [435b3d9](https://github.com/MusicMeasurer/shopping-app/commit/435b3d9c49be9e6022630ecd43e027e7039484d4): [CI 46738424774](https://github.com/MusicMeasurer/shopping-app/actions/runs/46738424774) completed/success, jobs 142968581346 (22 WebKit), 142968581765 (589 unit passed / 5 skipped; 79 files passed / 3 skipped; build), 142968581903 (48 WebKit). [Recovery 46738424821](https://github.com/MusicMeasurer/shopping-app/actions/runs/46738424821), job 142968581330 completed/success; 61–62 success, 63 21 passed (1.5m), 64 `057_SYMBOL_SERVER`, 65 `058_SORT_SERVER`, 66 `059_LIST_EQUIVALENCE`, 67 `060_SAVED_LIST_RESTORE` success; 68 5 passed (28.8s, 20:35:15 UTC). Локальный прогон не выполнен.
+
+Предконтроль непосредственно перед установкой: HEAD exact, последние 25 runs ветки без активных заданий, project gmrqeubhotjpmtwokfeq ACTIVE_HEALTHY (PostgreSQL 17.11), 056/20261201031028, v2, GC false, 0 GC jobs, 0 execution contexts, 0 других клиентских транзакций на снимке, 0 новых колонок/RPC; assert_gc_operator(), assert_v2_catalog(true), assert_gc_collector() success; lists_updated enabled, 056 corrected security definer true, direct UPDATE authenticated false. Workflow_dispatch Hosted в main и рабочей ветке одинаковый blob 9231614437629964f777f563fe8fcc52e50d4eab. Разрешение пользователя 01.12 20:27:26 UTC (02.12 Владивосток) ранее зафиксировано.
+
+Применены четыре exact SQL-файла отдельными последовательными транзакциями, без редактирования проверенного SQL, только migration-lab; после каждой — history и readback:
+
+| Миграция | Версия Supabase UTC | Blob | Контроль |
+|---|---|---|---|
+| 057 | 20261201203703 | f7a05475d81716eaa789f3c7cd6fc3b8f985c05d | 2 RPC ACL, wrong_symbols=0, timestamp trigger enabled, base digest совпал |
+| 058 | 20261201203725 | c7311eadd2e77134f7b481f8c33db1ce9f4ac6f3 | sort RPC, wrong_initial_sort=0, base digest совпал |
+| 059 | 20261201203746 | 2005751eb39a1cb6dcbe49676b5d6b4dbe810be5 | 3 RPC ACL, receipt RLS=true, direct SELECT=false, base digest совпал |
+| 060 | 20261201203803 | 216411ec92039d520dad985db907c8855d269287 | итоговый postflight success |
+
+Итог: phase v2, GC false, 0 GC jobs, 0 execution contexts, все три operator/catalog/collector assertions success; 7/7 новых RPC authenticated only (без anon/service_role), 2/2 private tables RLS, unexpected private ACL=0; wrong_symbols=0, wrong_initial_sort=0, lists_updated enabled. Сопоставлены read-only aggregate fingerprints до/после (старые поля списков, исключая новые symbol/sort_mode/sort_revision):
+
+| Данные | Количество до=после | MD5 агрегата до=после |
+|---|---:|---|
+| Все списки | 4701 (281 активный) | 0fa26b2f3266723873dfaa16d2b187f2 |
+| Покупки | 5999 | cebe6c1ada49cb7e15479d8575433e83 |
+| Завершения архива | 1184 | 31d056cb54293580553d264a6a2ff46f |
+| Покупки архива | 1341 | 394fa63cc4097b8373e2233fc52fdfa4 |
+
+Совпадение агрегатов подтверждает отсутствие обнаруженных изменений прежних полей и записей в этих таблицах между снимками; не является полным backup или проверкой очередей всех устройств. Локальные очереди, production, опубликованная PWA 49242d5/IDB21 и GC не изменялись. Новая сборка v25 не опубликована.
+
+[Протокол и следующий шаг](DEVELOPMENT-02.md#managed-d-installed-20261202). Hosted не запускался; 5.1 не закрыта.
