@@ -1,0 +1,136 @@
+name: SYNC-UI isolated paired benchmark
+on:
+  push:
+    branches: [experiment/sync-ui-bench-20261201]
+    paths:
+      - '.github/workflows/sync-ui-paired-benchmark.yml'
+      - 'tests/benchmarks/**'
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only-benchmark
+          POSTGRES_DB: shoppingapp_benchmark_legacy
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d shoppingapp_benchmark_legacy"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: ci-only-benchmark
+      PGDATABASE: shoppingapp_benchmark_legacy
+      SYNC_UI_BENCH: '1'
+      BENCH_BASELINE: 49242d546006c4a1c00fb68e887aca772519d50c
+      BENCH_CANDIDATE: 6a9ba4f11d4159ec4de32d66a5af1443557469c8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 49242d546006c4a1c00fb68e887aca772519d50c
+          path: benchmark-baseline
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Verify exact sources and compatible shared build dependencies
+        run: |
+          set -euo pipefail
+          test "$(git -C benchmark-baseline rev-parse HEAD)" = "$BENCH_BASELINE"
+          git diff --exit-code "$BENCH_CANDIDATE" HEAD -- src public package.json package-lock.json vite.config.ts
+          node - <<'NODE'
+          const assert=require('node:assert/strict')
+          const old=require('./benchmark-baseline/package-lock.json'), candidate=require('./package-lock.json')
+          assert.equal(old.packages['node_modules/cross-spawn'].version,'7.0.6')
+          assert.equal(candidate.packages['node_modules/cross-spawn'].version,'7.1.2')
+          assert.equal(old.packages['node_modules/cross-spawn'].dev,true)
+          assert.equal(candidate.packages['node_modules/cross-spawn'].dev,true)
+          delete old.packages['node_modules/cross-spawn']
+          delete candidate.packages['node_modules/cross-spawn']
+          assert.deepEqual(old,candidate)
+          NODE
+      - run: npm ci
+      - run: ln -s "$GITHUB_WORKSPACE/node_modules" benchmark-baseline/node_modules
+      - name: Discover paired benchmark before restoring DB
+        run: npx playwright test tests/benchmarks/sync-ui-pair.spec.ts --project=iphone-webkit --list
+      - name: Restore independent disposable legacy 047
+        run: |
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 -f tests/sql/bootstrap_pg.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/TEST_MIGRATIONS_ATOMIC_001_016.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/018_acl_normalization_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/bootstrap_extensions_pg.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/017_invitation_links_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/020_siri_add_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/e3_pairing_schema_ci.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/e3_pairing_functions_ci.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/e3_pairing_acl_ci.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/024_e4_archive_snapshot_SCHEMA_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/022_e4_list_metadata_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/023_e4_list_metadata_rpc_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/026_e4_list_create_RPC_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/025_e4_completion_RPC_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/027_e4_list_delete_RPC_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/033_e4_archive_purchased_RPC_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/028_e4_item_attributes_RPC_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/031_e4_item_field_clocks.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/034_e4_ordered_item_and_name_conflict_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/029_e4_guest_import_RPC_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/030_e4_unique_list_names_CI_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/032_e4_profile_merge.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/037_e4_merge_personal_lists_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/038_e4_account_change_feed_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/bootstrap_account_deletion_pg.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/039_e4_account_deletion_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/041_e4_sync_events_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/042_e4_account_deletion_mail_acl.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/040_e4_registration_email_status.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/043_e4_private_registration.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/044_e4_account_deletion_installation_proof.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/045_e4_account_deletion_finite_ban.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/046_e4_item_cancellation.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/047_e4_item_delete_cancellation.sql
+          test "$(psql -X -qAt -c 'SELECT count(*) FROM public.shopping_lists')" = 0
+      - name: Clone 047 into independent disposable v2 and install 048-056
+        run: |
+          set -euo pipefail
+          createdb --template=shoppingapp_benchmark_legacy shoppingapp_benchmark_v2
+          export PGDATABASE=shoppingapp_benchmark_v2
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/048_e4_sync_intent_foundation.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/049_e4_list_intent_execution_fence.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/050_e4_equivalent_purchase_recovery.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/051_e4_late_purchase_add.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/052_e4_fence_admission.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/053_e4_late_purchase_admission.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/054_e4_legacy_receipt_replay.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/055_e4_guarded_evidence_gc.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/055_e4_activate_v2.sql
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/056_e4_deferred_execution_commit.sql
+          test "$(psql -X -qAt -c 'SELECT phase FROM shoppingapp_sync.protocol')" = v2
+          test "$(psql -X -qAt -c 'SELECT enabled FROM shoppingapp_sync.evidence_gc_control')" = f
+      - run: npx playwright install --with-deps webkit
+      - run: npm run build
+      - name: Paired common sync paths on same runner
+        run: npx playwright test tests/benchmarks/sync-ui-pair.spec.ts --project=iphone-webkit --workers=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sync-ui-paired-benchmark
+          path: |
+            benchmark-results.json
+            test-results/
+          if-no-files-found: ignore
