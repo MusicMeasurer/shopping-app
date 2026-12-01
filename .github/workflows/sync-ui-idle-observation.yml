@@ -1,0 +1,31 @@
+name: SYNC UI bounded idle observation
+on:
+  push:
+    branches: [experiment/sync-ui-idle-20261201]
+    paths: ['tests/benchmarks/sync-ui-idle.spec.ts', '.github/workflows/sync-ui-idle-observation.yml']
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    container: mcr.microsoft.com/playwright:v1.64.1-noble
+    timeout-minutes: 8
+    env:
+      VITE_SUPABASE_URL: https://account-email-test.supabase.co
+      VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_mock
+      VITE_SYNC_EVENTS: 'true'
+      VITE_LIST_INTENTS_V2: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Confirm exact application source
+        run: |
+          git diff --exit-code ac73896a8c5587d0f40b9d8cedf3ff663d9ab7f6 HEAD -- src cloud package.json package-lock.json vite.config.ts playwright.config.ts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright test tests/benchmarks/sync-ui-idle.spec.ts --project=iphone-webkit
