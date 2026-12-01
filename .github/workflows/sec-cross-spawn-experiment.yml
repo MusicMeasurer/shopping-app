@@ -1,0 +1,101 @@
+name: SEC cross-spawn compatibility experiment
+on:
+  push:
+    branches: [experiment/sec-cross-spawn-20261201]
+    paths: ['.github/workflows/sec-cross-spawn-experiment.yml']
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    container: mcr.microsoft.com/playwright:v1.64.1-noble
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Baseline and registry metadata
+        run: |
+          set -eu
+          cp package-lock.json /tmp/cross-spawn-baseline-lock.json
+          cp package.json /tmp/cross-spawn-baseline-package.json
+          npm view cross-spawn@7.1.1 version engines dependencies dist.integrity --json
+          npm view cross-spawn@7 version --json
+          npm ci
+          npm run build
+          (cd dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /tmp/cross-spawn-baseline-dist.txt
+          cat /tmp/cross-spawn-baseline-dist.txt
+      - name: Resolve only cross-spawn and validate lock delta
+        run: |
+          set -eu
+          npm update cross-spawn --package-lock-only --ignore-scripts --no-audit --no-fund
+          node --input-type=commonjs <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict')
+          const old=JSON.parse(fs.readFileSync('/tmp/cross-spawn-baseline-lock.json'))
+          const next=JSON.parse(fs.readFileSync('package-lock.json'))
+          assert.equal(fs.readFileSync('package.json','utf8'),fs.readFileSync('/tmp/cross-spawn-baseline-package.json','utf8'))
+          const keys=new Set([...Object.keys(old.packages),...Object.keys(next.packages)])
+          const changes=[...keys].filter(k=>JSON.stringify(old.packages[k])!==JSON.stringify(next.packages[k]))
+          console.log('Changed lock entries:',changes)
+          assert.deepEqual(changes,['node_modules/cross-spawn'])
+          const row=next.packages['node_modules/cross-spawn']
+          console.log('Updated cross-spawn:',JSON.stringify(row,null,2))
+          assert.match(row.version,/^7\.(?:[1-9]\d*)\.\d+$/)
+          assert.ok(row.version!=='7.1.0','related Windows advisory requires 7.1.1+')
+          assert.equal(row.dev,true)
+          assert.ok(row.integrity && row.resolved.startsWith('https://registry.npmjs.org/cross-spawn/'))
+          assert.deepEqual({...next,packages:undefined},{...old,packages:undefined})
+          NODE
+          git diff -- package-lock.json
+          npm ci
+          npm ls cross-spawn
+      - name: Audit full and runtime trees
+        run: |
+          set -eu
+          status=0
+          npm audit --json > /tmp/cross-spawn-audit.json || status=$?
+          status_runtime=0
+          npm audit --omit=dev --json > /tmp/cross-spawn-audit-runtime.json || status_runtime=$?
+          cat /tmp/cross-spawn-audit.json
+          cat /tmp/cross-spawn-audit-runtime.json
+          node --input-type=commonjs <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict')
+          const a=JSON.parse(fs.readFileSync('/tmp/cross-spawn-audit.json'))
+          const b=JSON.parse(fs.readFileSync('/tmp/cross-spawn-audit-runtime.json'))
+          assert.ok(!a.error && a.vulnerabilities && a.metadata?.vulnerabilities)
+          assert.ok(!b.error && b.vulnerabilities && b.metadata?.vulnerabilities)
+          assert.ok(!Object.hasOwn(a.vulnerabilities,'cross-spawn'))
+          assert.equal(a.metadata.vulnerabilities.critical,0)
+          assert.equal(a.metadata.vulnerabilities.high,0)
+          assert.equal(b.metadata.vulnerabilities.total,0)
+          NODE
+          test "$status" -le 1
+          test "$status_runtime" -eq 0
+      - name: Compare exact built artifacts and precache
+        run: |
+          set -eu
+          npm run build
+          (cd dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /tmp/cross-spawn-candidate-dist.txt
+          cat /tmp/cross-spawn-candidate-dist.txt
+          diff -u /tmp/cross-spawn-baseline-dist.txt /tmp/cross-spawn-candidate-dist.txt
+          test -s dist/sw.js
+          echo "All generated files, including service worker and precache, are byte-identical"
+      - name: Unit regression
+        run: npm test
+      - name: WebKit offline persistence and recovery
+        run: npx playwright test tests/shopping.spec.ts tests/list-intent-recovery.spec.ts
+      - name: Save reproducible candidate lock and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-spawn-experiment
+          path: |
+            package-lock.json
+            /tmp/cross-spawn-audit.json
+            /tmp/cross-spawn-audit-runtime.json
+            /tmp/cross-spawn-baseline-dist.txt
+            /tmp/cross-spawn-candidate-dist.txt
+          if-no-files-found: warn
