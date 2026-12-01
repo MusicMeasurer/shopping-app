@@ -658,3 +658,51 @@ Forward draft 056 candidate [174f4d4](https://github.com/MusicMeasurer/shopping-
 **Benchmark, этап A (экспериментальная ветка experiment/sync-ui-bench-20261201).** [3d46a1d](https://github.com/MusicMeasurer/shopping-app/commit/3d46a1d41ba14d6ab84d5033db73ce60e6ae5929): новый workflow и тест tests/benchmarks/sync-ui-pair.spec.ts. Цель: paired actual client algorithms из 49242d546006c4a1c00fb68e887aca772519d50c и exact 6a9ba4f11d4159ec4de32d66a5af1443557469c8; общий WebKit/Node runner, одинаковые runtime/build packages (lock diff только dev cross-spawn 7.0.6→7.1.2, обе сборки используют исправленный пакет, исходный старый клиент неизменён). Две независимые БД PostgreSQL 16: shoppingapp_benchmark_legacy 047 и cloned shoppingapp_benchmark_v2 048–056, GC disabled, без managed endpoints и секретов. 25/250 позиций основного списка + 10 в двух независимых списках, одинаковые синтетические данные, одна разогревочная пара и пять измеряемых пар каждого размера, чередование очередности, свежий IDB для cold snapshot, warm add/edit/mark, incremental/empty pull, batch120, потеря ответа после COMMIT, reopen/replay с тем же ID, отдельно prime_origin v2. Фиксированная искусственная задержка 25 ms/RPC, local psql bridge; время start→local apply, SQL timing statement+COMMIT в psql (не чистое engine time), request/response JSON bytes (не wire bytes), counts by RPC, median/min/max. Setup/Auth/cleanup вне замеров. Не считать этим измерение реальной сети, scheduler/idle/poll, физического iPhone либо полной PWA/HTTP. Completion/merge и частота фонового обмена остаются отдельным этапом. Первый [benchmark 46615970944](https://github.com/MusicMeasurer/shopping-app/actions/runs/46615970944) остановился при проверке SHA: shallow checkout не содержит родителя, git diff fatal bad object. [721f3bd](https://github.com/MusicMeasurer/shopping-app/commit/721f3bd724ae912f6e445f884336c339243c01b4) добавляет fetch-depth:0; повторная проверка исходников/зависимостей, discovery и восстановление обеих БД прошли. Повторный [benchmark 46616117400](https://github.com/MusicMeasurer/shopping-app/actions/runs/46616117400), job 142533535624: in_progress/not final; Paired common sync paths on same runner: in_progress/not final. Не засчитывать замеры до проверки итоговых логов и полноты измерений.
 
 Рабочий HEAD 6a9ba4f11d4159ec4de32d66a5af1443557469c8; экспериментальная ветка не слита. Ни публикации, ни GC, ни production/managed lab, ни существующих IndexedDB/очередей не изменяли. Следующая точка: сверить 46616117400, при необходимости исправить только инфраструктуру benchmark, завершить UI-остаток и измерения completion/merge/idle, затем итоговый exact Hosted v2. 5.2 отдельно.
+
+
+<a name="sync-ui-51-paired-benchmark-a-20261201"></a>
+
+## 01.12 · SYNC-UI 5.1 — результат paired benchmark A, диагностика batch
+
+[Experiment 721f3bd](https://github.com/MusicMeasurer/shopping-app/commit/721f3bd724ae912f6e445f884336c339243c01b4), [run 46616117400](https://github.com/MusicMeasurer/shopping-app/actions/runs/46616117400), job 142533535624 completed/success, step 14 1 passed (1.2m), 09:26:50 UTC. Guard exact baseline 49242d546006c4a1c00fb68e887aca772519d50c and candidate 6a9ba4f11d4159ec4de32d66a5af1443557469c8, git diff of product/build inputs empty; compatible shared lock (only cross-spawn difference, 7.1.2 used for both) confirmed. Independent DB 047 vs 056 v2, GC disabled. First experiment failure on shallow checkout corrected, no measured data from failed run. 204 individual samples total, 170 measured after excluding warmup, all 34 groups n=5. [Raw artifact 15469669490](https://github.com/MusicMeasurer/shopping-app/actions/runs/46616117400/artifacts/15469669490), ZIP sha256:4391f794c8c097de81b3fc6e56c4ffd1000df6300b6c3e3872fba29d8a1ed172. Methodology [предыдущая запись](#sync-ui-51-extended-batch-benchmark-20261201). Scope = item count in main list, +10 independent. Actual client functions and WebKit IndexedDB, local psql bridge with 25ms artificial delay per request. Counts only measured calls, not scheduler frequency. Payload = serialized JSON, not actual traffic; response bytes generated incl intentionally lost reply. psql timing is statement+COMMIT incl local roundtrip, not pure engine time. Setup/cleanup excluded. No managed HTTP or physical iPhone performance claims.
+
+| Scope | Protocol | Step | Client ms median [min–max] | Calls | Request JSON B | Response JSON B | psql statement+COMMIT ms median |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 25 | legacy | cold_snapshot | 104 [100–106] | 1 | 52 | 16438 | 2.253 |
+| 25 | legacy | add | 139 [137–139] | 2 | 447 | 1220 | 9.449 |
+| 25 | legacy | edit | 138 [136–145] | 2 | 431 | 1219 | 9.509 |
+| 25 | legacy | mark | 136 [132–143] | 2 | 430 | 1217 | 9.377 |
+| 25 | legacy | incremental_pull | 64 [63–70] | 1 | 81 | 1095 | 3.137 |
+| 25 | legacy | empty_pull | 62 [61–63] | 1 | 81 | 40 | 3.006 |
+| 25 | legacy | batch120 | 747 [738–990] | 5 | 33388 | 139323 | 97.236 |
+| 25 | legacy | lost_reply | 202 [200–213] | 3 | 794 | 1322 | 13.390 |
+| 250 | legacy | cold_snapshot | 232 [220–236] | 1 | 52 | 116484 | 5.029 |
+| 250 | legacy | add | 143 [141–154] | 2 | 448 | 1226 | 9.895 |
+| 250 | legacy | edit | 149 [148–150] | 2 | 432 | 1226 | 9.960 |
+| 250 | legacy | mark | 137 [136–166] | 2 | 431 | 1224 | 9.939 |
+| 250 | legacy | incremental_pull | 63 [63–68] | 1 | 82 | 1100 | 3.352 |
+| 250 | legacy | empty_pull | 61 [60–63] | 1 | 82 | 42 | 3.315 |
+| 250 | legacy | batch120 | 767 [766–785] | 5 | 33389 | 139465 | 100.849 |
+| 250 | legacy | lost_reply | 204 [202–207] | 3 | 794 | 1321 | 13.284 |
+| 25 | v2 | cold_snapshot | 102 [100–106] | 1 | 52 | 16438 | 2.199 |
+| 25 | v2 | prime_origin | 67 [66–69] | 1 | 49 | 4675 | 4.151 |
+| 25 | v2 | add | 141 [140–150] | 2 | 447 | 1220 | 10.122 |
+| 25 | v2 | edit | 139 [138–208] | 2 | 431 | 1217 | 10.003 |
+| 25 | v2 | mark | 137 [133–138] | 2 | 430 | 1219 | 10.095 |
+| 25 | v2 | incremental_pull | 64 [63–64] | 1 | 81 | 1095 | 3.149 |
+| 25 | v2 | empty_pull | 62 [61–66] | 1 | 81 | 40 | 3.149 |
+| 25 | v2 | batch120 | 897 [888–903] | 5 | 33388 | 139244 | 111.636 |
+| 25 | v2 | lost_reply | 205 [205–208] | 3 | 794 | 1322 | 13.590 |
+| 250 | v2 | cold_snapshot | 236 [222–245] | 1 | 52 | 116496 | 5.298 |
+| 250 | v2 | prime_origin | 89 [88–92] | 1 | 49 | 44276 | 6.556 |
+| 250 | v2 | add | 148 [147–150] | 2 | 448 | 1225 | 10.853 |
+| 250 | v2 | edit | 154 [153–170] | 2 | 432 | 1225 | 10.731 |
+| 250 | v2 | mark | 144 [142–145] | 2 | 431 | 1224 | 10.693 |
+| 250 | v2 | incremental_pull | 65 [64–68] | 1 | 82 | 1100 | 3.433 |
+| 250 | v2 | empty_pull | 61 [60–63] | 1 | 82 | 42 | 3.392 |
+| 250 | v2 | batch120 | 1005 [997–1027] | 5 | 33389 | 139486 | 117.473 |
+| 250 | v2 | lost_reply | 210 [210–212] | 3 | 794 | 1322 | 14.591 |
+
+Вывод: обычный add/edit/mark в измеренной конфигурации median +1–7ms (0.7–5.1%), initial snapshot −2/+4ms, incremental 0/+2ms, empty pull одинаков, lost reply +3/+6ms с exact replay и единственным товаром. Запросы совпадают: обычное действие 2, pull 1, batch120 5 (3 push, 2 pull), lost reply 3. Сериализованные payload практически одинаковы для общих путей. Новый отдельный prime_origin: 1 RPC, 67ms и 4675B response на 25; 89ms и 44276B на 250, request 49B. Это дополнительная стоимость, не считать её уже включённой во все обычные действия; фактическая частота prime/refresh в приложении ещё требует измерения. Batch120: 747→897ms (+20.08%) на 25, 767→1005ms (+31.03%) на 250; запросы и bytes не увеличились существенно, psql timing median 97.236→111.637ms и 100.849→117.473ms. Разница общего времени намного больше разницы psql времени; возможна клиентская составляющая, но вычитание отдельных медиан не даёт точного разложения и не доказывает причину.
+
+**Диагностика, не принятие замедления.** Статически src/data/storage.ts commitAccountReceipt после каждого receipt извлекает mapping, добавляет step, вызывает projectOriginItems(mapping.origin,steps) и записывает весь mapping; src/data/list-intent-origin.ts projectOriginItems строит Map заново из всего исходного снимка и повторно проходит цепочку steps, проверяет версии/уникальность/dependencies. Это правдоподобный источник роста работы по O(n×(S+n)) для серии n подтверждений на исходном снимке S плюс затраты IDB структурного клонирования/транзакций. Не подтверждено профилированием; не удалять проверки, не сбрасывать origin и не заменять исходное намерение ради скорости. Следующее: повторить batch120 на одном runner с origin и без origin (диагностический контроль, не предложение отключить защиту), разделить queue/claim, RPC, receipt-store (project/IDB), feed read/apply; измерить число и объём steps, подтвердить причину. Затем оценить безопасную оптимизацию (пакетное локальное применение независимых квитанций с сохранением всех условий атомарности/точной адресации/версий/cancellation/following или эквивалентное инкрементальное вычисление), отдельные negative/restart/replay tests, сравнимый повтор. Изменений продуктового кода в эксперименте нет. Не закрывать 5.1: UI-остаток по предыдущей записи, benchmark B completion/merge и фактическая idle/poll/prime frequency открыты, итоговый exact Hosted v2 открыт. GC/5.2/публикация/production отдельные согласования. Рабочий HEAD 6a9ba4f; экспериментальная ветка не слита. 
