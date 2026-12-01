@@ -486,3 +486,10 @@ Read-only аудит 047: перечень 32 доступных функций,
 Точный кандидат [1f3e157](https://github.com/MusicMeasurer/shopping-app/commit/1f3e1578513deb503245288aaa55ec27541c8b30), опубликованная интеграционная ревизия [49242d5](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=49242d5) подтверждена HTTP. Локальная ревизия PWA на iPhone в этой проверке не измерялась. На точном кандидате перечитаны ранее успешные [CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557655953) и [Hosted legacy](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557656182). Повторных CI, браузерных или Hosted запусков не было.
 
 Read-only SQL от postgres в shoppingapp-migration-lab: последняя миграция 20261201011454, фаза legacy, 15/15 совпадений тел, 20 служебных таблиц с RLS, четыре операторские проверки прошли, GC disabled, 0 заданий GC при двух штатных заданиях. 0/10 v2 RPC доступны authenticated, 0 anon, 0 service_role. Оба legacy wrapper доступны authenticated и закрыты anon/service_role. На момент снимка 0 других клиентских транзакций. [Проверка GitHub и точка продолжения](SYNC_UI_43_CUTOVER.md#cutover-hosted-launch-work-20261201).
+
+
+<a name="cutover-434-activation-20261201"></a>
+
+## 01.12 · 4.3.4 — фактический переход на v2 и postflight
+
+[Полный протокол активации](SYNC_UI_43_CUTOVER.md#cutover-v2-activated-20261201). Exact кандидат 1f3e1578513deb503245288aaa55ec27541c8b30. Предконтроль: 15/15 тел, 4 assertions, 0 активных workflow в последних 25 запусках ветки, 0 других клиентских транзакций на SQL снимке. Выполнен exact 055_e4_activate_v2.sql. Отдельный read-only postflight: v2, 10/10 authenticated, 0 anon/service_role, 2/2 legacy replay ACL, 20 private RLS, 15/15 тел, GC disabled, 0 GC jobs, 2 штатных задания, 055 (20261201011454). Origin/intent/fence/late receipt по 0 до и после. 3 assertions прошли. HTTP gate и managed Hosted v2 ожидают ручного dispatch; скриншот пользователя подтвердил наличие меню, дан сигнал на запуск. Считать только активацию и postflight выполненными, не закрывать 4.3.4/5.1/ФТ-17 до их критериев. Legacy Hosted не запускать.
