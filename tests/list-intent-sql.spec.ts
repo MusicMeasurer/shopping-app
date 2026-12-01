@@ -58,7 +58,7 @@ type Fixture={accountId:string;listId:string;targetId:string;otherId:string;item
   dbName:string;operationId:string;kind:Kind;script:string;origins:ListOrigin[]}
 const completionKey=(f:Fixture)=>({accountId:f.accountId,localListId:f.listId,remoteListId:f.listId,operationId:f.operationId,kind:'completion' as const})
 const mergeKey=(f:Fixture)=>({...completionKey(f),kind:'merge' as const})
-async function fresh(page:Page,kind:Kind,body:(f:Fixture)=>Promise<void>,empty=false){
+async function fresh(page:Page,kind:Kind,body:(f:Fixture)=>Promise<void>,empty=false,initialPurchased=true){
   const accountId=uid(),listId=uid(),targetId=uid(),otherId=uid(),itemId=uid(),targetItem=uid(),otherItem=uid(),dbName='sync-ui-real-'+uid()
   const f:Fixture={accountId,listId,targetId,otherId,itemId,targetItem,otherItem,dbName,operationId:uid(),kind,script:'',origins:[]}
   expect(sql("SELECT phase FROM shoppingapp_sync.protocol;")).toBe('v2')
@@ -69,7 +69,7 @@ async function fresh(page:Page,kind:Kind,body:(f:Fixture)=>Promise<void>,empty=f
     ('${targetId}','${accountId}','Список-получатель','permanent',1),
     ('${otherId}','${accountId}','Другой список','permanent',2);`)
   try{
-    if(!empty)add(f,listId,itemId,'Молоко',true,2,'л')
+    if(!empty)add(f,listId,itemId,'Молоко',initialPurchased,2,'л')
     add(f,targetId,targetItem,'Чай',false,null,null)
     add(f,otherId,otherItem,'Хлеб',false,null,null)
     await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>({data:rpc(accountId,method,args),error:null}))
@@ -360,5 +360,116 @@ for(const cancelFirst of [true,false]){
       expect(sql(`SELECT name FROM public.shopping_items WHERE id='${duplicate}' AND deleted_at IS NULL;`)).toBe('Молоко отдельно')
       expect(archives(f)).toEqual([])
     })
+  })
+}
+
+
+// A newer purchase version must never be silently archived by an old
+// intention; if the archive already exists it is immutable, in both orders.
+for(const newerFirst of [true,false]){
+  test('SQL UI: competing archive versions, newer first '+newerFirst,async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      await prepare(page,f,'all_purchased')
+      rpc(f.accountId,'apply_e4_item_change',{p_operation:uid(),p_list:f.listId,p_action:'update',p_item:f.itemId,
+        p_name:'Молоко',p_purchased:true,p_expected_version:1,p_quantity:3,p_unit:'л'})
+      const newer=await page.evaluate(async({f,nonce})=>{
+        const r=window.recovery
+        const origin=await r.captureListOrigin(r.makeRecoverySqlClient(),f.accountId,f.listId,()=>true)
+        return r.makeSavedListIntent(origin,nonce,'all_purchased')
+      },{f,nonce:uid()})
+      let before:unknown[]
+      if(newerFirst){
+        expect(remoteApply(f,newer).state).toBe('done')
+        before=archives(f)
+        expect(before).toEqual([expect.objectContaining({source_item_id:f.itemId,quantity:3,unit:'л'})])
+        const result=await advance(page,f)
+        expect(result).toMatchObject({kind:'saved',state:{receipt:{state:'done',objects:[{provenance:'archive_priority'}]}}})
+        const w=await mount(page,f)
+        await expect(w.getByRole('button',{name:'Сверить с облаком',exact:true})).toHaveCount(0)
+        await finish(w)
+      }else{
+        expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'conflict'}}})
+        expect(archives(f)).toEqual([])
+        const w=await mount(page,f)
+        await review(w)
+        await expect(w.getByText(/Молоко · 2 л.*Молоко · 3 л/)).toBeVisible()
+        await choose(w,'Молоко · Переместить в архив')
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+        before=archives(f)
+        expect(before).toEqual([expect.objectContaining({source_item_id:f.itemId,quantity:3,unit:'л'})])
+        expect(remoteApply(f,newer)).toMatchObject({state:'done',objects:[{provenance:'equivalent'}]})
+      }
+      const state=await assertReleased(page,f,true,0,'permanent')
+      expect(archives(f)).toEqual(before)
+      expect(state.archive?.flatMap(a=>a.items)).toEqual([expect.objectContaining({name:'Молоко',quantity:3,unit:'л'})])
+    })
+  })
+}
+
+// A changed mark alters marked-only completion but not all-purchased.
+for(const mode of ['marked_only','all_purchased'] as const){
+  test('SQL UI: mark changed before '+mode,async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      await prepare(page,f,mode)
+      rpc(f.accountId,'apply_e4_item_change',{p_operation:uid(),p_list:f.listId,p_action:'update',p_item:f.itemId,
+        p_name:'Молоко',p_purchased:true,p_expected_version:1,p_quantity:2,p_unit:'л'})
+      const conflict=mode==='marked_only'
+      expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:conflict?'conflict':'done'}}})
+      const w=await mount(page,f)
+      if(conflict){
+        expect(archives(f)).toEqual([])
+        await review(w)
+        await expect(w.getByText(/Молоко · 2 л · не куплено.*Молоко · 2 л · куплено/)).toBeVisible()
+        await choose(w,'Молоко · Переместить в архив')
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+      }else await finish(w)
+      const state=await assertReleased(page,f,true,0,'permanent')
+      expect(archives(f)).toEqual([expect.objectContaining({source_item_id:f.itemId,quantity:2,unit:'л'})])
+      expect(state.archive?.flatMap(a=>a.items)).toEqual([expect.objectContaining({name:'Молоко',quantity:2,unit:'л'})])
+    },false,false)
+  })
+}
+
+test('SQL UI: ordinary deletion first, explicit independent purchase recovery',async({page})=>{
+  await fresh(page,'permanent',async f=>{
+    await prepare(page,f,'all_purchased')
+    rpc(f.accountId,'apply_item_change',{p_operation:uid(),p_list:f.listId,p_action:'delete',p_item:f.itemId,
+      p_name:null,p_purchased:null,p_expected_version:1})
+    const tombstone=sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.itemId}';`)
+    expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'conflict'}}})
+    const w=await mount(page,f);await review(w)
+    await choose(w,'Молоко · Восстановить отдельную покупку')
+    await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    const state=await assertReleased(page,f,true,1,'permanent')
+    const restored=state.items.find(i=>i.listId===f.listId)!
+    expect(restored.id).not.toBe(f.itemId)
+    expect(restored).toMatchObject({name:'Молоко',quantity:2,unit:'л'})
+    expect(sql(`SELECT id FROM public.shopping_items WHERE list_id='${f.listId}' AND deleted_at IS NULL;`)).toBe(restored.id)
+    expect(sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.itemId}';`)).toBe(tombstone)
+    expect(archives(f)).toEqual([])
+    await mount(page,f)
+    await expect(page.getByRole('dialog',{name:'Синхронизация'}).getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    expect((await local(page,f)).items.filter(i=>i.listId===f.listId)).toEqual([restored])
+  })
+})
+
+test('SQL UI: delayed permanent completion preserves independent new purchase and equivalent retry',async({page})=>{
+  await fresh(page,'permanent',async f=>{
+    const prior=await prepare(page,f,'all_purchased','all_purchased')
+    const extra=uid()
+    add(f,f.listId,extra,'Новая покупка',false,4,'шт.')
+    expect(remoteApply(f,prior!).state).toBe('done')
+    const confirmed=archives(f)
+    expect(confirmed).toEqual([expect.objectContaining({source_item_id:f.itemId,quantity:2,unit:'л'})])
+    expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'done',objects:[{provenance:'equivalent'}]}}})
+    const w=await mount(page,f);await finish(w)
+    const state=await assertReleased(page,f,true,1,'permanent')
+    expect(state.items.find(i=>i.id===extra)).toMatchObject({name:'Новая покупка',purchased:false,quantity:4,unit:'шт.'})
+    expect(state.archive?.flatMap(a=>a.items)).toEqual([expect.objectContaining({name:'Молоко',quantity:2,unit:'л'})])
+    expect(remoteApply(f,prior!).state).toBe('done')
+    expect(archives(f)).toEqual(confirmed)
+    await mount(page,f)
+    await expect(page.getByRole('dialog',{name:'Синхронизация'}).getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+    expect((await local(page,f)).items.filter(i=>i.listId===f.listId)).toEqual(state.items.filter(i=>i.listId===f.listId))
   })
 }
