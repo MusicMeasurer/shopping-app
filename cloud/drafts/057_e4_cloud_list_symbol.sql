@@ -153,7 +153,7 @@ grant execute on function public.apply_e4_list_symbol_v2(uuid,uuid,bigint,text) 
 -- obtain an explicitly versioned symbol; merging into an existing list
 -- never changes its symbol or other metadata.
 create or replace function public.import_e4_guest_profile(p_operation uuid, p_account uuid, p_snapshot jsonb)
-returns jsonb language plpgsql security definer set search_path = '' as $
+returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
   actor uuid := auth.uid();
   fingerprint text := md5(p_snapshot::text);
@@ -233,10 +233,10 @@ begin
   insert into public.e4_guest_imports values(actor,p_operation,fingerprint,result);
   return result;
 end;
-$;
+$$;
 
 create or replace function public.import_e4_profile_merge(p_operation uuid, p_account uuid, p_snapshot jsonb)
-returns jsonb language plpgsql security definer set search_path = '' as $
+returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
   actor uuid := auth.uid();
   fingerprint text := md5(p_snapshot::text);
@@ -296,128 +296,12 @@ begin
     remote_id := null;
     select id into remote_id from public.shopping_lists
       where owner_id=actor and deleted_at is null
-        and lower(regexp_replace(name, '^[[:space:]]+|[[:space:]]+
-create or replace function shoppingapp_sync.capture_list(p_list uuid)
-returns shoppingapp_sync.origin language plpgsql set search_path='' as $$
-declare
- actor uuid := auth.uid();
- locked_list public.shopping_lists;
- result shoppingapp_sync.origin;
- policy shoppingapp_sync.retention;
- body jsonb;
-begin
- if current_setting('transaction_isolation') <> 'read committed' then
-   raise exception 'Operation requires READ COMMITTED' using errcode='0A000';
- end if;
- if actor is null then raise exception 'Account unavailable' using errcode='42501'; end if;
- perform pg_advisory_xact_lock_shared(shoppingapp_deletion.lock_key(actor));
- if not shoppingapp_deletion.account_is_active() or not exists(select from auth.users where id=actor) then
-   raise exception 'Account unavailable' using errcode='42501';
- end if;
- select * into strict policy from shoppingapp_sync.retention where singleton for share;
- select * into locked_list from public.shopping_lists
- where owner_id=actor and id=p_list and deleted_at is null for update;
- if not found then raise exception 'List unavailable' using errcode='42501'; end if;
- if exists(select from public.list_members where list_id=p_list and user_id<>actor)
- then raise exception 'Personal lists required' using errcode='42501'; end if;
- select jsonb_build_object('kind',locked_list.kind,'name',locked_list.name,'revision',locked_list.revision,'symbol',locked_list.symbol,
-  'items',coalesce(jsonb_agg(jsonb_build_object('id',i.id,'version',i.version,'name',i.name,
-     'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit,'created_at',i.created_at) order by i.id),'[]'::jsonb))
- into body from public.shopping_items i where i.list_id=p_list and i.deleted_at is null;
- select * into result from shoppingapp_sync.origin where owner_id=actor and list_id=p_list
- and issued_at >= greatest(policy.complete_since,clock_timestamp()-make_interval(days=>policy.days))
- and snapshot=body order by issued_at desc limit 1;
- if not found then
-   insert into shoppingapp_sync.origin(owner_id,list_id,snapshot,issued_at)
-   values(actor,p_list,body,clock_timestamp()) returning * into result;
- end if;
- return result;
-end;
-$$;
-
-do $$
-declare signature text;
-begin
- foreach signature in array array['public.create_e4_list_symbol_v2(uuid,text,text,text)',
-   'public.apply_e4_list_symbol_v2(uuid,uuid,bigint,text)'] loop
-   if not has_function_privilege('authenticated',signature,'execute')
-      or has_function_privilege('anon',signature,'execute') or has_function_privilege('service_role',signature,'execute')
-   then raise exception '057 RPC ACL mismatch: %',signature; end if;
- end loop;
- if has_column_privilege('authenticated','public.shopping_lists','symbol','UPDATE')
- or exists(select from public.shopping_lists where deleted_at is null and symbol is null)
- or not exists(select from pg_trigger where tgrelid='public.shopping_lists'::regclass and tgname='lists_updated' and tgenabled='O')
- then raise exception '057 postflight mismatch'; end if;
- perform shoppingapp_sync.assert_v2_catalog(true);
- perform shoppingapp_sync.assert_gc_collector();
-end;
-$$;
-notify pgrst,'reload schema';
-commit;
-, '', 'g')) = lower(candidate)
+        and lower(regexp_replace(name, '^[[:space:]]+|[[:space:]]+$', '', 'g')) = lower(candidate)
       order by position,id limit 1 for update;
     if remote_id is null or mode='separate' then
       counter := 1;
       while exists (select 1 from public.shopping_lists where owner_id=actor and deleted_at is null
-        and lower(regexp_replace(name, '^[[:space:]]+|[[:space:]]+
-create or replace function shoppingapp_sync.capture_list(p_list uuid)
-returns shoppingapp_sync.origin language plpgsql set search_path='' as $$
-declare
- actor uuid := auth.uid();
- locked_list public.shopping_lists;
- result shoppingapp_sync.origin;
- policy shoppingapp_sync.retention;
- body jsonb;
-begin
- if current_setting('transaction_isolation') <> 'read committed' then
-   raise exception 'Operation requires READ COMMITTED' using errcode='0A000';
- end if;
- if actor is null then raise exception 'Account unavailable' using errcode='42501'; end if;
- perform pg_advisory_xact_lock_shared(shoppingapp_deletion.lock_key(actor));
- if not shoppingapp_deletion.account_is_active() or not exists(select from auth.users where id=actor) then
-   raise exception 'Account unavailable' using errcode='42501';
- end if;
- select * into strict policy from shoppingapp_sync.retention where singleton for share;
- select * into locked_list from public.shopping_lists
- where owner_id=actor and id=p_list and deleted_at is null for update;
- if not found then raise exception 'List unavailable' using errcode='42501'; end if;
- if exists(select from public.list_members where list_id=p_list and user_id<>actor)
- then raise exception 'Personal lists required' using errcode='42501'; end if;
- select jsonb_build_object('kind',locked_list.kind,'name',locked_list.name,'revision',locked_list.revision,'symbol',locked_list.symbol,
-  'items',coalesce(jsonb_agg(jsonb_build_object('id',i.id,'version',i.version,'name',i.name,
-     'purchased',i.purchased,'quantity',i.quantity,'unit',i.unit,'created_at',i.created_at) order by i.id),'[]'::jsonb))
- into body from public.shopping_items i where i.list_id=p_list and i.deleted_at is null;
- select * into result from shoppingapp_sync.origin where owner_id=actor and list_id=p_list
- and issued_at >= greatest(policy.complete_since,clock_timestamp()-make_interval(days=>policy.days))
- and snapshot=body order by issued_at desc limit 1;
- if not found then
-   insert into shoppingapp_sync.origin(owner_id,list_id,snapshot,issued_at)
-   values(actor,p_list,body,clock_timestamp()) returning * into result;
- end if;
- return result;
-end;
-$$;
-
-do $$
-declare signature text;
-begin
- foreach signature in array array['public.create_e4_list_symbol_v2(uuid,text,text,text)',
-   'public.apply_e4_list_symbol_v2(uuid,uuid,bigint,text)'] loop
-   if not has_function_privilege('authenticated',signature,'execute')
-      or has_function_privilege('anon',signature,'execute') or has_function_privilege('service_role',signature,'execute')
-   then raise exception '057 RPC ACL mismatch: %',signature; end if;
- end loop;
- if has_column_privilege('authenticated','public.shopping_lists','symbol','UPDATE')
- or exists(select from public.shopping_lists where deleted_at is null and symbol is null)
- or not exists(select from pg_trigger where tgrelid='public.shopping_lists'::regclass and tgname='lists_updated' and tgenabled='O')
- then raise exception '057 postflight mismatch'; end if;
- perform shoppingapp_sync.assert_v2_catalog(true);
- perform shoppingapp_sync.assert_gc_collector();
-end;
-$$;
-notify pgrst,'reload schema';
-commit;
-, '', 'g')) = lower(candidate))
+        and lower(regexp_replace(name, '^[[:space:]]+|[[:space:]]+$', '', 'g')) = lower(candidate))
       loop
         counter := counter + 1;
         suffix := ' (' || counter::text || ')';
@@ -467,7 +351,7 @@ commit;
   insert into public.e4_guest_imports values(actor,p_operation,fingerprint,result);
   return result;
 end;
-$;
+$$;
 
 -- New origin snapshots include the symbol; old marker bodies stay immutable.
 create or replace function shoppingapp_sync.capture_list(p_list uuid)
