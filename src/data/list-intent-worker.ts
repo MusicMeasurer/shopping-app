@@ -165,6 +165,7 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       const comparison=compareListIntent(state.saved,server)
       return {local:state.saved,generation:state.generation,receipt:last,previousReceipt:state.receipt,origins,
         serverPosition:batch.position,server,comparison,fence:state.fence,
+        activeListNames:batch.changes.flatMap(change=>change.entity==='list'&&change.metadata?[change.metadata.name]:[]),
         canAcceptCurrent:canAcceptFencedSnapshot(state,comparison,origins),canDiscard:false as const}
     },
     // Explicitly stop further execution of this immutable key. A lost

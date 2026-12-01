@@ -1,6 +1,7 @@
 import { lateReviewCanAccept, lateReviewDestination, type LateReviewView } from './data/late-operation-review'
 import type { ListIntentReviewView, LegacyListIntentReviewView } from './data/list-intent-integration'
-import { cloudListEquivalenceEnabled, sameListProperties } from './data/e4-list-equivalence'
+import { cloudListEquivalenceEnabled, firstFreeListConflictName, sameListProperties } from './data/e4-list-equivalence'
+import { parseListRestoreReview } from './data/list-intent-origin'
 import type { AccountDraftList } from './data/storage'
 import type { SyncRow } from './sync-workspace-model'
 import type { SyncWork } from './data/list-sync-ledger'
@@ -79,6 +80,30 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
         typeof value==='string'&&value.trim().length>0)??label
       for(const choice of conflict.choices as string[]){
         if(!Object.hasOwn(choiceLabels,choice))continue
+        if(choice==='restore_list'&&cloudListEquivalenceEnabled()){
+          const prefix='intent-restore:'+String(conflict.conflict_id)+':'+String(conflict.revision)+':'
+          const restored=parseListRestoreReview(conflict,review.local)
+          if(!restored)actions.push({id:prefix+'start',label:title+' · Восстановить пустой список',disabled:!online})
+          else{
+            const candidate=restored.candidate
+            const description=(row:{symbol:string;name:string;kind:string})=>row.symbol+' '+row.name+' · '+kindLabel(row.kind)
+            details.push({label:'Восстанавливаемый список',value:description(restored.incoming)},
+              {label:'Существующий список',value:candidate?description(candidate):'Не найден'})
+            if(restored.reason==='occupied')details.push({label:'Новое имя',value:'Уже занято. Выберите другое.'})
+            if(restored.reason==='changed')details.push({label:'Сверка',value:'Свойства или идентификатор изменились. Подтвердите новый выбор.'})
+            if(!candidate)actions.push({id:prefix+'create',label:'Создать отдельный пустой список',disabled:!online})
+            else if(sameListProperties(restored.incoming,candidate))
+              actions.push({id:prefix+'adopt_equivalent',label:'Использовать существующий список',disabled:!online})
+            else actions.push(
+              {id:prefix+'keep_existing',label:'Сохранить свойства существующего списка',disabled:!online},
+              {id:prefix+'apply_incoming',label:'Применить свойства восстанавливаемого списка',disabled:!online},
+              {id:prefix+'separate',label:'Сохранить оба списка',disabled:!online,
+                nameInput:{initial:firstFreeListConflictName(restored.incoming.name,review.activeListNames)}})
+          }
+          continue
+        }
+        // A 060 observation is never executed through the legacy RPC.
+        if(choice==='restore_list'&&conflict.restore_review!==undefined)continue
         actions.push({id:'intent-choice:'+String(conflict.conflict_id)+':'+choice,label:title+' · '+choiceLabels[choice],disabled:!online})
       }
     }

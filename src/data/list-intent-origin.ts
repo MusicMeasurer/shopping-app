@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { itemNameKey } from '../domain/item-names'
 import { isListSymbol } from '../domain/list-symbols'
+import { listEquivalenceNameKey, sameListProperties, type ListCreationCandidate, type ListCreationProperties } from './e4-list-equivalence'
 
 // Entity UUIDs and the domain-separated hash key have different contracts.
 // The latter is a PostgreSQL uuid containing 128 unmodified SHA-256 bits,
@@ -179,6 +180,66 @@ function receiptScopes(saved:SavedListIntent):string[] {
   return [identity.listId,targetId]
 }
 
+export type ListRestoreAction='start'|'keep_existing'|'apply_incoming'|'separate'|'adopt_equivalent'|'create'
+export type ListRestoreReview={incoming:ListCreationProperties;candidate:ListCreationCandidate|null;reason:'conflict'|'changed'|'occupied'}
+function restoreProperties(raw:unknown):ListCreationProperties{
+  const row=obj(raw)
+  if(typeof row.name!=='string'||!row.name.trim()||row.name.length>120||
+    (row.kind!=='permanent'&&row.kind!=='oneoff')||!isListSymbol(row.symbol))throw error()
+  return {name:row.name,kind:row.kind,symbol:row.symbol}
+}
+function restoreCandidate(raw:unknown):ListCreationCandidate{
+  const row=obj(raw)
+  return {...restoreProperties(row),id:entityId(row.id),revision:integer(row.revision)}
+}
+function sameCandidate(a:ListCreationCandidate|null,b:ListCreationCandidate|null){
+  return a===null||b===null?a===b:a.id===b.id&&a.revision===b.revision&&a.name===b.name&&a.kind===b.kind&&a.symbol===b.symbol
+}
+function validateRestoreIncoming(raw:unknown,saved:SavedListIntent){
+  const incoming=restoreProperties(raw),source=obj(obj(saved.payload.expected).source)
+  if(saved.payload.mode==='merge'||incoming.name!==source.name||incoming.kind!==source.kind||
+    (source.symbol!==undefined&&incoming.symbol!==source.symbol))throw error()
+  return incoming
+}
+export function parseListRestoreReview(conflict:ReceiptRow,saved:SavedListIntent):ListRestoreReview|undefined{
+  if(conflict.restore_review===undefined)return undefined
+  const row=obj(conflict.restore_review),incoming=validateRestoreIncoming(row.incoming,saved)
+  const candidate=row.candidate===null?null:restoreCandidate(row.candidate)
+  const source=obj(obj(conflict.observed)[saved.identity.listId])
+  if(conflict.subject_kind!=='list'||conflict.list_id!==saved.identity.listId||source.deleted!==true||
+    !(conflict.choices as string[]).includes('restore_list')||
+    (candidate&&(candidate.id===saved.identity.listId||listEquivalenceNameKey(candidate.name)!==listEquivalenceNameKey(incoming.name)))||
+    (row.reason!=='conflict'&&row.reason!=='changed'&&row.reason!=='occupied')||
+    (row.reason==='conflict'||row.reason==='occupied')&&(!candidate||sameListProperties(candidate,incoming)))throw error()
+  return {incoming,candidate,reason:row.reason}
+}
+function restoreDetails(raw:unknown){
+  const details=obj(raw),action=details.action as ListRestoreAction
+  if(details.restore_version!==1||!['start','keep_existing','apply_incoming','separate','adopt_equivalent','create'].includes(action)||
+    Object.keys(details).some(key=>!['restore_version','action','expected','new_name'].includes(key))||
+    (action==='start')===Object.hasOwn(details,'expected')||(action==='separate')!==Object.hasOwn(details,'new_name'))throw error()
+  const expected=action==='start'?undefined:details.expected===null?null:restoreCandidate(details.expected)
+  if(action==='create'&&expected!==null||action!=='start'&&action!=='create'&&!expected)throw error()
+  const newName=action==='separate'?name(details.new_name):undefined
+  if(newName!==undefined&&(newName!==newName.trim()||newName.length>120))throw error()
+  return {action,expected,newName}
+}
+export function makeListRestoreDetails(saved:SavedListIntent,conflict:ReceiptRow,action:ListRestoreAction,newName?:string):Record<string,unknown>{
+  const review=parseListRestoreReview(conflict,saved)
+  if(conflict.subject_kind!=='list'||conflict.list_id!==saved.identity.listId||
+    !(conflict.choices as string[]).includes('restore_list')||(action==='start')===!!review)throw error()
+  const details={restore_version:1,action,...(review?{expected:review.candidate}:{}),
+    ...(newName===undefined?{}:{new_name:newName.trim()})}
+  const parsed=restoreDetails(details)
+  if(review){
+    const equal=review.candidate!==null&&sameListProperties(review.incoming,review.candidate)
+    if(parsed.action==='create'?review.candidate!==null:parsed.action==='adopt_equivalent'?!equal:
+      !review.candidate||equal||!['keep_existing','apply_incoming','separate'].includes(parsed.action))throw error()
+    if(parsed.newName&&listEquivalenceNameKey(parsed.newName)===listEquivalenceNameKey(review.incoming.name))throw error()
+  }
+  return details
+}
+
 /** No receipt projection may affect a different list or account. The
  * snapshots are retained for subsequent domain-specific reconciliation. */
 export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIntentReceipt {
@@ -225,6 +286,7 @@ export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIn
        (r.subject_kind==='list'&&r.subject_id!==r.list_id)||!Array.isArray(r.choices)||!r.choices.length||
        r.choices.some(v=>typeof v!=='string'||!v)||new Set(r.choices).size!==r.choices.length)throw error()
     entityId(r.subject_id);obj(r.observed)
+    parseListRestoreReview(r,saved)
   }
   for(const r of decisions){
     if(integer(r.conflict_revision)===0||typeof r.choice!=='string'||!r.choice)throw error()
@@ -234,8 +296,34 @@ export function parseListIntentReceipt(raw:unknown,saved:SavedListIntent):ListIn
     if(r.new_item_id!==null)entityId(r.new_item_id)
     if(r.result!==null){
       const result=obj(r.result)
-      if(result.choice!==r.choice||(r.new_list_id!==null&&result.new_list_id!==r.new_list_id))throw error()
-      if('equivalent_item_id' in result||'equivalent_snapshot' in result){
+      if(result.choice!==r.choice)throw error()
+      const details=obj(r.details)
+      if(r.choice==='restore_list'&&details.restore_version===1){
+        const {action,expected,newName}=restoreDetails(details),incoming=validateRestoreIncoming(result.incoming,saved)
+        if(scopes.length!==1||result.subject_id!==scopes[0]||
+          !lists.some(row=>row.list_id===scopes[0]&&row.outcome==='reconciled')||
+          (expected&&listEquivalenceNameKey(expected.name)!==listEquivalenceNameKey(incoming.name)))throw error()
+        const equivalent=Object.hasOwn(result,'equivalent_list_id')
+        const actual=restoreCandidate(equivalent?result.equivalent_snapshot:result.restored_snapshot)
+        if(scopes.includes(actual.id)||equivalent&&(actual.id===r.new_list_id||actual.id!==result.equivalent_list_id||
+          Object.hasOwn(result,'new_list_id')||Object.hasOwn(result,'restored_snapshot'))||
+          !equivalent&&(actual.id!==r.new_list_id||actual.id!==result.new_list_id||actual.revision!==0||
+            Object.hasOwn(result,'equivalent_snapshot')))throw error()
+        if(equivalent){
+          if(action==='create'||action==='separate'||(action!=='start'&&(!expected||actual.id!==expected.id||actual.name!==expected.name)))throw error()
+          if(action==='keep_existing'){
+            if(!expected||sameListProperties(incoming,expected)||!sameCandidate(actual,expected))throw error()
+          }else if(!sameListProperties(incoming,actual)||action==='apply_incoming'&&
+            (!expected||sameListProperties(incoming,expected)||actual.revision!==expected.revision+1)||
+            action==='adopt_equivalent'&&(!expected||!sameCandidate(actual,expected)))throw error()
+        }else if(!['start','create','separate'].includes(action)||
+          actual.kind!==incoming.kind||actual.symbol!==incoming.symbol||
+          actual.name!==(action==='separate'?newName:incoming.name.trim())||
+          expected?.id===actual.id||action==='separate'&&(!expected||sameListProperties(expected,incoming)||
+            listEquivalenceNameKey(actual.name)===listEquivalenceNameKey(incoming.name)))throw error()
+      }else if(r.new_list_id!==null){
+        if(result.new_list_id!==r.new_list_id||'equivalent_list_id' in result||'equivalent_snapshot' in result)throw error()
+      }else if('equivalent_item_id' in result||'equivalent_snapshot' in result){
         if(r.choice!=='restore_purchase'||scopes.length!==1||'new_item_id' in result)throw error()
         const actualId=entityId(result.equivalent_item_id),subject=entityId(result.subject_id)
         const actual=obj(result.equivalent_snapshot),details=obj(r.details)
@@ -306,7 +394,7 @@ export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,owne
     if(action==='inspect'){rpc='inspect_e4_list_receipt_v2';args={...base,p_nonce:identity.nonce}}
     else if(action==='resolve'){
       if(!choice||integer(choice.revision)===0)throw error()
-      rpc='resolve_e4_list_conflict_v2'
+      rpc=choice.choice==='restore_list'&&choice.details.restore_version===1?'resolve_e4_list_restore_v2':'resolve_e4_list_conflict_v2'
       args={...base,p_nonce:identity.nonce,p_conflict:entityId(choice.conflictId),p_revision:choice.revision,
         p_decision_nonce:entityId(choice.nonce),p_choice:name(choice.choice),p_details:obj(choice.details)}
     }else{
@@ -416,6 +504,12 @@ export function stageListIntentCommand(queue:ListIntentQueueState,action:'apply'
     entityId(decision.nonce);obj(decision.details)
     const conflict=receipt?.conflicts.find(c=>c.conflict_id===decision.conflictId&&c.revision===decision.revision)
     if(!conflict||!(conflict.choices as string[]).includes(decision.choice))throw error()
+    if(decision.choice==='restore_list'&&decision.details.restore_version===1){
+      const details=restoreDetails(decision.details)
+      const expected=makeListRestoreDetails(queue.saved,conflict,details.action,details.newName)
+      const expectedCandidate=restoreDetails(expected).expected
+      if(details.expected===undefined?expectedCandidate!==undefined:expectedCandidate===undefined||!sameCandidate(details.expected,expectedCandidate))throw error()
+    }else if(decision.choice==='restore_list'&&conflict.restore_review!==undefined)throw error()
   }
   if(action==='cancel'&&queue.command?.action==='resolve')throw error()
   return {...queue,delivery:'claimed',generation:queue.generation+1,command}

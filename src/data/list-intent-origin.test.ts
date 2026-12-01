@@ -224,3 +224,55 @@ it('validates removal proof scope, exact archive position and account switch',as
   rpc.mockImplementationOnce(async()=>{active=false;return {data:archived,error:null}})
   await expect(inspectRemovalEvidence({rpc} as never,ownerId,origin,itemId,()=>active)).rejects.toThrow()
 })
+
+
+describe('060 saved list restoration receipt and exact command',()=>{
+  const existing='11111111-1111-4111-8111-111111111111',reserved='22222222-2222-4222-8222-222222222222'
+  const conflictId='33333333-3333-4333-8333-333333333333'
+  const incoming={name:'Покупки',kind:'permanent',symbol:'🍎'}
+  const candidate={id:existing,name:'покупки',kind:'oneoff',symbol:'🎁',revision:4}
+  const conflict={conflict_id:conflictId,list_id:listId,subject_kind:'list',subject_id:listId,revision:2,
+    observed:{[listId]:{available:true,deleted:true,revision:5,name:'Покупки',kind:'permanent',items:{}}},
+    choices:['accept_current','restore_list'],restore_review:{incoming,candidate,reason:'conflict'}}
+  const raw={operation_id:operationId,state:'partial',effects:1,terminal_at:null,objects:[],lists:[],conflicts:[conflict],decisions:[]}
+  const saved={identity:{ownerId,listId,marker,nonce,operationId},payload:{nonce,mode:'all_purchased',source:{list_id:listId,marker},
+    expected:{source:{name:'Покупки',kind:'permanent',items:{}}},item_dependencies:{}}}
+  const details={restore_version:1,action:'keep_existing',expected:candidate}
+  const list={list_id:listId,base_revision:4,final_revision:5,outcome:'reconciled',target_list_id:null,
+    final_snapshot:conflict.observed[listId],provenance:'resolved'}
+  const decision={decision_id:operationId,conflict_id:conflictId,conflict_revision:2,choice:'restore_list',
+    details,new_list_id:reserved,new_item_id:null,result:{choice:'restore_list',subject_id:listId,incoming,
+      equivalent_list_id:existing,equivalent_snapshot:candidate}}
+  const terminal={...raw,state:'done',terminal_at:time,effects:2,lists:[list],conflicts:[],decisions:[decision]}
+  it('distinguishes reserved ID and actual independently scoped equivalent list',()=>{
+    expect(parseListIntentReceipt(raw,saved)).toMatchObject({conflicts:[conflict]})
+    expect(parseListIntentReceipt(terminal,saved)).toMatchObject({state:'done',decisions:[decision]})
+    for(const result of [{...decision.result,equivalent_list_id:reserved},
+      {...decision.result,equivalent_snapshot:{...candidate,revision:5}},
+      {...decision.result,equivalent_snapshot:{...candidate,id:listId}},
+      {...decision.result,new_list_id:reserved},{...decision.result,subject_id:existing}]){
+      expect(()=>parseListIntentReceipt({...terminal,decisions:[{...decision,result}]},saved)).toThrow()
+    }
+    expect(()=>parseListIntentReceipt({...terminal,lists:[]},saved)).toThrow()
+    expect(()=>parseListIntentReceipt({...raw,conflicts:[{...conflict,restore_review:{...conflict.restore_review,candidate:{...candidate,id:listId}}}]},saved)).toThrow()
+  })
+  it('requires the current review, sends versioned exact command and fences earlier retries after revision advances',async()=>{
+    const initial=initialListIntentQueue(saved,ownerId,nonce,listId,'all_purchased')
+    const claimed=stageListIntentCommand(initial,'apply')
+    const q=recordListIntentReceipt(claimed,parseListIntentReceipt(raw,saved),'apply')
+    const cmd={conflictId,revision:2,nonce:itemId,choice:'restore_list',details}
+    expect(()=>stageListIntentCommand(q,'resolve',{...cmd,details:{...details,expected:{...candidate,revision:3}}})).toThrow()
+    expect(()=>stageListIntentCommand(q,'resolve',{...cmd,details:{}})).toThrow()
+    const staged=stageListIntentCommand(q,'resolve',cmd)
+    const c=mock(terminal),transport=createListIntentTransport(c as never,ownerId,()=>true)
+    const receipt=await transport.resolve(staged.saved,staged.command!.decision!)
+    expect(c.rpc).toHaveBeenCalledExactlyOnceWith('resolve_e4_list_restore_v2',{
+      p_marker:marker,p_operation:operationId,p_nonce:nonce,p_conflict:conflictId,p_revision:2,
+      p_decision_nonce:itemId,p_choice:'restore_list',p_details:details})
+    expect(recordListIntentReceipt(staged,receipt,'resolve')).toMatchObject({receipt:{state:'done'}})
+    const changed={...conflict,revision:3,restore_review:{...conflict.restore_review,candidate:{...candidate,revision:5},reason:'changed'}}
+    const reopened=recordListIntentReceipt(staged,parseListIntentReceipt({...raw,conflicts:[changed]},saved),'inspect')
+    expect(reopened.command).toBeUndefined()
+    expect(()=>stageListIntentCommand(reopened,'resolve',cmd)).toThrow()
+  })
+})

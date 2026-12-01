@@ -24,13 +24,13 @@ export function mountListIntentWorkspace(storage:Storage,client:Pick<SupabaseCli
       counted:true,title:'Завершение списка',description:'Требуется сверка.'}
     const row=base&&work?.listIntent?projectIntentReview(base,work.listIntent,view,true):
       base&&work?.legacyReview?projectLegacyIntentReview(base,legacy,true):undefined
-    return <SyncWorkspace rows={row?[row]:[]} readiness="confirmed" onClose={()=>root.unmount()} onAction={async(id,action)=>{
+    return <SyncWorkspace rows={row?[row]:[]} readiness="confirmed" onClose={()=>root.unmount()} onAction={async(id,action,input)=>{
       if(work?.id!==id)throw new Error('Missing reviewed operation')
       const integration=createListIntentIntegration(storage,client,accountId,()=>true,refresh)
       if(work.legacyReview&&action==='legacy-intent-review'){
         setLegacy(await integration.actions.reviewLegacy?.(work.legacyReview))
       }else if(work.listIntent){
-        setView(await integration.actions.run(work.listIntent,work.listIds,action,view))
+        setView(await integration.actions.run(work.listIntent,work.listIds,action,view,input))
       }else throw new Error('Missing reviewed operation')
     }}/>
   }

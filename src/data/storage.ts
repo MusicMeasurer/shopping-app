@@ -3010,7 +3010,8 @@ export function createStorage(name = 'shopping-app') {
             }
             if(value===null)return // a later deletion is authoritative too
             if(deleted||value.revision<min){missing();return}
-            if(value.revision===min&&final&&(value.name!==final.name||value.kind!==final.kind))invalid()
+            if(value.revision===min&&final&&(value.name!==final.name||value.kind!==final.kind||
+              final.symbol!==undefined&&value.symbol!==final.symbol))invalid()
             if(known?.cloudRevision!==undefined&&value.revision<known.cloudRevision)invalid()
           }
           for(const result of receipt.lists){
@@ -3057,10 +3058,23 @@ export function createStorage(name = 'shopping-app') {
           for(const decision of receipt.decisions){
             if(decision.result===null)continue
             if(decision.new_list_id!==null){
-              const id=String(decision.new_list_id)
-              if(terminalScopes.has(id)||newLists.has(id)||busyLists.has(id)||editedLists.has(id))invalid()
+              const result=decision.result as Record<string,unknown>
+              const equivalent=typeof result.equivalent_list_id==='string'
+              const id=equivalent?String(result.equivalent_list_id):String(decision.new_list_id)
+              if(terminalScopes.has(id)||newLists.has(id))invalid()
+              // An independent target is not a destructive terminal scope.
+              // Its pending operations remain intact. Only the historical
+              // receipt and bounded feed revision are checked here.
+              if(equivalent){
+                const proof=result.equivalent_snapshot as Record<string,unknown>
+                if(listView(String(decision.new_list_id)))invalid()
+                assertLiveList(id,Number(proof.revision),false,proof)
+              }else{
+                const proof=result.restored_snapshot as Record<string,unknown>|undefined
+                if(busyLists.has(id)||editedLists.has(id))invalid()
+                assertLiveList(id,Number(proof?.revision??0),false,proof)
+              }
               newLists.add(id)
-              assertLiveList(id,0,false)
             }
             if(decision.new_item_id!==null){
               if(terminalScopes.size!==1)invalid()

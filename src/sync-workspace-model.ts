@@ -19,7 +19,7 @@ export interface SyncRow {
   description: string
   details?: readonly { label: string; value: string }[]
   children?: readonly { id: string; title: string; status: string }[]
-  actions?: readonly { id: string; label: string; disabled?: boolean }[]
+  actions?: readonly { id: string; label: string; disabled?: boolean; nameInput?: {initial:string} }[]
 }
 const priority: Record<SyncRowState, number> = { conflict: 0, error: 1, running: 2, waiting: 3 }
 export const syncGroups = [

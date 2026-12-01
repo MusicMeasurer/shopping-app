@@ -8,12 +8,13 @@ import './SyncWorkspace.css'
 // with an account key, supplies confirmed readiness and owns all mutations.
 export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy = false, actionError }: {
   rows: readonly SyncRow[]; readiness: SyncReadiness; entry?: SyncEntry; onClose: () => void
-  onAction: (rowId: string, actionId: string) => Promise<void>; busy?: boolean; actionError?: string
+  onAction: (rowId: string, actionId: string, input?:string) => Promise<void>; busy?: boolean; actionError?: string
 }) {
   const ordered = orderedSyncRows(rows)
   const [expanded, setExpanded] = useState<string>()
   const [running, setRunning] = useState(false)
   const [localError, setLocalError] = useState(false)
+  const [nameEdit,setNameEdit]=useState<{rowId:string;actionId:string;value:string}>()
   const runningRef = useRef(false)
   const nodes = useRef(new Map<string, HTMLButtonElement>())
   const initialized = useRef(false)
@@ -38,12 +39,12 @@ export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy 
       button?.focus({ preventScroll: true })
     }
   }, [rows, readiness, entry, expanded])
-  async function act(rowId: string, actionId: string) {
+  async function act(rowId: string, actionId: string, input?:string) {
     if (busy || runningRef.current) return
     runningRef.current = true
     setRunning(true)
     setLocalError(false)
-    try { await onAction(rowId, actionId) }
+    try { await onAction(rowId, actionId,input);setNameEdit(undefined) }
     catch { setLocalError(true) }
     finally { runningRef.current = false; setRunning(false) }
   }
@@ -71,8 +72,14 @@ export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy 
             {expanded === row.id && <div className="sync-workspace-details">
               {row.details?.map((detail,index) => <div key={index}><small>{detail.label}</small><div>{detail.value}</div></div>)}
               {row.children?.map(child => <div className="sync-workspace-child" key={child.id}><span>{child.title}</span><small>{child.status}</small></div>)}
-              {row.actions?.map(action => <button key={action.id} type="button" disabled={busy || running || action.disabled}
-                onClick={() => void act(row.id,action.id)}>{action.label}</button>)}
+              {row.actions?.map(action => action.nameInput&&nameEdit?.rowId===row.id&&nameEdit.actionId===action.id?
+                <form key={action.id} onSubmit={event=>{event.preventDefault();if(!action.disabled&&nameEdit.value.trim())void act(row.id,action.id,nameEdit.value.trim())}}>
+                  <label>Новое имя<input value={nameEdit.value} maxLength={120} required
+                    disabled={busy||running||action.disabled} onChange={event=>setNameEdit({...nameEdit,value:event.target.value})}/></label>
+                  <button type="submit" disabled={busy||running||action.disabled||!nameEdit.value.trim()}>Сохранить</button>
+                  <button type="button" disabled={running} onClick={()=>setNameEdit(undefined)}>Отмена</button>
+                </form>:<button key={action.id} type="button" disabled={busy || running || action.disabled}
+                  onClick={()=>action.nameInput?setNameEdit({rowId:row.id,actionId:action.id,value:action.nameInput.initial}):void act(row.id,action.id)}>{action.label}</button>)}
             </div>}
           </article>)}
         </div>

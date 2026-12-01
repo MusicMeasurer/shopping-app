@@ -1073,7 +1073,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const syncCountValue=syncOperationCount(syncRows)
   useEffect(()=>{ if(accountId) onSyncCount(accountId,syncCountValue) },[accountId,syncCountValue,onSyncCount])
   const syncReadiness: SyncReadiness = !itemSyncOnline || cloudStatus!=='connected'?'offline':!syncView.inventoryReady || shopping.loading || conflictsRead!==refreshRevision || draftsRead?.revision!==refreshRevision || draftsRead?.draft!==draftRevision?'loading':profileSyncState==='synced' && semanticLoaded && !semanticPending && !semanticPresented && !semanticError && !completionError && !cloudListError && !shopping.readError?'confirmed':'unconfirmed'
-  async function workspaceAction(rowId:string, actionId:string) {
+  async function workspaceAction(rowId:string, actionId:string,input?:string) {
     const row=workspaceRows.get(rowId)
     if(!row||!row.actions?.some(action=>action.id===actionId&&!action.disabled)) throw new Error('Action unavailable')
     const work=syncView.inventory.find(value=>value.id===rowId)
@@ -1113,7 +1113,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     }
     if(actionId.startsWith('intent-')&&work?.listIntent&&listIntentActions){
       const view=await listIntentActions.run(work.listIntent,work.listIds,actionId,
-        intentReview?.operationId===rowId?intentReview.view:undefined)
+        intentReview?.operationId===rowId?intentReview.view:undefined,input)
       setIntentReview(view?{operationId:rowId,view}:undefined)
       return
     }

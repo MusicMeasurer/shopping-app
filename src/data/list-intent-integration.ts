@@ -3,6 +3,8 @@ import { createListIntentWorker } from './list-intent-worker'
 import type { ListIntentQueueKey, Storage } from './storage'
 import type { SyncWork } from './list-sync-ledger'
 import { workspaceSemanticFeedEnabled } from './sync-event-runtime'
+import { cloudListEquivalenceEnabled } from './e4-list-equivalence'
+import { makeListRestoreDetails, type ListRestoreAction } from './list-intent-origin'
 
 export const listIntentCandidateEnabled = workspaceSemanticFeedEnabled && import.meta.env.VITE_LIST_INTENTS_V2 === 'true'
 
@@ -13,7 +15,7 @@ export type ListIntentReviewView=
 export type LegacyListIntentReviewView=NonNullable<Awaited<ReturnType<Worker['reviewLegacy']>>>
 export type ListIntentActions = {
   reviewLegacy?: Worker['reviewLegacy']
-  run(work:NonNullable<SyncWork['listIntent']>,listIds:readonly string[],action:string,view?:ListIntentReviewView):Promise<ListIntentReviewView|undefined>
+  run(work:NonNullable<SyncWork['listIntent']>,listIds:readonly string[],action:string,view?:ListIntentReviewView,input?:string):Promise<ListIntentReviewView|undefined>
 }
 export function createListIntentIntegration(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,isActive:()=>boolean,
   onChanged:(domainChanged?:boolean)=>void){
@@ -41,7 +43,7 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
   }
   const actions:ListIntentActions={
     reviewLegacy:worker.reviewLegacy,
-    async run(work,listIds,action,view){
+    async run(work,listIds,action,view,input){
       if(!isActive()||work.key.accountId!==accountId)throw new Error('Аккаунт изменился')
       const {key}=work
       const review=async ():Promise<ListIntentReviewView|undefined>=>{
@@ -73,6 +75,17 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
           throw new Error('Отмена недоступна.')
         await process(key,listIds,()=>worker.cancel(key))
         return
+      }
+      if(action.startsWith('intent-restore:')&&view?.kind==='claimed'){
+        if(!cloudListEquivalenceEnabled())throw new Error('Восстановление недоступно.')
+        const [,conflictId,revisionText,restoreAction]=action.split(':')
+        const receipt=view.review.receipt
+        const conflict=receipt.state==='unknown'?undefined:receipt.conflicts.find(row=>row.conflict_id===conflictId&&String(row.revision)===revisionText)
+        if(!conflict||view.review.fence)throw new Error('Конфликт изменился. Повторите сверку.')
+        const details=makeListRestoreDetails(view.review.local,conflict,restoreAction as ListRestoreAction,input)
+        const result=await process(key,listIds,()=>worker.resolve(key,{conflictId,revision:Number(conflict.revision),
+          nonce:crypto.randomUUID(),choice:'restore_list',details}))
+        return result.kind==='saved'&&result.state.receipt?.state!=='done'?review():undefined
       }
       if(action.startsWith('intent-choice:')&&view?.kind==='claimed'){
         const [,conflictId,choice]=action.split(':')
