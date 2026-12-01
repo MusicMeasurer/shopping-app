@@ -809,3 +809,9 @@ Exact [4539a3c](https://github.com/MusicMeasurer/shopping-app/commit/4539a3c339e
 ### 01.12 · В — результаты первого блока (не закрытие задачи)
 
 [Server exact afb6f50](https://github.com/MusicMeasurer/shopping-app/actions/runs/46653298044) success (059 step 66, authenticated disposable PostgreSQL after 058), CI 3/3. [Adapter exact 11495d0](https://github.com/MusicMeasurer/shopping-app/actions/runs/46654157757) CI 3/3, 580 unit passed / 5 skipped, 5 новых тестов. [Storage exact 5b58b7b](https://github.com/MusicMeasurer/shopping-app/actions/runs/46655095073): CI 3/3 success, 582 unit passed / 5 skipped, WebKit jobs success. 2 дополнительных unit tests root/decision/restart/replay and blocked draft deletion. UI/runtime activation, both restore paths, flag-on WebKit/Hosted and physical acceptance remain open. [Подробности и остаток](DEVELOPMENT-02.md#list-equivalence-first-slice-20261201).
+
+
+<a name="list-equivalence-runtime-tests-20261201"></a>
+### 01.12 · В — runtime и позднее восстановление, незавершённая приёмка
+
+[3ad8cd3 exact CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46656410090) 3/3 completed/success; [Recovery 46656410082](https://github.com/MusicMeasurer/shopping-app/actions/runs/46656410082) completed/success, шаг 66 updated 059 success, включая неизменяемое отклонение и nonce guard. [211f9c4 CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46658080873) unit failure: ошибочный ключ флага в новом тесте late restoration. [Исправленный exact a579cd8 CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46658151559): account-email: completed/success; unit-and-build: completed/success; e4-acceptance: completed/success; 585 unit passed / 5 skipped, build success. [Остаток и границы](DEVELOPMENT-02.md#list-equivalence-runtime-20261201). Сохранённое restore_list, флаг-on WebKit/Hosted и ФТ не зачтены; полигон и production без изменений.
