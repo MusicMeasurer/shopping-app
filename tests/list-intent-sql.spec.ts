@@ -86,7 +86,7 @@ async function fresh(page:Page,kind:Kind,body:(f:Fixture)=>Promise<void>,empty=f
           const id=origin.listId
           await db.bindAccountList(accountId,id,id)
           await db.cacheAccountListMetadata(accountId,[{id,ownerId:accountId,name:origin.snapshot.name,
-            kind:origin.snapshot.kind,position,revision:origin.snapshot.revision}])
+            kind:origin.snapshot.kind,position,revision:origin.snapshot.revision}],{partial:true})
           await db.importRemoteOnlyBatch(accountId,id,origin.snapshot.items.map(i=>({version:i.version,
             item:{id:i.id,listId:id,name:i.name,purchased:i.purchased,quantity:i.quantity??undefined,unit:i.unit??undefined,createdAt:Date.parse(i.createdAt)}})))
         }
