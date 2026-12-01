@@ -913,3 +913,9 @@ Exact [435b3d9](https://github.com/MusicMeasurer/shopping-app/commit/435b3d9c49b
 ### 02.12 · Pages 435b3d9/060
 
 [Pages 46742154726](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46742154726) build/deploy success; exact checkout и 5 flags, manifest/SW guards, artifact revision success. HTTP revision.txt exact 435b3d9c49be9e6022630ecd43e027e7039484d4; HTML timeout, iPhone не проверен. [Протокол](DEVELOPMENT-02.md#sync-ui-52-published-20261202), [П1–П4](../../08_IPHONE_ACCEPTANCE.md#sync-ui-52-physical-20261202). Физические результаты открыты.
+
+
+<a name="sync-ui-52-p1-cleanup-20261202"></a>
+### 02.12 · П1 принят, A очищен
+
+П1 принят по сообщению пользователя 01.12 21:01:30 UTC, exact installed SHA отдельно не измерен. Подготовка П2: A lab 060/v2, 196 done delete_list/310 effects, 196→0 списков, 114→0 покупок; архив 1048/1206 неизменён по digest, B 85/166, другие аккаунты сохранены, GC off. Readback success. [Подробный протокол](DEVELOPMENT-02.md#sync-ui-52-p1-cleanup-20261202). П2–П4 открыты; получение tombstones на iPhone ещё не подтверждено.
