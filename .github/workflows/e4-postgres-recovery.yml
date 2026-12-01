@@ -239,6 +239,8 @@ jobs:
         env:
           SYNC_UI_SQL: '1'
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1
+      - name: Rehearse 057 cloud symbol server foundation on isolated 056
+        run: python tests/recovery/test_e4_cloud_list_symbol.py
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
