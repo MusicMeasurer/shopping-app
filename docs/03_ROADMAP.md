@@ -330,3 +330,6 @@
 
 
 **Контрольная точка 01.12:** пользователь разрешил внедрить проверенное обновление cross-spawn 7.1.2 (08:02 UTC). e73af52, CI 3/3, audit 0 critical/high, 4 moderate, runtime 0. [Результаты](archive/2026-W49/TEST_RESULTS.md#sec-cross-spawn-fixed-20261201). Прежнее решение по Workbox остаётся действующим. UI, benchmark и итоговый exact Hosted v2 — открытый остаток 5.1.
+
+
+**Контрольная точка 01.12 · UI 5.1:** на 8c89199 устранены неадресные названия кнопок конфликтов, controlled WebKit test с real IndexedDB/worker подтверждает stale-choice, restart и явное сохранение двух новых покупок/списка. CI 3/3, 570 unit, 70 WebKit. [Отчёт и границы](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-named-conflict-20261201). Остальные UI-ветки, benchmark и итоговый Hosted открыты.
