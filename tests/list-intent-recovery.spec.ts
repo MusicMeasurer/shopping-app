@@ -415,3 +415,165 @@ for(const visible of [false,true])test('archive priority: real receipt, restart,
   await expect(page.getByText('Молоко — 2 л',{exact:true})).toHaveCount(1)
   await expect(notice).toHaveCount(0)
 })
+
+
+test('v2 deletion: named new purchases, stale choice refresh and explicit list preservation after restart',async({page})=>{
+  test.setTimeout(60_000)
+  const accountId=randomUUID(),listId=randomUUID(),otherId=randomUUID(),otherItemId=randomUUID(),marker=randomUUID(),
+    milkId=randomUUID(),breadId=randomUUID(),milkConflict=randomUUID(),breadConflict=randomUUID(),listConflict=randomUUID()
+  const key={accountId,remoteListId:listId,localListId:listId,operationId:randomUUID(),kind:'completion' as const}
+  const dbName='v2-named-conflict-'+randomUUID(),date=new Date().toISOString()
+  const fixture={accountId,listId,otherId,otherItemId,marker,milkId,breadId,key,dbName,date}
+  // Controlled RPC with the actual nested 048 observation shape. SQL
+  // concurrency and mutation semantics are covered independently.
+  const milk={name:'Молоко',purchased:false,quantity:1,unit:'л',version:1,deleted:false}
+  const bread={name:'Хлеб',purchased:false,quantity:null,unit:null,version:1,deleted:false}
+  const metadata=()=>({id:listId,owner_id:accountId,name:'Удаляемый список',kind:'oneoff',position:0,revision:milk.version+2})
+  const other={id:otherId,owner_id:accountId,name:'Другой список',kind:'permanent',position:1,revision:1}
+  const itemRow=(id:string,list_id:string,value:typeof milk|typeof bread)=>({
+    id,list_id,name:value.name,purchased:value.purchased,quantity:value.quantity,unit:value.unit,version:value.version,created_at:date,
+  })
+  const liveList=()=>({available:true,deleted:false,revision:metadata().revision,name:metadata().name,kind:metadata().kind,
+    items:{[milkId]:{...milk},[breadId]:{...bread}}})
+  const itemConflict=(id:string,conflict_id:string,value:typeof milk|typeof bread)=>({
+    conflict_id,list_id:listId,subject_kind:'item',subject_id:id,revision:value.version,
+    choices:['preserve','delete','archive'],observed:{list_available:true,list_deleted:false,item:{...value}},
+  })
+  const listIssue=()=>({conflict_id:listConflict,list_id:listId,subject_kind:'list',subject_id:listId,revision:1,
+    choices:['preserve'],observed:{[listId]:liveList()}})
+  const preserved=(id:string,value:typeof milk|typeof bread)=>{
+    const {deleted,...base}=value
+    return {item_id:id,list_id:listId,base_version:value.version,final_version:value.version,outcome:'preserved',
+      provenance:'resolved',base_snapshot:base,final_snapshot:{...value},archive_id:null,archive_ordinal:null,
+      destination_list_id:null,destination_item_id:null}
+  }
+  let operation='',phase=0
+  const objects:ReturnType<typeof preserved>[]=[],decisions:Record<string,unknown>[]=[]
+  const receipt=()=>({operation_id:operation,state:phase===4?'done':'conflict',effects:0,terminal_at:phase===4?date:null,
+    objects:[...objects],lists:phase===4?[{list_id:listId,base_revision:1,final_revision:metadata().revision,
+      outcome:'preserved',provenance:'resolved',target_list_id:null,final_snapshot:liveList()}]:[],
+    conflicts:phase<2?[itemConflict(milkId,milkConflict,milk),itemConflict(breadId,breadConflict,bread)]:
+      phase===2?[itemConflict(breadId,breadConflict,bread)]:phase===3?[listIssue()]:[],decisions:[...decisions]})
+  const calls:{method:string;args:Record<string,unknown>}[]=[]
+  await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+    calls.push({method,args})
+    if(method==='apply_e4_list_intent_v2'){
+      expect(args.p_marker).toBe(marker)
+      expect(operation).toBe('')
+      operation=String(args.p_operation)
+      return {data:receipt(),error:null}
+    }
+    if(method==='inspect_e4_list_receipt_v2'){
+      expect(args.p_operation).toBe(operation)
+      return {data:receipt(),error:null}
+    }
+    if(method==='inspect_e4_removal_v2')return {data:{status:'active',list_id:listId,item_id:null,expired:false,
+      revision:metadata().revision,kind:'oneoff'},error:null}
+    if(method==='snapshot_e4_account_changes')return {data:{position:String(metadata().revision),lists:[metadata(),other],
+      items:[itemRow(milkId,listId,milk),itemRow(breadId,listId,bread),itemRow(otherItemId,otherId,{...bread,name:'Независимая покупка'})]},error:null}
+    if(method==='resolve_e4_list_conflict_v2'){
+      expect(args).toMatchObject({p_marker:marker,p_operation:operation,p_nonce:key.operationId,p_choice:'preserve',p_details:{}})
+      const current=phase<2?milkConflict:phase===2?breadConflict:listConflict
+      expect(args.p_conflict).toBe(current)
+      expect(args.p_revision).toBe(phase===1?2:1)
+      if(phase===0){
+        // A concurrent edit invalidated the displayed revision. The
+        // server returns a refreshed conflict, not a successful choice.
+        milk.version=2;milk.quantity=3;phase=1
+        return {data:receipt(),error:null}
+      }
+      const subject=phase===1?milkId:phase===2?breadId:listId
+      if(phase===1)objects.push(preserved(milkId,milk))
+      if(phase===2)objects.push(preserved(breadId,bread))
+      decisions.push({decision_id:randomUUID(),conflict_id:current,conflict_revision:args.p_revision,choice:'preserve',
+        details:{},new_list_id:null,new_item_id:null,result:{choice:'preserve',subject_id:subject}})
+      phase++
+      return {data:receipt(),error:null}
+    }
+    throw new Error('Unexpected RPC '+method)
+  })
+  const script=await buildRecoveryHarness()
+  await page.goto('/shopping-app/')
+  await page.addScriptTag({content:script})
+  await page.evaluate(async f=>{
+    const db=window.recovery.createStorage(f.dbName)
+    const rpc={rpc:window.recoveryRpc} as never
+    const origin={ownerId:f.accountId,listId:f.listId,marker:f.marker,issuedAt:f.date,
+      snapshot:{name:'Удаляемый список',kind:'oneoff' as const,revision:1,items:[]}}
+    await db.bindAccountList(f.accountId,f.listId,f.listId)
+    await db.bindAccountList(f.accountId,f.otherId,f.otherId)
+    await db.cacheAccountListMetadata(f.accountId,[
+      {id:f.listId,ownerId:f.accountId,name:origin.snapshot.name,kind:'oneoff',position:0,revision:1},
+      {id:f.otherId,ownerId:f.accountId,name:'Другой список',kind:'permanent',position:1,revision:1}])
+    await db.saveAccountItem(f.accountId,{id:f.otherItemId,listId:f.otherId,name:'Независимая покупка',purchased:false,createdAt:Date.parse(f.date)})
+    await db.recordAccountItemVersion(f.accountId,f.otherId,f.otherItemId,1)
+    if(!await db.cacheAccountListOrigins(f.accountId,[origin]))throw new Error('Origin did not persist')
+    const saved=await window.recovery.makeSavedListIntent(origin,f.key.operationId,'delete_list')
+    await db.queueAccountCompletion({...f.key,mode:'delete_list',name:origin.snapshot.name,createdAt:Date.parse(f.date)},false,saved)
+    const result=await window.recovery.createListIntentWorker(db,rpc,f.accountId,()=>true).advance(f.key)
+    if(result.kind!=='saved'||result.state.receipt?.state!=='conflict')throw new Error('Expected durable conflict')
+    await db.close()
+  },fixture)
+  const mount=async()=>{
+    await page.reload()
+    await page.addScriptTag({content:script})
+    await page.evaluate(f=>{
+      window.recovery.mountListIntentWorkspace(window.recovery.createStorage(f.dbName),{rpc:window.recoveryRpc} as never,f.accountId)
+    },fixture)
+  }
+  const workspace=page.getByRole('dialog',{name:'Синхронизация'})
+  const read=()=>page.evaluate(async f=>{
+    const db=window.recovery.createStorage(f.dbName)
+    try{
+      const pending=await db.readAccountCompletionRequests(f.accountId)
+      return {pending,locked:await db.hasAccountSyncWork(f.accountId),items:await db.readAccountItems(f.accountId),
+        archive:await db.readAccountArchive(f.accountId)}
+    }finally{await db.close()}
+  },fixture)
+  const review=async()=>{
+    await workspace.getByRole('button',{name:'Сверить с облаком',exact:true}).click()
+    await expect(workspace.getByText('Сохранённое намерение',{exact:true})).toBeVisible()
+  }
+  const choose=async(name:string)=>{
+    const button=workspace.getByRole('button',{name:name+' · Сохранить',exact:true})
+    await expect(button).toHaveCount(1)
+    await button.click()
+  }
+  await mount()
+  await review()
+  await expect(workspace.getByRole('button',{name:'Хлеб · Сохранить',exact:true})).toBeVisible()
+  await expect(workspace.getByRole('button',{name:'Товар · Сохранить',exact:true})).toHaveCount(0)
+  await choose('Молоко')
+  await expect.poll(async()=>{const r=await read();return r.pending[0]?.v2?.receipt?.conflicts.find(c=>c.conflict_id===milkConflict)?.revision}).toBe(2)
+  const stale=await read()
+  expect(stale.locked).toBe(true)
+  expect(stale.pending[0].v2?.receipt?.objects).toEqual([])
+  expect(stale.archive).toBeNull()
+  await mount()
+  await review()
+  await expect(workspace.getByText(/Молоко · 3 л/)).toBeVisible()
+  await choose('Молоко')
+  await expect.poll(async()=>(await read()).pending[0]?.v2?.receipt?.objects.length).toBe(1)
+  await review()
+  await expect(workspace.getByRole('button',{name:'Молоко · Сохранить',exact:true})).toHaveCount(0)
+  await choose('Хлеб')
+  await expect.poll(async()=>(await read()).pending[0]?.v2?.receipt?.objects.length).toBe(2)
+  await review()
+  await expect(workspace.getByRole('button',{name:'Удаляемый список · Удалить',exact:true})).toHaveCount(0)
+  await choose('Удаляемый список')
+  await expect(workspace.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+  const final=await read()
+  expect(final.pending).toEqual([])
+  expect(final.locked).toBe(false)
+  expect(final.archive).toBeNull()
+  expect(final.items).toHaveLength(3)
+  expect(final.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({id:milkId,name:'Молоко',quantity:3,listId}),
+    expect.objectContaining({id:breadId,name:'Хлеб',listId}),
+    expect.objectContaining({id:otherItemId,name:'Независимая покупка',listId:otherId}),
+  ]))
+  expect(calls.filter(c=>c.method==='apply_e4_list_intent_v2')).toHaveLength(1)
+  expect(calls.filter(c=>c.method==='resolve_e4_list_conflict_v2').map(c=>[c.args.p_conflict,c.args.p_revision])).toEqual([
+    [milkConflict,1],[milkConflict,2],[breadConflict,1],[listConflict,1],
+  ])
+})

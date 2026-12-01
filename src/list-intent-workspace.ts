@@ -42,10 +42,23 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
       actions.push({id:'intent-cancel',label:'Отменить операцию',disabled:!online})
     if(!receiptNotRecorded&&!review.fence&&review.receipt.state!=='unknown'&&!work.canRetryCommand)for(const conflict of review.receipt.conflicts){
       const label=conflict.subject_kind==='list'?'Список':'Товар'
-      const snapshot=conflict.observed as {name?:unknown}
+      // SQL observations are scope-bound: ordinary item conflicts have
+      // observed.item; list/merge conflicts have observed[list_id].
+      // Never use a different item's name for a destructive choice.
+      const object=(value:unknown):Record<string,unknown>|undefined=>
+        value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:undefined
+      const snapshot=object(conflict.observed)
+      const list=object(snapshot?.[String(conflict.list_id)])
+      const observed=conflict.subject_kind==='item'?
+        object(snapshot?.item)??object(object(list?.items)?.[String(conflict.subject_id)]):list
+      const scope=review.comparison.find(row=>row.listId===conflict.list_id)
+      const item=scope?.items.find(row=>row.itemId===conflict.subject_id)
+      const fallback=conflict.subject_kind==='item'?(item?.current?.name??item?.before?.name):
+        (scope?.current?.name??scope?.before.name)
+      const title=[observed?.name,snapshot?.name,fallback].find((value):value is string=>
+        typeof value==='string'&&value.trim().length>0)??label
       for(const choice of conflict.choices as string[]){
         if(!Object.hasOwn(choiceLabels,choice))continue
-        const title=typeof snapshot.name==='string'?snapshot.name:label
         actions.push({id:'intent-choice:'+String(conflict.conflict_id)+':'+choice,label:title+' · '+choiceLabels[choice],disabled:!online})
       }
     }
