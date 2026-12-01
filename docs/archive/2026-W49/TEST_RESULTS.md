@@ -826,3 +826,9 @@ Exact [4539a3c](https://github.com/MusicMeasurer/shopping-app/commit/4539a3c339e
 ### Итог exact-проверок 5.1-В — 02.12.2026
 
 Ревизия [2ae264d](https://github.com/MusicMeasurer/shopping-app/commit/2ae264de20e77752bfb86781b5a3ec946e3611a1): [CI 46726481302](https://github.com/MusicMeasurer/shopping-app/actions/runs/46726481302) 3/3 success; 589 unit passed, 5 skipped, build success, 48 E4 WebKit + 22 account-email WebKit passed. [SQL 46726481091](https://github.com/MusicMeasurer/shopping-app/actions/runs/46726481091) success, шаг 67 (060) success; расширенные тесты конкурентного восстановления и эквивалентности подтверждены. Ранее открытый дополнительный контроль завершён. Feature-on browser (Г), Hosted (Д), физическая приёмка и публикация (5.2) не зачтены. IDB v25; миграции 057–060 остаются drafts, managed lab не менялся.
+
+
+<a name="feature-on-g-start-tests-20261201"></a>
+### 02.12 · Г — старт feature-on
+
+a25757d: [CI 46728119710](https://github.com/MusicMeasurer/shopping-app/actions/runs/46728119710) e4-acceptance: completed/success; unit-and-build: completed/success; account-email: completed/success; [SQL/WebKit 46728120145](https://github.com/MusicMeasurer/shopping-app/actions/runs/46728120145) restore-baseline: in_progress/open. Новые feature-on сценарии ещё не зачтены; сверить шаг 68. [Объём](DEVELOPMENT-02.md#feature-on-g-start-20261201).
