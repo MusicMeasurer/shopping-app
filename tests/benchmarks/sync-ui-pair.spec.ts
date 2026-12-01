@@ -26,13 +26,25 @@ const allowed:Record<string,string[]>={
   pull_e4_account_changes_v2:['p_account','p_after','p_limit','p_through'],
   push_e4_account_changes:['p_account','p_operations'],
   capture_e4_list_origin_v2:['p_list'],
+  capture_e4_merge_origins_v2:['p_source','p_target'],
+  apply_e4_list_intent_v2:['p_marker','p_operation','p_payload'],
+  inspect_e4_list_receipt_v2:['p_marker','p_operation','p_nonce'],
+  complete_e4_list:['p_operation','p_list','p_expected_revision','p_mode'],
+  read_e4_completion_tombstones:['p_operation'],
+  preview_e4_list_merge:['p_source','p_target'],
+  merge_e4_personal_lists:['p_operation','p_source','p_target','p_source_revision','p_target_revision','p_items'],
   apply_e4_item_change:['p_operation','p_list','p_action','p_item','p_name','p_purchased','p_expected_version','p_quantity','p_unit'],
 }
 function execute(v:Variant,owner:string,method:string,args:Record<string,unknown>,timed=false){
   if(!Object.hasOwn(allowed,method)||Object.keys(args).some(k=>!allowed[method].includes(k))||
      ('p_account'in args&&args.p_account!==owner))throw new Error('Unapproved benchmark RPC '+method)
-  const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+(k==='p_operations'?json(args[k]):lit(args[k])))
-  const query='SELECT public.'+method+'('+params.join(',')+');'
+  const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+(['p_operations','p_payload','p_items'].includes(k)?json(args[k]):lit(args[k])))
+  const invoke='public.'+method+'('+params.join(',')+')'
+  const query=method==='read_e4_completion_tombstones'?
+    "SELECT coalesce(jsonb_agg(to_jsonb(q)),'[]') FROM "+invoke+" q;":'SELECT '+invoke+';'
+  return timedQuery(v,owner,query,timed)
+}
+function timedQuery(v:Variant,owner:string,query:string,timed=true){
   const out=sql(v,"BEGIN; SET LOCAL ROLE authenticated; DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub',"+
     lit(owner)+",true); END $$;\n"+(timed?'\\timing on\n':'')+query+'\nCOMMIT;')
   const rows=out.split('\n'),times=rows.filter(l=>/^Time:/.test(l)).map(l=>Number(l.match(/[\d.]+/)?.[0]))
@@ -40,6 +52,36 @@ function execute(v:Variant,owner:string,method:string,args:Record<string,unknown
   if(timed&&(times.length!==2||times.some(n=>!Number.isFinite(n))))throw new Error('Missing psql statement/commit timings')
   return {data,sqlMs:times.reduce((a,b)=>a+b,0)}
 }
+
+type SelectSpec={table:string;columns:string;filters:{column:string;op:'eq'|'is'|'in';value:unknown}[];orders:{column:string;ascending:boolean}[];range:[number,number]}
+function queryRows(v:Variant,owner:string,q:SelectSpec){
+  const fields:Record<string,string[]>={
+    shopping_lists:['id','owner_id','revision','deleted_at','kind','name','position'],
+    shopping_items:['id','list_id','name','purchased','created_at','version','quantity','unit','deleted_at'],
+    e4_archive_completions:['id','owner_id','source_list_id','source_list_name','completed_at','operation_id'],
+    e4_archive_items:['completion_id','source_item_id','name','quantity','unit','ordinal'],
+  }
+  const allowed=fields[q.table],cols=q.columns.split(',')
+  if(!allowed||cols.some(c=>!allowed.includes(c))||q.orders.some(o=>!allowed.includes(o.column))||
+    q.filters.some(f=>!allowed.includes(f.column))||!q.range.every(Number.isSafeInteger)||
+    q.range[0]<0||q.range[1]<q.range[0]||q.range[1]-q.range[0]>=1000)throw Error('Invalid read bridge query')
+  const predicates=q.filters.map(f=>{
+    if(f.op==='eq')return f.column+'='+lit(f.value)
+    if(f.op==='is'&&f.value===null)return f.column+' IS NULL'
+    if(f.op==='in'&&Array.isArray(f.value)&&f.value.length&&f.value.length<=500)return f.column+' IN ('+f.value.map(lit).join(',')+')'
+    throw Error('Unsupported read bridge filter')
+  })
+  // Real authenticated RLS is applied by timedQuery. Additional scope
+  // checks prevent the synthetic bridge from accidentally widening reads.
+  if(q.table==='shopping_lists'||q.table==='e4_archive_completions')predicates.push('owner_id='+lit(owner))
+  if(q.table==='shopping_items')predicates.push('list_id IN (SELECT id FROM public.shopping_lists WHERE owner_id='+lit(owner)+')')
+  if(q.table==='e4_archive_items')predicates.push('completion_id IN (SELECT id FROM public.e4_archive_completions WHERE owner_id='+lit(owner)+')')
+  const statement="SELECT "+cols.join(',')+" FROM public."+q.table+" WHERE "+predicates.join(' AND ')+
+    (q.orders.length?" ORDER BY "+q.orders.map(o=>o.column+(o.ascending?' ASC':' DESC')).join(','):'')+
+    " OFFSET "+q.range[0]+" LIMIT "+(q.range[1]-q.range[0]+1)
+  return timedQuery(v,owner,"SELECT coalesce(jsonb_agg(to_jsonb(q)),'[]') FROM ("+statement+") q;")
+}
+
 type Fixture={owner:string;lists:string[];items:{id:string;listId:string;name:string;quantity:number;unit:string;purchased:boolean}[];added:string;retried:string;batch:string[];dbName:string}
 function fixture(n:number):Fixture{
   const owner=uid(),lists=[uid(),uid(),uid()]
@@ -64,11 +106,21 @@ async function bundle(v:Variant){
     "import {createStorage} from '/src/data/storage'",
     "import {flushAccountBatch} from '/src/data/account-batch'",
     "import {pullSemanticAccountFeed} from '/src/data/sync-event-runtime'",
-    ...(v2?["import {captureListOrigin} from '/src/data/list-intent-origin'"]:[]),
+    "import {createCloudCompletionCoordinator} from '/src/data/cloud-completion-coordinator'",
+    "import {previewCloudListMerge,applyCloudListMerge} from '/src/data/cloud-list-merge'",
+    "import {sameMergeSnapshot} from '/src/domain/list-merge'",
+    "import {fetchCloudListMetadata} from '/src/data/e4-cloud-list-metadata'",
+    "import {fetchRemoteItems} from '/src/data/remote-snapshot'",
+    "import {fetchCloudArchive} from '/src/data/cloud-archive'",
+    ...(v2?["import {captureListOrigin,captureMergeOrigins} from '/src/data/list-intent-origin'",
+      "import {createListIntentWorker} from '/src/data/list-intent-worker'"]:[]),
     "const v2="+v2,
     "const capture="+(v2?"captureListOrigin":"undefined"),
-    "let db,f",
-    "const client={rpc:(method,args)=>window.benchRpc(method,args)}",
+    "const capturePair="+(v2?"captureMergeOrigins":"undefined"),
+    "const worker="+(v2?"createListIntentWorker":"undefined"),
+    "let db,f,receiptMs=0,receiptCount=0",
+    "const openDb=()=>{const store=createStorage(f.dbName),original=store.commitAccountReceipt;store.commitAccountReceipt=async(...args)=>{const t=performance.now();try{return await original(...args)}finally{receiptMs+=performance.now()-t;receiptCount++}};return store}",
+    "const client={rpc:(method,args)=>window.benchRpc(method,args),from(table){const spec={table,columns:'',filters:[],orders:[],range:[0,999]};const q={select(c){spec.columns=c;return q},eq(column,value){spec.filters.push({column,op:'eq',value});return q},is(column,value){spec.filters.push({column,op:'is',value});return q},in(column,value){spec.filters.push({column,op:'in',value});return q},order(column,options){spec.orders.push({column,ascending:options?.ascending!==false});return q},range(a,b){spec.range=[a,b];return q},then(resolve,reject){return window.benchRead(spec).then(resolve,reject)}};return q}}",
     "const active=()=>true",
     "const pull=async()=>{if(!await pullSemanticAccountFeed(client,db,f.owner,active))throw Error('Feed unsupported')}",
     "const flush=()=>flushAccountBatch(db,client,f.owner,active,()=>{},undefined,undefined,v2)",
@@ -76,8 +128,12 @@ async function bundle(v:Variant){
     "const find=async id=>{const x=(await db.readAccountItems(f.owner)).find(i=>i.id===id);if(!x)throw Error('Missing item');return x}",
     "const check=async()=>{if((await db.readAccountPending(f.owner)).length)throw Error('Unexpected queued operation')}",
     "window.bench={init(value){f=value},async run(step){",
-    "const started=performance.now();",
-    "if(step==='cold_snapshot'){db=createStorage(f.dbName);await pull()}",
+    "receiptMs=0;receiptCount=0;const started=performance.now();",
+    "if(step==='cold_snapshot'){db=openDb();await pull()}",
+    "else if(step==='bind_profile'){const profile=await db.ensureLocalProfiles();await db.bindVerifiedLocalProfile(profile.activeProfileId,f.owner)}",
+    "else if(step==='prime_pair'){const p=await capturePair(client,f.owner,f.lists[0],f.lists[1],active);if(!await db.cacheAccountListOrigins(f.owner,[p.source,p.target]))throw Error('Origin pair rejected')}",
+    "else if(step==='complete'){const id=f.lists[0],op=crypto.randomUUID(),key={kind:'completion',accountId:f.owner,localListId:id,remoteListId:id,operationId:op};const req={...key,name:'Список 0',mode:'all_purchased',createdAt:Date.now()};if(v2){const saved=await db.prepareSavedListIntent(f.owner,id,op,'all_purchased');await db.queueAccountCompletion(req,false,saved);const w=worker(db,client,f.owner,active);const r=await w.advance(key);if(r.kind!=='saved'||r.state.receipt?.state!=='done'||!await w.reconcile(key))throw Error('Incomplete v2 completion')}else{await db.queueAccountCompletion(req);await createCloudCompletionCoordinator(db,client,f.owner,active).begin(id,id,'all_purchased',undefined,op,{name:'Список 0',kind:'permanent'});await pull();if(!await db.cacheAccountArchive(f.owner,await fetchCloudArchive(client)))throw Error('Archive not cached')}}",
+    "else if(step==='merge'){const [a,b]=f.lists,op=crypto.randomUUID(),source={localListId:a,remoteListId:a},target={localListId:b,remoteListId:b},expected=await db.readLocalListMerge(f.owner,a,b),choices=new Map();if(v2){const saved=await db.prepareSavedListIntent(f.owner,a,op,'merge',{targetLocalListId:b,choices});await db.queueLocalListMerge(f.owner,expected,choices,op,saved);const w=worker(db,client,f.owner,active),key={kind:'merge',accountId:f.owner,localListId:a,remoteListId:a,operationId:op};const r=await w.advance(key);if(r.kind!=='saved'||r.state.receipt?.state!=='done'||!await w.reconcile(key))throw Error('Incomplete v2 merge')}else{await db.queueLocalListMerge(f.owner,expected,choices,op);const merge=(await db.readQueuedListMerges(f.owner))[0];const preview=await previewCloudListMerge(client,source,target);if(!sameMergeSnapshot(expected,preview))throw Error('Merge snapshot changed');const prepared=await db.prepareQueuedListMerge(f.owner,merge,{sourceRevision:preview.sourceRevision,targetRevision:preview.targetRevision});if(!prepared)throw Error('Merge not durable');await applyCloudListMerge(client,preview,source,target,choices,op);const before=await fetchCloudListMetadata(client,f.owner),entries=[];for(let from=0;;from+=500){const rows=await fetchRemoteItems(client,b,false,{from,to:from+499});entries.push(...rows.map(({id,name,quantity,unit,purchased,createdAt,version})=>({item:{id,name,quantity,unit,purchased,listId:b,createdAt:Date.parse(createdAt)},version})));if(rows.length<500)break}const after=await fetchCloudListMetadata(client,f.owner);if(after.find(x=>x.id===b)?.revision!==before.find(x=>x.id===b)?.revision)throw Error('Merge target changed');await db.finishQueuedListMerge(f.owner,prepared,entries);await pull()}}",
     "else if(step==='prime_origin'){const o=await capture(client,f.owner,f.lists[0],active);if(!await db.cacheAccountListOrigins(f.owner,[o]))throw Error('Origin rejected')}",
     "else if(step==='add'){await db.saveAccountItemsToSync(f.owner,[add(f.added,'Добавленная покупка')]);await flush();await pull()}",
     "else if(step==='edit'){const base=await find(f.added);const ver=(await db.readAccountItemVersions(f.owner)).find(i=>i.itemId===base.id);await db.saveAccountEdit(f.owner,{kind:'cloud-update',operationId:crypto.randomUUID(),localListId:base.listId,remoteListId:base.listId,itemId:base.id,expectedVersion:ver.version,base,item:{...base,quantity:3}});await flush();await pull()}",
@@ -86,7 +142,8 @@ async function bundle(v:Variant){
     "else if(step==='batch120'){await db.saveAccountItemsToSync(f.owner,f.batch.map((id,i)=>add(id,'Пакет '+String(i).padStart(4,'0'))));await flush();await pull()}",
     "else if(step==='lost_reply'){await db.saveAccountItemsToSync(f.owner,[add(f.retried,'Повтор покупки')]);let failed=false;try{await flush()}catch(error){if(error?.message!=='Benchmark lost reply')throw error;failed=true}if(!failed)throw Error('Loss not observed');if((await db.readAccountPending(f.owner)).length!==1)throw Error('Queue not retained');await db.close();db=createStorage(f.dbName);await flush();await pull()}",
     "else throw Error('Unknown step');const ms=performance.now()-started;await check();return ms},",
-    "async state(){return {items:await db.readAccountItems(f.owner),position:await db.readAccountFeedPosition(f.owner)}},async close(){await db.close()}}"
+    "async stats(){const m=(await db.readAccountListMappings(f.owner)).find(x=>x.remoteListId===f.lists[0]);return {receiptMs,receiptCount,hasOrigin:!!m?.origin,originSteps:m?.originSteps?.length??0,originStepBytes:new TextEncoder().encode(JSON.stringify(m?.originSteps??[])).length}}",
+    ,"async state(){return {items:await db.readAccountItems(f.owner),position:await db.readAccountFeedPosition(f.owner),archive:await db.readAccountArchive(f.owner),requests:await db.readAccountCompletionRequests(f.owner),merges:await db.readQueuedListMerges(f.owner),activeLists:(await db.readAccountListMappings(f.owner)).filter(x=>x.metadata).map(x=>x.remoteListId)}},async close(){await db.close()}}"
   ].join('\n')
   const output=await build({root:v2?process.cwd():resolve('benchmark-baseline'),configFile:false,logLevel:'error',
     define:{'process.env.NODE_ENV':'"production"','import.meta.env.VITE_SYNC_EVENTS':'"true"'},
@@ -100,7 +157,7 @@ async function bundle(v:Variant){
 type Call={method:string;requestBytes:number;responseBytes:number;deliveredBytes:number;sqlMs:number;lost:boolean;operations?:string[]}
 type Sample={variant:Variant;size:number;sample:number;warmup:boolean;step:string;ms:number;calls:number;requestBytes:number;responseBytes:number;deliveredBytes:number;sqlMs:number;methods:Record<string,number>}
 const results:Sample[]=[]
-declare global{interface Window{bench:any;benchRpc(method:string,args:Record<string,unknown>):Promise<unknown>}}
+declare global{interface Window{bench:any;benchRpc(method:string,args:Record<string,unknown>):Promise<unknown>;benchRead(q:SelectSpec):Promise<unknown>}}
 const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value),'utf8')
 function logResult(s:Sample){results.push(s);console.log('BENCH_SAMPLE '+JSON.stringify(s))}
 async function exercise(browser:Browser,v:Variant,script:string,f:Fixture,size:number,sample:number,warmup:boolean){
@@ -191,4 +248,116 @@ test('paired legacy/v2 common sync paths, cold and warm',async({browser})=>{
     writeFileSync('benchmark-results.json',JSON.stringify(report,null,2))
     for(const row of summary)console.log('BENCH_SUMMARY '+JSON.stringify(row))
   }
+})
+
+
+type Measurement={variant:Variant;size:number;sample:number;warmup:boolean;step:string;mode:string;ms:number;calls:number;requestBytes:number;responseBytes:number;sqlMs:number;methods:Record<string,number>;receiptMs:number;receiptCount:number;hasOrigin:boolean;originSteps:number;originStepBytes:number}
+async function measureListPath(browser:Browser,v:Variant,script:string,f:Fixture,size:number,sample:number,step:'batch120'|'complete'|'merge',prime:boolean,results:Measurement[]){
+  seed(v,f)
+  const context=await browser.newContext({viewport:{width:390,height:844},deviceScaleFactor:3,isMobile:true,hasTouch:true,serviceWorkers:'block'})
+  try{
+    const page=await context.newPage()
+    let calls:Call[]=[]
+    await page.exposeFunction('benchRpc',async(method:string,args:Record<string,unknown>)=>{
+      await delay()
+      const {data,sqlMs}=execute(v,f.owner,method,args,true)
+      calls.push({method,requestBytes:bytes(args),responseBytes:bytes(data),deliveredBytes:bytes(data),sqlMs,lost:false})
+      return {data,error:null}
+    })
+    await page.exposeFunction('benchRead',async(q:SelectSpec)=>{
+      await delay()
+      const {data,sqlMs}=queryRows(v,f.owner,q)
+      calls.push({method:'read:'+q.table,requestBytes:bytes(q),responseBytes:bytes(data),deliveredBytes:bytes(data),sqlMs,lost:false})
+      return {data,error:null}
+    })
+    await page.route('**/sync-benchmark',route=>route.fulfill({contentType:'text/html',body:'<!doctype html><title>Isolated benchmark</title>'}))
+    await page.goto('http://127.0.0.1:4173/sync-benchmark')
+    await page.addScriptTag({content:script})
+    await page.evaluate(f=>window.bench.init(f),f)
+    const run=async(name:string)=>{
+      calls=[]
+      const ms=await page.evaluate(name=>window.bench.run(name),name)
+      const diag=await page.evaluate(()=>window.bench.stats())
+      const methods:Record<string,number>={}
+      for(const row of calls)methods[row.method]=(methods[row.method]??0)+1
+      const result={variant:v,size,sample,warmup:sample===0,step:name,mode:prime?'origin':'no_origin',ms,calls:calls.length,methods,
+        requestBytes:calls.reduce((n,r)=>n+r.requestBytes,0),responseBytes:calls.reduce((n,r)=>n+r.responseBytes,0),
+        sqlMs:calls.reduce((n,r)=>n+r.sqlMs,0),...diag}
+      return result as Measurement
+    }
+    await run('cold_snapshot')
+    if(step==='complete')await run('bind_profile')
+    if(prime){
+      const o=await run(step==='merge'?'prime_pair':'prime_origin')
+      expect(o.hasOrigin).toBe(true)
+      if(step!=='batch120'){results.push(o);console.log('BENCH_B_SAMPLE '+JSON.stringify(o))}
+    }
+    const result=await run(step)
+    const state=await page.evaluate(()=>window.bench.state())
+    expect(state.position).toBe(sql(v,'SELECT event_position FROM shoppingapp_internal.account_feed_positions WHERE account_id='+lit(f.owner)+';'))
+    expect(state.requests).toEqual([]);expect(state.merges).toEqual([])
+    if(step==='batch120'){
+      expect(result.receiptCount).toBe(120)
+      expect(result.hasOrigin).toBe(prime)
+      expect(result.originSteps).toBe(prime?120:0)
+      expect(state.items).toHaveLength(f.items.length+120)
+      expect(state.items.filter((i:any)=>f.batch.includes(i.id))).toHaveLength(120)
+    }else if(step==='complete'){
+      expect(state.activeLists).toContain(f.lists[0])
+      expect(state.items.filter((i:any)=>i.listId===f.lists[0])).toHaveLength(0)
+      expect(state.items).toHaveLength(10)
+      expect(state.archive).toHaveLength(1)
+      expect(state.archive[0].items).toHaveLength(size)
+      expect(state.archive[0].items.every((i:any)=>i.quantity===2&&i.unit==='л')).toBe(true)
+      expect(sql(v,'SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='+lit(f.owner)+';')).toBe(String(size))
+    }else{
+      expect(state.activeLists).not.toContain(f.lists[0])
+      expect(state.activeLists).toContain(f.lists[1])
+      expect(state.items.filter((i:any)=>i.listId===f.lists[1])).toHaveLength(size+5)
+      const expected=f.items.filter(i=>i.listId!==f.lists[2]).map(i=>i.name).sort()
+      expect(state.items.filter((i:any)=>i.listId===f.lists[1]).map((i:any)=>i.name).sort()).toEqual(expected)
+      expect(sql(v,'SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='+lit(f.owner)+';')).toBe('0')
+    }
+    const independent=f.items.filter(i=>i.listId===f.lists[2]).map(i=>i.id).sort()
+    expect(state.items.filter((i:any)=>i.listId===f.lists[2]).map((i:any)=>i.id).sort()).toEqual(independent)
+    expect(sql(v,'SELECT count(*) FROM public.shopping_items i JOIN public.shopping_lists l ON l.id=i.list_id WHERE l.owner_id='+lit(f.owner)+' AND i.deleted_at IS NULL AND l.deleted_at IS NULL;')).toBe(String(state.items.length))
+    results.push(result)
+    console.log('BENCH_B_SAMPLE '+JSON.stringify(result))
+    await page.evaluate(()=>window.bench.close())
+  }finally{await context.close();cleanup(v,f)}
+}
+function summarizeB(results:Measurement[],file:string){
+  const stats=(x:number[])=>{const a=[...x].sort((a,b)=>a-b);return {median:a[Math.floor(a.length/2)],min:a[0],max:a[a.length-1]}}
+  const keys=[...new Set(results.filter(r=>!r.warmup).map(r=>[r.variant,r.size,r.step,r.mode].join('|')))]
+  const summary=keys.map(key=>{
+    const group=results.filter(r=>!r.warmup&&[r.variant,r.size,r.step,r.mode].join('|')===key)
+    const [variant,size,step,mode]=key.split('|')
+    return {variant,size:Number(size),step,mode,n:group.length,ms:stats(group.map(r=>r.ms)),calls:stats(group.map(r=>r.calls)),
+      requestBytes:stats(group.map(r=>r.requestBytes)),responseBytes:stats(group.map(r=>r.responseBytes)),sqlMs:stats(group.map(r=>r.sqlMs)),
+      receiptMs:stats(group.map(r=>r.receiptMs)),receiptCount:stats(group.map(r=>r.receiptCount)),originSteps:stats(group.map(r=>r.originSteps)),originStepBytes:stats(group.map(r=>r.originStepBytes))}
+  })
+  writeFileSync(file,JSON.stringify({baseline:process.env.BENCH_BASELINE,candidate:process.env.BENCH_CANDIDATE,
+    syntheticRttMs:rttMs,transport:'local psql bridge; read request JSON includes bridge query spec, not wire bytes',samples:results,summary},null,2))
+  for(const row of summary)console.log('BENCH_B_SUMMARY '+JSON.stringify(row))
+}
+test('diagnostic: v2 batch with and without cached origin on fresh disposable accounts',async({browser})=>{
+  test.setTimeout(300_000)
+  const script=await bundle('v2'),results:Measurement[]=[]
+  try{
+    for(let i=0;i<=5;i++){
+      for(const prime of i%2?[false,true]:[true,false])
+        await measureListPath(browser,'v2',script,fixture(250),250,i,'batch120',prime,results)
+    }
+  }finally{summarizeB(results,'benchmark-diagnostic.json')}
+})
+test('list operations: paired completion and queued merge with verified terminal local state',async({browser})=>{
+  test.setTimeout(300_000)
+  const scripts={legacy:await bundle('legacy'),v2:await bundle('v2')},results:Measurement[]=[]
+  try{
+    for(const size of [25,250])for(const step of ['complete','merge'] as const)for(let i=0;i<=5;i++){
+      const f=fixture(size)
+      for(const v of (i%2?['v2','legacy']:['legacy','v2']) as Variant[])
+        await measureListPath(browser,v,scripts[v],f,size,i,step,v==='v2',results)
+    }
+  }finally{summarizeB(results,'benchmark-list-operations.json')}
 })

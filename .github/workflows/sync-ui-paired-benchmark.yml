@@ -125,13 +125,13 @@ jobs:
           test "$(psql -X -qAt -c 'SELECT enabled FROM shoppingapp_sync.evidence_gc_control')" = f
       - run: npx playwright install --with-deps webkit
       - run: npm run build
-      - name: Paired common sync paths on same runner
-        run: npx playwright test tests/benchmarks/sync-ui-pair.spec.ts --project=iphone-webkit --workers=1
+      - name: Paired diagnostic and list operations on same runner
+        run: npx playwright test tests/benchmarks/sync-ui-pair.spec.ts --project=iphone-webkit --workers=1 --grep 'diagnostic:|list operations:'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: sync-ui-paired-benchmark
           path: |
-            benchmark-results.json
+            benchmark-*.json
             test-results/
           if-no-files-found: ignore
