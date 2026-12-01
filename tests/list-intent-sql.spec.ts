@@ -515,3 +515,59 @@ test('SQL UI: confirmed merge before delayed source completion',async({page})=>{
     expect((await local(page,f)).items.filter(i=>i.listId===f.targetId)).toEqual(state.items.filter(i=>i.listId===f.targetId))
   })
 })
+
+
+// A restored list is a separate identity. A name collision must not
+// silently merge lists, overwrite the existing list or claim completion.
+// The collision branch is a safety regression, not acceptance of its UX.
+for(const occupied of [false,true]){
+  test('SQL UI: independent list recovery, original name occupied '+occupied,async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      const deletion=await prepare(page,f,'all_purchased','delete_list')
+      expect(remoteApply(f,deletion!).state).toBe('done')
+      const original=sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.listId}';`)
+      expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'conflict'}}})
+      let w=await mount(page,f);await review(w)
+      await choose(w,'Молоко · Принять текущее состояние')
+      await expect.poll(async()=>(await local(page,f)).requests[0]?.v2?.receipt?.conflicts
+        .some(c=>c.subject_kind==='list'&&c.choices.includes('restore_list')),{timeout:15000}).toBe(true)
+      if(occupied){
+        const revision=Number(sql(`SELECT revision FROM public.shopping_lists WHERE id='${f.targetId}';`))
+        rpc(f.accountId,'apply_e4_list_metadata',{p_operation:uid(),p_list:f.targetId,p_expected_revision:revision,p_name:'Исходный список'})
+      }
+      const target=sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.targetId}';`)
+      const targetItem=sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.targetItem}';`)
+      w=await mount(page,f);await review(w)
+      await choose(w,'Исходный список · Восстановить отдельный список')
+      if(occupied){
+        await expect(w.getByRole('alert')).toBeVisible({timeout:15000})
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toHaveCount(0)
+        const state=await local(page,f)
+        expect(state.requests).toHaveLength(1)
+        expect(state.locked).toBe(true)
+        expect(state.requests[0].v2?.receipt?.conflicts.some(c=>c.subject_kind==='list')).toBe(true)
+        expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${f.accountId}' AND deleted_at IS NULL;`)).toBe('2')
+        w=await mount(page,f)
+        await expect(w.getByLabel('Незавершённые операции')).toHaveText('1')
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toHaveCount(0)
+      }else{
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible({timeout:15000})
+        const state=await assertReleased(page,f,false,0)
+        const restored=state.mappings.find(m=>m.metadata?.name==='Исходный список')
+        expect(restored?.remoteListId).toBeTruthy()
+        expect([f.listId,f.targetId,f.otherId]).not.toContain(restored?.remoteListId)
+        const id=restored!.remoteListId
+        expect(sql(`SELECT id FROM public.shopping_lists WHERE owner_id='${f.accountId}' AND name='Исходный список' AND deleted_at IS NULL;`)).toBe(id)
+        expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${id}' AND deleted_at IS NULL;`)).toBe('0')
+        expect(state.items.filter(i=>i.listId===restored!.localListId)).toEqual([])
+        w=await mount(page,f)
+        await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
+        expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${f.accountId}' AND name='Исходный список' AND deleted_at IS NULL;`)).toBe('1')
+      }
+      expect(sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.listId}';`)).toBe(original)
+      expect(sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.targetId}';`)).toBe(target)
+      expect(sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.targetItem}';`)).toBe(targetItem)
+      expect(archives(f)).toEqual([])
+    })
+  })
+}
