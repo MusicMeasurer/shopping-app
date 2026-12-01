@@ -21,6 +21,9 @@ jobs:
           fetch-depth: 0
       - name: Confirm exact application source
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git rev-parse --is-inside-work-tree
           git diff --exit-code ac73896a8c5587d0f40b9d8cedf3ff663d9ab7f6 HEAD -- src cloud package.json package-lock.json vite.config.ts playwright.config.ts
       - uses: actions/setup-node@v4
         with:
