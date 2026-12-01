@@ -477,3 +477,12 @@ Read-only аудит 047: перечень 32 доступных функций,
 - 053–055 установлены закрыто. [Hosted legacy после установки 46534298932 attempt 2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46534298932/attempts/2) 2/2, зачёт на 5230ec5 по ранее документированной эквивалентности. [Подробности](SYNC_UI_43_CUTOVER.md#closed-install-053-055).
 - Сверка legacy: exact [1f3e157](https://github.com/MusicMeasurer/shopping-app/commit/1f3e1578513deb503245288aaa55ec27541c8b30), [CI 46557655953](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557655953) 3/3 и [Hosted 46557656182](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557656182) 2/2 — повторно сверены завершённые jobs/steps. Локальные 569 unit, build, целевые WebKit 3/3 — по отчёту Work, не повторялись. Подтверждена read-only семантика, но не реальная активация v2 и не физическая межверсионная приёмка. [Протокол](SYNC_UI_43_CUTOVER.md#legacy-read-only-review).
 - Ручная проверка очередей устройств — открыта, результат ещё не сообщён; не считать ФТ-17 выполненным. [Чек-лист](../../08_IPHONE_ACCEPTANCE.md#cutover-device-check). Никаких новых испытаний с записью или повторов уже принятых сценариев в документационной сессии.
+
+
+<a name="cutover-434-work-preflight-20261201"></a>
+
+## 01.12 · Повторный предконтроль SYNC-UI 4.3.4 в Work
+
+Точный кандидат [1f3e157](https://github.com/MusicMeasurer/shopping-app/commit/1f3e1578513deb503245288aaa55ec27541c8b30), опубликованная интеграционная ревизия [49242d5](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=49242d5) подтверждена HTTP. Локальная ревизия PWA на iPhone в этой проверке не измерялась. На точном кандидате перечитаны ранее успешные [CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557655953) и [Hosted legacy](https://github.com/MusicMeasurer/shopping-app/actions/runs/46557656182). Повторных CI, браузерных или Hosted запусков не было.
+
+Read-only SQL от postgres в shoppingapp-migration-lab: последняя миграция 20261201011454, фаза legacy, 15/15 совпадений тел, 20 служебных таблиц с RLS, четыре операторские проверки прошли, GC disabled, 0 заданий GC при двух штатных заданиях. 0/10 v2 RPC доступны authenticated, 0 anon, 0 service_role. Оба legacy wrapper доступны authenticated и закрыты anon/service_role. На момент снимка 0 других клиентских транзакций. [Проверка GitHub и точка продолжения](SYNC_UI_43_CUTOVER.md#cutover-hosted-launch-work-20261201).
