@@ -1,3 +1,4 @@
+import { assertListCreationDecision, parseListCreationReceipt, type ListCreationCandidate, type ListCreationDecision, type ListCreationReceipt } from './e4-list-equivalence'
 import { isItemSort, mergeListSort, type BoundListSortOperation, type ListSortOperation, type ListSortPreference } from '../domain/list-sort'
 import type { ItemSort } from '../domain/shopping'
 import { cloudListSymbolsEnabled, initialListSymbol, isListSymbol } from '../domain/list-symbols'
@@ -109,6 +110,11 @@ export interface AccountDraftList extends ShoppingListRecord {
   /** Frozen contract selector. Absence on a claimed draft means legacy RPC. */
   symbolProtocol?: true
   sortChoice?: ListSortOperation
+  /** Frozen before first 059 transport; absent on legacy claimed drafts. */
+  equivalenceProtocol?: true
+  creationConflict?: { candidate: ListCreationCandidate | null }
+  creationDecision?: ListCreationDecision
+  creationReceipt?: ListCreationReceipt
 }
 interface ScopedDraftList extends AccountDraftList { key: string }
 type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt' | 'symbol' | 'sortMode' | 'sortRevision'>
@@ -453,7 +459,8 @@ export function createStorage(name = 'shopping-app') {
   // v22 fences older senders which could dispatch drafts without a durable claim.
   // Existing drafts without explicit neverDispatched are conservatively immutable.
   // v23 excludes legacy senders before new immutable symbol payloads exist.
-  const database = openDB<ShoppingDB>(name, 24, {
+  // v25 fences pre-equivalence senders before a 059 creation/decision is frozen.
+  const database = openDB<ShoppingDB>(name, 25, {
     upgrade(db, oldVersion, _newVersion, tx) {
       if (!db.objectStoreNames.contains('installationIdentity')) db.createObjectStore('installationIdentity')
       if (!db.objectStoreNames.contains('accountDeletions')) db.createObjectStore('accountDeletions', { keyPath: 'accountId' })
@@ -1964,7 +1971,7 @@ export function createStorage(name = 'shopping-app') {
         const store = tx.objectStore('accountDraftLists')
         const key = accountKey(accountId, list.id)
         const existing = await store.get(key)
-        if (existing && !existing.nameConflict) throw new Error('Этот список уже ожидает синхронизации.')
+        if (existing && (!existing.nameConflict || existing.equivalenceProtocol)) throw new Error('Этот список уже ожидает синхронизации.')
         const name = list.name.trim()
         if (!name || name.length > 120) throw new Error('Введите название списка от 1 до 120 символов.')
         const [drafts, bindings] = await Promise.all([
@@ -1983,18 +1990,19 @@ export function createStorage(name = 'shopping-app') {
     },
     /** Freeze the creation payload before any network call. Old drafts remain
      * replayable, but never become editable merely because delivery is unknown. */
-    async claimAccountDraft(draft: AccountDraftList): Promise<AccountDraftList | undefined> {
+    async claimAccountDraft(draft: AccountDraftList, useEquivalence = false): Promise<AccountDraftList | undefined> {
       const tx = (await database).transaction(['accountDeletions', 'accountDraftLists'], 'readwrite')
       const store = tx.objectStore('accountDraftLists')
       const key = accountKey(draft.accountId, draft.id)
       const current = await store.get(key)
       if (await tx.objectStore('accountDeletions').get(draft.accountId) ||
-          !current || current.operationId !== draft.operationId || current.nameConflict) {
+          !current || current.operationId !== draft.operationId || (current.nameConflict && !current.creationDecision && !current.creationReceipt)) {
         await tx.done
         return undefined
       }
       const claimed = { ...current, neverDispatched: false,
-        ...(current.neverDispatched === true && cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}) }
+        ...(current.neverDispatched === true && cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}),
+        ...(current.neverDispatched === true && useEquivalence && isListSymbol(current.symbol) ? {equivalenceProtocol:true as const,symbolProtocol:true as const} : {}) }
       await store.put(claimed)
       await tx.done
       const { key: _key, ...record } = claimed
@@ -2049,15 +2057,81 @@ export function createStorage(name = 'shopping-app') {
       const key = accountKey(draft.accountId, draft.id)
       const current = await tx.store.get(key)
       const matched = current?.operationId === draft.operationId
-      if (matched) await tx.store.put({ ...current, nameConflict: true })
+      if (matched && !current.equivalenceProtocol) await tx.store.put({ ...current, nameConflict: true })
       await tx.done
       return matched
     },
-    async promoteAccountDraft(draft: AccountDraftList, remote: { id: string; ownerId: string; name: string; kind: ShoppingListRecord['kind']; position: number; symbol?: string }): Promise<string | undefined> {
-      if (remote.ownerId !== draft.accountId || remote.name !== draft.name || remote.kind !== draft.kind ||
-          (draft.symbolProtocol && remote.symbol !== draft.symbol))
+    /** Persist the exact root conflict or final receipt before touching any
+     * account items, mappings or prior completion intentions. */
+    async recordAccountDraftCreationReceipt(draft: AccountDraftList, receipt: ListCreationReceipt): Promise<boolean> {
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists'],'readwrite')
+      const done=tx.done
+      void done.catch(()=>{})
+      try {
+        const store=tx.objectStore('accountDraftLists')
+        const key=accountKey(draft.accountId,draft.id)
+        const current=await store.get(key)
+        if(await tx.objectStore('accountDeletions').get(draft.accountId) || !current ||
+          !current.equivalenceProtocol || current.neverDispatched!==false || current.operationId!==draft.operationId) {
+          await done;return false
+        }
+        // Revalidate the normalized receipt against the frozen local payload,
+        // including the exact persisted decision, never against a UI name.
+        const m=receipt.metadata
+        const parsed=parseListCreationReceipt({operation_id:receipt.operationId,conflict_operation_id:receipt.conflictOperationId,
+          owner_id:m.ownerId,outcome:receipt.outcome,incoming:receipt.incoming,candidate:receipt.candidate,
+          list_id:m.id,name:m.name,kind:m.kind,symbol:m.symbol,revision:m.revision,position:m.position,
+          sort_mode:m.sortMode,sort_revision:m.sortRevision},current,current.creationDecision)
+        if(current.creationReceipt) {
+          if(stableIntentJson(current.creationReceipt)!==stableIntentJson(parsed))throw new Error('Creation receipt changed')
+          await done;return true
+        }
+        if(parsed.outcome==='conflict') {
+          if(current.creationDecision)throw new Error('Unexpected root conflict after decision')
+          await store.put({...current,nameConflict:true,creationConflict:{candidate:parsed.candidate}})
+        } else await store.put({...current,creationReceipt:parsed})
+        await done
+        return true
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
+    async queueAccountDraftCreationDecision(accountId:string,id:string,rootOperationId:string,
+      expected:ListCreationCandidate|null,choice:ListCreationDecision['choice'],newName?:string):Promise<ListCreationDecision>{
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountCompletionRequests','accountCompletions'],'readwrite')
+      const done=tx.done
+      void done.catch(()=>{})
+      try{
+        const store=tx.objectStore('accountDraftLists')
+        const current=await store.get(accountKey(accountId,id))
+        if(await tx.objectStore('accountDeletions').get(accountId)||!current||!current.equivalenceProtocol||
+          current.operationId!==rootOperationId||!current.creationConflict||current.creationDecision||current.creationReceipt||
+          stableIntentJson(current.creationConflict.candidate)!==stableIntentJson(expected))
+          throw new Error('Конфликт списков изменился. Повторите сверку.')
+        // A completion of the draft was never an authorization to complete
+        // or delete the existing destination list.
+        if(choice!=='separate'&&choice!=='create'&&(
+          (await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)).some(row=>row.localListId===id)||
+          (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(row=>row.intent.localListId===id)))
+          throw new Error('Сначала разрешите незавершённое намерение по черновику.')
+        const decision:ListCreationDecision={operationId:crypto.randomUUID(),conflictOperationId:rootOperationId,expected,choice,
+          ...(newName===undefined?{}:{newName:newName.trim()})}
+        assertListCreationDecision(current,decision)
+        await store.put({...current,creationDecision:decision})
+        await done
+        return decision
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
+    async promoteAccountDraft(draft: AccountDraftList, remote: { id: string; ownerId: string; name: string; kind: ShoppingListRecord['kind']; position: number; symbol?: string; revision?:number; sortMode?:ItemSort; sortRevision?:number; updatedAt?:number },
+      receipt?:ListCreationReceipt): Promise<string | undefined> {
+      const adopting=receipt?.outcome==='equivalent'||receipt?.outcome==='adopted'
+      if (remote.ownerId!==draft.accountId || (receipt
+        ? !draft.equivalenceProtocol||receipt.outcome==='conflict'||receipt.metadata.ownerId!==draft.accountId||
+          remote.id!==receipt.metadata.id||remote.revision===undefined||remote.revision<receipt.metadata.revision||
+          !isListSymbol(remote.symbol)
+        : draft.equivalenceProtocol||remote.name!==draft.name||remote.kind!==draft.kind||
+          (draft.symbolProtocol&&remote.symbol!==draft.symbol)))
         throw new Error('Подтверждение создания не совпадает с локальным списком.')
-      const tx = (await database).transaction(['accountDeletions', 'accountDraftLists', 'accountListMappings', 'accountItems', 'accountOperations', 'accountCompletionRequests', 'accountSyncEvents'], 'readwrite')
+      const tx = (await database).transaction(['accountDeletions', 'accountDraftLists', 'accountListMappings', 'accountItems',
+        'accountOperations', 'accountCompletionRequests', 'accountCompletions','accountItemVersions','accountSyncEvents'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(draft.accountId)) throw new Error('Account data was deleted')
       const done = tx.done
       void done.catch(() => {})
@@ -2067,25 +2141,53 @@ export function createStorage(name = 'shopping-app') {
         const key = accountKey(accountId, draft.id)
         const current = await drafts.get(key)
         const mappings = tx.objectStore('accountListMappings')
-        const remoteMapping = (await mappings.index('byAccount').getAll(accountId)).find(row => row.remoteListId === remote.id)
+        const allMappings=await mappings.index('byAccount').getAll(accountId)
+        const remoteMapping = allMappings.find(row => row.remoteListId === remote.id)
         if (!current || current.operationId !== draft.operationId) {
           await done
           return remoteMapping?.localListId
         }
-        const localListId = remoteMapping?.localListId ?? draft.id
+        if(current.equivalenceProtocol && (!receipt || !current.creationReceipt ||
+          stableIntentJson(receipt)!==stableIntentJson(current.creationReceipt)))
+          throw new Error('Требуется сохранённая квитанция создания списка.')
+        const localListId = remoteMapping?.localListId ?? (adopting?remote.id:draft.id)
         const { name, kind, position } = remote
-        await mappings.put({ key: accountKey(accountId, localListId), accountId, localListId, remoteListId: remote.id,
-          metadata: remoteMapping?.metadata ?? { name, kind, position, ...(remote.symbol !== undefined ? { symbol: remote.symbol } : {}) },
-          ...(remoteMapping?.pendingSort?.length || current.sortChoice ? { pendingSort: [...(remoteMapping?.pendingSort ?? []), ...(current.sortChoice ? [current.sortChoice] : [])] } : {}),
-          symbol: remoteMapping?.metadata?.symbol ?? remote.symbol ?? (cloudListSymbolsEnabled() ? initialListSymbol(name) : draft.symbol) })
         const items = tx.objectStore('accountItems')
         const operations = tx.objectStore('accountOperations')
         const rows = (await items.index('byAccount').getAll(accountId)).filter(row => row.item.listId === draft.id)
+        if(receipt){
+          const requests=await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)
+          const intents=await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
+          const pending=await operations.index('byAccount').getAll(accountId)
+          if(allMappings.some(row=>row.localListId===draft.id&&row!==remoteMapping)||
+            remoteMapping&&!remoteMapping.metadata&&remoteMapping.cloudRevision!==undefined||
+            allMappings.some(row=>mergeTouches(row.pendingMerge,draft.id)||mergeTouches(row.pendingMerge,localListId))||
+            requests.some(row=>row.remoteListId===remote.id||adopting&&row.localListId===draft.id)||
+            intents.some(row=>row.intent.localListId===draft.id||row.intent.remoteListId===remote.id)||
+            pending.some(({operation:op})=>op.kind==='upsert'?op.item.listId===draft.id:
+              op.kind==='delete'?rows.some(row=>row.item.id===op.itemId):op.localListId===draft.id)||
+            adopting&&localListId===draft.id)
+            throw new Error('Требуется сверка незавершённых операций перед принятием списка.')
+          for(const row of rows)if(await tx.objectStore('accountItemVersions').get(accountKey(accountId,row.item.id)))
+            throw new Error('Нельзя перенести уже привязанную покупку.')
+        }
+        const incomingMetadata:ListMetadata={name,kind,position,
+          ...(remote.symbol===undefined?{}:{symbol:remote.symbol}),
+          ...(remote.updatedAt===undefined?{}:{updatedAt:remote.updatedAt}),
+          ...mergeListSort(remoteMapping?.metadata,remote)}
+        const metadata=receipt&&(!remoteMapping?.metadata||(remoteMapping.cloudRevision??-1)<=(remote.revision??-1))
+          ? incomingMetadata:remoteMapping?.metadata??incomingMetadata
+        await mappings.put({ ...remoteMapping,key: accountKey(accountId, localListId), accountId, localListId, remoteListId: remote.id,
+          metadata,
+          ...(receipt?{cloudRevision:Math.max(remoteMapping?.cloudRevision??0,remote.revision??0)}:{}),
+          ...(remoteMapping?.pendingSort?.length || current.sortChoice ? { pendingSort: [...(remoteMapping?.pendingSort ?? []), ...(current.sortChoice ? [current.sortChoice] : [])] } : {}),
+          symbol: metadata.symbol ?? remoteMapping?.symbol ?? remote.symbol ?? (cloudListSymbolsEnabled() ? initialListSymbol(name) : draft.symbol) })
         for (const row of rows) {
           const item = { ...row.item, listId: localListId }
           await items.put({ ...row, item })
           const operation: CloudPendingOperation = { kind: 'cloud-add', operationId: crypto.randomUUID(),
-            localListId, remoteListId: remote.id, itemId: item.id, item, preserveCreatedAt: true }
+            localListId, remoteListId: remote.id, itemId: item.id, item, preserveCreatedAt: true,
+            ...(adopting?{recoverEquivalent:true as const}:{}) }
           await operations.add({ key: accountKey(accountId, operation.operationId), accountId, operation, queuedAt: Date.now(), neverDispatched: true })
         }
         const requests = tx.objectStore('accountCompletionRequests')

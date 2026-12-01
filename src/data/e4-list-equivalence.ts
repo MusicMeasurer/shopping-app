@@ -62,7 +62,7 @@ function assertIntent(intent:ListCreationIntent) {
   if (!uuid.test(intent.accountId)||!uuid.test(intent.operationId)||intent.name!==intent.name.trim())
     throw new Error('Invalid list creation identity')
 }
-function assertDecision(intent:ListCreationIntent,decision:ListCreationDecision) {
+export function assertListCreationDecision(intent:ListCreationIntent,decision:ListCreationDecision) {
   if (!uuid.test(decision.operationId)||decision.operationId===intent.operationId||
       decision.conflictOperationId!==intent.operationId) throw new Error('Invalid list creation decision identity')
   const expected=decision.expected===null?null:snapshot(decision.expected)
@@ -83,7 +83,7 @@ function assertDecision(intent:ListCreationIntent,decision:ListCreationDecision)
 
 export function parseListCreationReceipt(raw:unknown,intent:ListCreationIntent,decision?:ListCreationDecision):ListCreationReceipt {
   assertIntent(intent)
-  if (decision) assertDecision(intent,decision)
+  if (decision) assertListCreationDecision(intent,decision)
   const row=record(raw), incoming=properties(row.incoming), candidate=snapshot(row.candidate)
   const operationId=decision?.operationId??intent.operationId
   const conflictOperationId=decision?intent.operationId:null
@@ -131,7 +131,7 @@ export async function createEquivalentCloudList(client:Pick<SupabaseClient,'rpc'
   return parseListCreationReceipt(data,intent)
 }
 export async function resolveCloudListCreation(client:Pick<SupabaseClient,'rpc'>,intent:ListCreationIntent,decision:ListCreationDecision) {
-  assertIntent(intent);assertDecision(intent,decision)
+  assertIntent(intent);assertListCreationDecision(intent,decision)
   const {data,error}=await client.rpc('resolve_e4_list_creation_conflict_v2',{
     p_operation:decision.operationId,p_conflict:intent.operationId,
     p_expected:decision.expected,p_choice:decision.choice,p_new_name:decision.newName??null

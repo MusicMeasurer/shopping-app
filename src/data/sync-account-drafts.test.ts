@@ -286,7 +286,7 @@ it('v23 initializes old symbols once and leaves frozen drafts, imports and queue
   try {
     expect(await upgraded.readLocalListChanges(accountA)).toEqual([pending])
     const actual=await openDB(dbName)
-    expect(actual.version).toBe(24)
+    expect(actual.version).toBe(25)
     expect(await actual.get('lists','groceries')).toMatchObject({symbol:'🥬'})
     expect(await actual.get('profileLists','p')).toMatchObject({record:{symbol:'🛒'}})
     expect(await actual.get('accountDraftLists',claimed.key)).toEqual(claimed)
@@ -335,4 +335,80 @@ it('keeps sort choices independent of the draft create receipt and retries after
     await reopened.cacheAccountListMetadata(accountA,[{id:remoteId,ownerId:accountA,name:list.name,kind:list.kind,position:0,revision:0,sortMode:'name-desc',sortRevision:3}])
     expect(await reopened.readLocalListMappings(accountA)).toMatchObject([{metadata:{sortMode:'name-desc',sortRevision:3}}])
   } finally {await reopened.close()}
+})
+
+it('059 freezes the root/choice and keeps target work and purchases when adopting an equivalent list',async()=>{
+  const {storage,dbName,list}=await fixture()
+  let reopened:ReturnType<typeof createStorage>|undefined
+  try {
+    const {parseListCreationReceipt}=await import('./e4-list-equivalence')
+    const initial=(await storage.readAccountDraftLists(accountA))[0]
+    const claimed=(await storage.claimAccountDraft(initial,true))!
+    expect(claimed).toMatchObject({operationId:initial.operationId,equivalenceProtocol:true,neverDispatched:false})
+    const targetId='existing-target'
+    await storage.bindAccountList(accountA,targetId,remoteId)
+    const current={id:remoteId,ownerId:accountA,name:list.name,kind:'permanent' as const,symbol:'🍎',
+      position:0,revision:4,sortMode:'recent' as const,sortRevision:0}
+    await storage.cacheAccountListMetadata(accountA,[current])
+    const targetItem=createItem(targetId,'Молоко'),draftItem=createItem(list.id,'Молоко')
+    await cloudAwareItemStore(storage,accountA).saveMany([targetItem])
+    await cloudAwareItemStore(storage,accountA).saveMany([draftItem])
+    await storage.queueLocalListChange(accountA,targetId,'rename','Другое имя')
+    const priorItemOps=await storage.readAccountPending(accountA)
+    const priorMetadataOps=await storage.readLocalListChanges(accountA)
+    const candidate={id:remoteId,name:current.name,kind:current.kind,symbol:current.symbol,revision:current.revision}
+    const incoming={name:claimed.name,kind:claimed.kind,symbol:claimed.symbol}
+    const wire={operation_id:claimed.operationId,conflict_operation_id:null,owner_id:accountA,outcome:'conflict',
+      incoming,candidate,list_id:remoteId,name:current.name,kind:current.kind,symbol:current.symbol,
+      revision:4,position:0,sort_mode:'recent',sort_revision:0}
+    const conflict=parseListCreationReceipt(wire,claimed)
+    expect(await storage.recordAccountDraftCreationReceipt(claimed,conflict)).toBe(true)
+    const decision=await storage.queueAccountDraftCreationDecision(accountA,list.id,claimed.operationId,candidate,'keep_existing')
+    await expect(storage.queueAccountDraftCreationDecision(accountA,list.id,claimed.operationId,candidate,'apply_incoming')).rejects.toThrow()
+    await storage.close()
+    reopened=createStorage(dbName)
+    const saved=(await reopened.readAccountDraftLists(accountA))[0]
+    expect(saved).toMatchObject({operationId:claimed.operationId,creationDecision:decision})
+    const final=parseListCreationReceipt({...wire,operation_id:decision.operationId,conflict_operation_id:claimed.operationId,outcome:'adopted'},saved,decision)
+    expect(await reopened.recordAccountDraftCreationReceipt(saved,final)).toBe(true)
+    const confirmed=(await reopened.readAccountDraftLists(accountA))[0]
+    expect(await reopened.promoteAccountDraft(confirmed,current,final)).toBe(targetId)
+    expect(await reopened.readAccountDraftLists(accountA)).toEqual([])
+    expect(await reopened.readAccountItems(accountA)).toEqual(expect.arrayContaining([targetItem,{...draftItem,listId:targetId}]))
+    expect(await reopened.readLocalListChanges(accountA)).toEqual(priorMetadataOps)
+    expect(await reopened.readAccountPending(accountA)).toEqual(expect.arrayContaining(priorItemOps))
+    expect(await reopened.readAccountPending(accountA)).toEqual(expect.arrayContaining([expect.objectContaining({
+      kind:'cloud-add',localListId:targetId,remoteListId:remoteId,itemId:draftItem.id,recoverEquivalent:true
+    })]))
+    const beforeReplay=await reopened.readAccountPending(accountA)
+    expect(await reopened.promoteAccountDraft(confirmed,current,final)).toBe(targetId)
+    expect(await reopened.readAccountPending(accountA)).toEqual(beforeReplay)
+    expect(await reopened.readAccountListMappings(accountB)).toEqual([])
+  }finally{await (reopened??storage).close()}
+})
+
+it('059 does not rebind a queued draft completion onto the matching existing list',async()=>{
+  const {storage,list}=await fixture()
+  try{
+    const {parseListCreationReceipt}=await import('./e4-list-equivalence')
+    const claimed=(await storage.claimAccountDraft((await storage.readAccountDraftLists(accountA))[0],true))!
+    const item=createItem(list.id,'Хлеб')
+    await cloudAwareItemStore(storage,accountA).saveMany([item])
+    const request={accountId:accountA,localListId:list.id,remoteListId:list.id,name:list.name,
+      operationId:crypto.randomUUID(),createdAt:1,mode:'delete_list' as const,confirmedMarked:false}
+    await storage.queueAccountCompletion(request,true)
+    const live={id:remoteId,ownerId:accountA,name:list.name,kind:list.kind,symbol:list.symbol,
+      position:0,revision:3,sortMode:'recent' as const,sortRevision:0}
+    const incoming={name:list.name,kind:list.kind,symbol:list.symbol}
+    const receipt=parseListCreationReceipt({operation_id:claimed.operationId,conflict_operation_id:null,owner_id:accountA,
+      outcome:'equivalent',incoming,candidate:{id:remoteId,...incoming,revision:3},list_id:remoteId,
+      ...incoming,revision:3,position:0,sort_mode:'recent',sort_revision:0},claimed)
+    expect(await storage.recordAccountDraftCreationReceipt(claimed,receipt)).toBe(true)
+    const saved=(await storage.readAccountDraftLists(accountA))[0]
+    await expect(storage.promoteAccountDraft(saved,live,receipt)).rejects.toThrow('Требуется сверка')
+    expect(await storage.readAccountItems(accountA)).toEqual([item])
+    expect(await storage.readAccountDraftLists(accountA)).toEqual([saved])
+    expect(await storage.readAccountCompletionRequests(accountA)).toMatchObject([{operationId:request.operationId,remoteListId:list.id}])
+    expect(await storage.readAccountPending(accountA)).toEqual([])
+  }finally{await storage.close()}
 })
