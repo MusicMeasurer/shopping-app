@@ -205,7 +205,7 @@ it('restores explicit late list metadata into a separate empty draft only with p
 })
 
 it('restores late metadata as a new independent intention even if a same-name cloud list appeared',async()=>{
-  for(const key of ['VITE_CLOUD_LIST_EQUIVALENCE','VITE_CLOUD_LIST_SORT','VITE_CLOUD_LIST_SYMBOLS','VITE_LIST_INTENT_V2','VITE_SYNC_EVENTS'])vi.stubEnv(key,'true')
+  for(const key of ['VITE_CLOUD_LIST_EQUIVALENCE','VITE_CLOUD_LIST_SORT','VITE_CLOUD_LIST_SYMBOLS','VITE_LIST_INTENTS_V2','VITE_SYNC_EVENTS'])vi.stubEnv(key,'true')
   const {storage,list}=await fixture()
   try{
     const oldLocal=crypto.randomUUID(),targetLocal=crypto.randomUUID(),targetRemote=crypto.randomUUID()
