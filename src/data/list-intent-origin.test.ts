@@ -257,7 +257,7 @@ describe('060 saved list restoration receipt and exact command',()=>{
     expect(()=>parseListIntentReceipt({...raw,conflicts:[{...conflict,restore_review:{...conflict.restore_review,candidate:{...candidate,id:listId}}}]},saved)).toThrow()
   })
   it('requires the current review, sends versioned exact command and fences earlier retries after revision advances',async()=>{
-    const initial=initialListIntentQueue(saved,ownerId,nonce,listId,'all_purchased')
+    const initial=await initialListIntentQueue(saved,ownerId,nonce,listId,'all_purchased')
     const claimed=stageListIntentCommand(initial,'apply')
     const q=recordListIntentReceipt(claimed,parseListIntentReceipt(raw,saved),'apply')
     const cmd={conflictId,revision:2,nonce:itemId,choice:'restore_list',details}

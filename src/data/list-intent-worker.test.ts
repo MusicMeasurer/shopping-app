@@ -774,3 +774,54 @@ it('records confirmed archive priority once, keeps the notice after restart and 
     'apply_e4_list_intent_v2','inspect_e4_list_receipt_v2','pull_e4_account_changes_v2'])
   await reopened.close()
 })
+
+
+it('060 reconciles an equivalent list without consuming the reserved ID or the independent destination queue',async()=>{
+  const {db,key,saved,item,envelope}=await fixture()
+  const account=key.accountId,list=key.remoteListId,target=crypto.randomUUID(),reserved=crypto.randomUUID()
+  const targetLocal='independent-destination'
+  await db.bindAccountList(account,targetLocal,target)
+  const targetMetadata={id:target,ownerId:account,name:'groceries',kind:'oneoff' as const,symbol:'🎁',position:1,revision:7,sortMode:'quantity-desc' as const,sortRevision:2}
+  const targetItem=createItem(targetLocal,'Tea')
+  await db.cacheAccountListMetadata(account,[targetMetadata])
+  await db.saveAccountItem(account,targetItem)
+  await db.recordAccountItemVersion(account,target,targetItem.id,1)
+  await db.queueLocalListChange(account,targetLocal,'rename','Renamed locally')
+  await db.queueAccountListSort(account,targetLocal,'name-asc')
+  const metadataQueue=await db.readLocalListChanges(account)
+  const sortQueue=await db.readPendingAccountListSorts(account)
+  const originalMapping=(await db.readAccountListMappings(account)).find(row=>row.remoteListId===target)
+  const base={name:item.name,purchased:true,version:1,quantity:null,unit:null}
+  const incoming={name:'Groceries',kind:'permanent',symbol:'🛒'}
+  const candidate={id:target,name:'groceries',kind:'oneoff',symbol:'🎁',revision:7}
+  const receipt={...envelope('done',2),objects:[{item_id:item.id,list_id:list,base_version:1,final_version:2,
+    outcome:'reconciled',provenance:'resolved',base_snapshot:base,final_snapshot:{...base,version:2,deleted:true},
+    archive_id:null,archive_ordinal:null,destination_list_id:null,destination_item_id:null}],
+    lists:[{list_id:list,base_revision:2,final_revision:3,outcome:'reconciled',provenance:'resolved',target_list_id:null,
+      final_snapshot:{available:true,deleted:true,revision:3,name:'Groceries',kind:'permanent',items:{}}}],
+    decisions:[{decision_id:crypto.randomUUID(),conflict_id:crypto.randomUUID(),conflict_revision:2,choice:'restore_list',
+      details:{restore_version:1,action:'keep_existing',expected:candidate},new_list_id:reserved,new_item_id:null,
+      result:{choice:'restore_list',subject_id:list,incoming,equivalent_list_id:target,equivalent_snapshot:candidate}}]}
+  const rpc=vi.fn().mockResolvedValueOnce({data:receipt,error:null})
+    .mockResolvedValueOnce({data:{position:'9',lists:[{id:target,owner_id:account,name:'groceries',kind:'oneoff',symbol:'🎁',
+      position:1,revision:7,sort_mode:'quantity-desc',sort_revision:2}],
+      items:[{id:targetItem.id,list_id:target,name:targetItem.name,purchased:false,quantity:null,unit:null,version:1,
+        created_at:new Date(targetItem.createdAt).toISOString()}]},error:null})
+  const worker=createListIntentWorker(db,{rpc} as never,account,()=>true)
+  try{
+    await worker.advance(key)
+    expect(await worker.reconcile(key)).toBe(true)
+    expect(await db.readAccountCompletionRequests(account)).toEqual([])
+    expect(await db.readAccountItems(account)).toEqual([targetItem])
+    const mappings=await db.readAccountListMappings(account)
+    expect(mappings.some(row=>row.remoteListId===reserved)).toBe(false)
+    expect(mappings.find(row=>row.remoteListId===list)?.metadata).toBeUndefined()
+    expect(mappings.find(row=>row.remoteListId===target)).toMatchObject({
+      localListId:targetLocal,remoteListId:target,metadata:originalMapping!.metadata,
+      pendingMetadata:originalMapping!.pendingMetadata,pendingSort:originalMapping!.pendingSort})
+    expect(await db.readLocalListChanges(account)).toEqual(metadataQueue)
+    expect(await db.readPendingAccountListSorts(account)).toEqual(sortQueue)
+    expect(await db.hasAccountSyncWork(account)).toBe(true)
+    expect(await db.readAccountArchive(account)).toBeNull()
+  }finally{await db.close()}
+})
