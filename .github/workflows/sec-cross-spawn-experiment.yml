@@ -49,7 +49,7 @@ jobs:
           assert.ok(row.integrity && row.resolved.startsWith('https://registry.npmjs.org/cross-spawn/'))
           assert.deepEqual({...next,packages:undefined},{...old,packages:undefined})
           NODE
-          git diff -- package-lock.json
+          diff -u /tmp/cross-spawn-baseline-lock.json package-lock.json || test "$?" -eq 1
           npm ci
           npm ls cross-spawn
       - name: Audit full and runtime trees
