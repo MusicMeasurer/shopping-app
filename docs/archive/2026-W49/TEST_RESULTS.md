@@ -840,3 +840,11 @@ a25757d: [CI 46728119710](https://github.com/MusicMeasurer/shopping-app/actions/
 Ревизия [a25757d61b6f31c155b52fbc1e1c68789cbc8da3](https://github.com/MusicMeasurer/shopping-app/commit/a25757d61b6f31c155b52fbc1e1c68789cbc8da3) совпадает с HEAD рабочей ветки. Пользователь сообщил об успехе 01.12 19:41 UTC (02.12 по календарю проекта), поручил проверить, зафиксировать и продолжить 19:42 UTC. Независимая сверка GitHub Actions: [CI 46728119710](https://github.com/MusicMeasurer/shopping-app/actions/runs/46728119710) 3/3 success, 589 unit passed / 5 skipped, build success, 48 E4 WebKit и 22 account-email WebKit passed; [Recovery 46728120145](https://github.com/MusicMeasurer/shopping-app/actions/runs/46728120145/job/142931668250) completed/success, шаги 64–68 success, прежний SQL/WebKit 21 passed, целевой feature-on step 68 — 2 passed (11.5s, 19:40:06 UTC), upload failure artifact skipped штатно. Disposable PostgreSQL, не managed lab, не Hosted и не физическая приёмка. Локальный прогон не выполнялся.
 
 Два сценария приняты в проверенном объёме: saved restore/edited independent name и symbol/sort offline/restart/equivalent draft на реальном SQL. Остаток и границы [в журнале разработки](DEVELOPMENT-02.md#feature-on-g-checkpoint-20261202). Это не закрытие всей Г/5.1.
+
+
+<a name="feature-on-g-draft-choices-20261202"></a>
+### 02.12 · Г — новый целевой кандидат (промежуточный результат)
+
+Exact [c17f38d](https://github.com/MusicMeasurer/shopping-app/commit/c17f38d6495c7ad358982e693cf659ca1750b74f), [CI 46730423364](https://github.com/MusicMeasurer/shopping-app/actions/runs/46730423364): jobs 3/3 success; 589 unit / 5 skipped, build, 48 E4 WebKit + 22 account-email WebKit. [Recovery 46730423238](https://github.com/MusicMeasurer/shopping-app/actions/runs/46730423238), job 142939935086 in_progress на момент проверки (step 61, 60 success). Три новых сценария и весь Г ещё не зачтены.
+
+[Объём](DEVELOPMENT-02.md#feature-on-g-draft-choices-20261202).
