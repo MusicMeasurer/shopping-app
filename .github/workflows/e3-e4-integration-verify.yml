@@ -17,6 +17,20 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - name: Inventory dependency advisories (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for scope in all runtime; do
+            args=()
+            if [[ "$scope" == runtime ]]; then args+=(--omit=dev); fi
+            report="$RUNNER_TEMP/npm-audit-$scope.json"
+            status=0
+            npm audit --json "${args[@]}" > "$report" || status=$?
+            echo "Audit scope: $scope (exit $status)"
+            node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (r.error || !r.metadata?.vulnerabilities || !r.vulnerabilities) { console.error("Audit inventory unavailable"); process.exit(1) } console.log(JSON.stringify({metadata:r.metadata,vulnerabilities:r.vulnerabilities},null,2))' "$report"
+            if [[ "$status" -gt 1 ]]; then exit "$status"; fi
+          done
       - run: npm test
       - run: npm run build
   e4-acceptance:
