@@ -333,3 +333,5 @@
 
 
 **Контрольная точка 01.12 · UI 5.1:** на 8c89199 устранены неадресные названия кнопок конфликтов, controlled WebKit test с real IndexedDB/worker подтверждает stale-choice, restart и явное сохранение двух новых покупок/списка. CI 3/3, 570 unit, 70 WebKit. [Отчёт и границы](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-named-conflict-20261201). Остальные UI-ветки, benchmark и итоговый Hosted открыты.
+
+**Контрольная точка 01.12 · 5.1:** единый пакет 12 SQL/WebKit на disposable PostgreSQL, 4db4d74 CI 3/3; общая подготовка первого пакета не прошла, исправлена на a854244, повторный запуск ed380f2. [Доказательства и остаток](archive/2026-W49/TEST_RESULTS.md#sync-ui-51-sql-batch-20261201). UI, benchmark и итоговый Hosted не закрыты.
