@@ -247,6 +247,11 @@ jobs:
         run: python tests/recovery/test_e4_list_equivalence.py
       - name: Rehearse 060 saved-intent list restoration on isolated 059
         run: python tests/recovery/test_e4_saved_list_restore.py
+      - name: Feature-on WebKit acceptance for list properties and equivalence on isolated 060
+        env:
+          SYNC_UI_SQL: '1'
+          SYNC_UI_FEATURES: '1'
+        run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'feature-on:'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

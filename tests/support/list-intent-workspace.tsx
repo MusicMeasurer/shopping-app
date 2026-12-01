@@ -1,7 +1,7 @@
 import { createAccountSync } from '../../src/data/account-sync'
 import { App } from '../../src/App'
 import { PurchaseHistory } from '../../src/PurchaseHistory'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { SyncWorkspace } from '../../src/SyncWorkspace'
@@ -52,10 +52,17 @@ export async function mountArchivePriorityApp(storage:Storage,accountId:string,l
 export function makeRecoverySqlClient():Pick<SupabaseClient,'rpc'|'from'>{
   const bridge=window as unknown as {
     recoveryRpc(method:string,args:Record<string,unknown>):Promise<unknown>
+    recoveryList(id:string):Promise<unknown>
     recoveryArchive(table:string,ids:string[],start:number,end:number):Promise<unknown>
   }
   return {rpc:(method:string,args:Record<string,unknown>)=>bridge.recoveryRpc(method,args),
     from:(table:string)=>{
+      if(table==='shopping_lists'){
+        let id:string|undefined
+        const query={select:()=>query,eq:(column:string,value:string)=>{if(column==='id')id=value;return query},
+          is:()=>query,maybeSingle:()=>{if(!id)throw new Error('Missing list identity');return bridge.recoveryList(id)}}
+        return query
+      }
       let ids:string[]=[]
       const query={select:()=>query,eq:()=>query,in:(_column:string,values:string[])=>{ids=values;return query},
         order:()=>query,range:(start:number,end:number)=>bridge.recoveryArchive(table,ids,start,end)}
@@ -75,6 +82,35 @@ export function mountNameConflictApp(storage:Storage,client:Pick<SupabaseClient,
         const listId=decision.change.listId
         await createAccountSync(storage,client,{accountId,localListId:listId,remoteListId:listId,isActive:()=>true}).resolveItemName(decision)
         setRevision(n=>n+1)
+      }}/>
+  }
+  createRoot(container).render(<Harness/>)
+}
+
+
+/** Feature-on production App and IndexedDB with explicit test orchestration.
+ * No AuthenticatedApp/network/session mock is represented as Hosted proof. */
+export async function mountFeatureListApp(storage:Storage,accountId:string){
+  await storage.migrateLegacyGuestToProfile()
+  await storage.markGuestCutoverReady()
+  await storage.ensureVerifiedAccountProfile(accountId)
+  const container=document.createElement('div')
+  document.body.replaceChildren(container)
+  function Harness(){
+    const [revision,setRevision]=useState(0)
+    const [maps,setMaps]=useState<Awaited<ReturnType<Storage['readLocalListMappings']>>>([])
+    const refresh=useCallback(()=>{
+      void storage.readLocalListMappings(accountId).then(rows=>{setMaps(rows);setRevision(n=>n+1)})
+    },[])
+    useEffect(refresh,[refresh])
+    const lists=maps.flatMap(row=>row.metadata?[{id:row.localListId,name:row.metadata.name,kind:row.metadata.kind,symbol:row.metadata.symbol}]:[])
+    return <App storage={storage} accountId={accountId} accountCloudLists={lists}
+      cloudBoundLists={Object.fromEntries(maps.map(row=>[row.localListId,row.remoteListId]))}
+      refreshRevision={revision} onQueued={refresh}
+      onCreateCloudList={async()=>{throw new Error('Legacy create is not allowed in feature-on test')}}
+      onChangeCloudList={async(id,action,value)=>{
+        await storage.queueLocalListChange(accountId,id,action,value)
+        refresh();return true
       }}/>
   }
   createRoot(container).render(<Harness/>)

@@ -18,6 +18,13 @@ const asActor=(owner:string,query:string)=>sql(`BEGIN; SET LOCAL ROLE authentica
   DO $$ BEGIN PERFORM set_config('request.jwt.claim.sub','${owner}',true); END $$;
   ${query}; COMMIT;`)
 const allowed:Record<string,readonly string[]>={
+  create_e4_list_equivalent_v2:['p_operation','p_name','p_kind','p_symbol'],
+  inspect_e4_list_creation_conflict_v2:['p_operation'],
+  resolve_e4_list_creation_conflict_v2:['p_operation','p_conflict','p_expected','p_choice','p_new_name'],
+  apply_e4_list_symbol_v2:['p_operation','p_list','p_expected_revision','p_symbol'],
+  apply_e4_list_sort_v2:['p_operation','p_list','p_sort_mode'],
+  add_e4_late_purchase_v2:['p_operation','p_list','p_item','p_name','p_purchased','p_quantity','p_unit','p_created_at'],
+  resolve_e4_list_restore_v2:['p_marker','p_operation','p_nonce','p_conflict','p_revision','p_decision_nonce','p_choice','p_details'],
   capture_e4_list_origin_v2:['p_list'],capture_e4_merge_origins_v2:['p_source','p_target'],
   apply_e4_list_intent_v2:['p_marker','p_operation','p_payload'],
   cancel_e4_list_intent_v2:['p_marker','p_operation','p_payload'],
@@ -34,7 +41,7 @@ const allowed:Record<string,readonly string[]>={
 function rpc(owner:string,method:string,args:Record<string,unknown>){
   if(!Object.hasOwn(allowed,method)||Object.keys(args).some(k=>!allowed[method].includes(k)))throw new Error('Unexpected RPC '+method)
   const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+
-    (k==='p_payload'||k==='p_details'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
+    (k==='p_payload'||k==='p_details'||k==='p_expected'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
   return JSON.parse(asActor(owner,`SELECT public.${method}(${params.join(',')})`))
 }
 function archive(owner:string,table:string,ids:string[],start:number,end:number){
@@ -74,6 +81,12 @@ async function fresh(page:Page,kind:Kind,body:(f:Fixture)=>Promise<void>,empty=f
     add(f,otherId,otherItem,'Хлеб',false,null,null)
     await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>({data:rpc(accountId,method,args),error:null}))
     await page.exposeFunction('recoveryArchive',(table:string,ids:string[],start:number,end:number)=>({data:archive(accountId,table,ids,start,end),error:null}))
+    await page.exposeFunction('recoveryList',(id:string)=>{
+      if(!/^[0-9a-f-]{36}$/.test(id))throw new Error('Invalid list identity')
+      const raw=asActor(accountId,`SELECT coalesce((SELECT to_jsonb(l) FROM public.shopping_lists l
+        WHERE id=${literal(id)} AND owner_id=${literal(accountId)} AND deleted_at IS NULL),'null'::jsonb)`)
+      return {data:JSON.parse(raw),error:null}
+    })
     f.script=await buildRecoveryHarness()
     await page.goto('/shopping-app/')
     await page.addScriptTag({content:f.script})
@@ -568,6 +581,144 @@ for(const occupied of [false,true]){
       expect(sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.targetId}';`)).toBe(target)
       expect(sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.targetItem}';`)).toBe(targetItem)
       expect(archives(f)).toEqual([])
+    })
+  })
+}
+
+
+// Only the new behavior is repeated with 057–060 installed. The original
+// 056 regression suite remains unchanged and is not run a second time.
+if(process.env.SYNC_UI_FEATURES==='1'){
+  test('feature-on: saved restore shows reviewed properties and accepts an edited independent name',async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      const deletion=await prepare(page,f,'all_purchased','delete_list')
+      expect(remoteApply(f,deletion!).state).toBe('done')
+      const original=sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.listId}';`)
+      expect(await advance(page,f)).toMatchObject({kind:'saved',state:{receipt:{state:'conflict'}}})
+      let w=await mount(page,f);await review(w)
+      await choose(w,'Молоко · Принять текущее состояние')
+      await expect.poll(async()=>(await local(page,f)).requests[0]?.v2?.receipt?.conflicts
+        .some(c=>c.subject_kind==='list'&&c.choices.includes('restore_list'))).toBe(true)
+      const revision=Number(sql(`SELECT revision FROM public.shopping_lists WHERE id='${f.targetId}';`))
+      rpc(f.accountId,'apply_e4_list_metadata',{p_operation:uid(),p_list:f.targetId,p_expected_revision:revision,p_name:'Исходный список',p_kind:'oneoff'})
+      rpc(f.accountId,'apply_e4_list_symbol_v2',{p_operation:uid(),p_list:f.targetId,p_expected_revision:revision+1,p_symbol:'🎁'})
+      rpc(f.accountId,'create_e4_list_equivalent_v2',{p_operation:uid(),p_name:'Исходный список (2)',p_kind:'permanent',p_symbol:'🛒'})
+      const target=sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.targetId}';`)
+      const targetItem=sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.targetItem}';`)
+      const archiveBefore=archives(f)
+      w=await mount(page,f);await review(w)
+      await choose(w,'Исходный список · Восстановить пустой список')
+      await expect(w.getByRole('button',{name:'Сохранить свойства существующего списка',exact:true})).toBeVisible()
+      await expect(w.getByRole('button',{name:'Применить свойства восстанавливаемого списка',exact:true})).toBeVisible()
+      await choose(w,'Сохранить оба списка')
+      await expect(w.getByLabel('Новое имя')).toHaveValue('Исходный список (3)')
+      await w.getByLabel('Новое имя').fill('Восстановленный список')
+      await w.getByRole('button',{name:'Сохранить',exact:true}).click()
+      await expect(w.getByText('Все данные синхронизированы',{exact:true})).toBeVisible({timeout:15000})
+      const state=await assertReleased(page,f,false,0)
+      const restored=state.mappings.find(m=>m.metadata?.name==='Восстановленный список')
+      expect(restored?.metadata).toMatchObject({kind:'permanent',symbol:'🛒'})
+      expect(state.items.filter(i=>i.listId===restored?.localListId)).toEqual([])
+      expect(sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.listId}';`)).toBe(original)
+      expect(sql(`SELECT row_to_json(l)::text FROM public.shopping_lists l WHERE id='${f.targetId}';`)).toBe(target)
+      expect(sql(`SELECT row_to_json(i)::text FROM public.shopping_items i WHERE id='${f.targetItem}';`)).toBe(targetItem)
+      expect(archives(f)).toEqual(archiveBefore)
+    })
+  })
+
+  test('feature-on: symbol and per-list sorting persist offline/restart and equivalent draft purchases reconcile on real SQL',async({page})=>{
+    await fresh(page,'permanent',async f=>{
+      add(f,f.listId,uid(),'Апельсин',false,3,'шт')
+      const syncSnapshot=async(dbName:string)=>page.evaluate(async({dbName,accountId})=>{
+        const r=window.recovery,db=r.createStorage(dbName)
+        try{
+          const batch=await r.readSyncEventBatch(r.makeRecoverySqlClient(),accountId,undefined,()=>true)
+          if(batch.kind!=='snapshot')throw new Error('Expected actual SQL snapshot')
+          const cursor=await db.readAccountFeedPosition(accountId)
+          if(!await db.applyAccountFeed(accountId,cursor,batch.position,batch.changes,true,()=>true,batch))throw new Error('Snapshot not applied')
+          return await db.readAccountFeedLists(accountId)
+        }finally{await db.close()}
+      },{dbName,accountId:f.accountId})
+      await syncSnapshot(f.dbName)
+      const mountApp=async()=>{
+        await page.evaluate(async f=>{
+          localStorage.setItem('shopping-workspace:'+f.accountId+':list',f.listId)
+          await window.recovery.mountFeatureListApp(window.recovery.createStorage(f.dbName),f.accountId)
+        },f)
+      }
+      await mountApp()
+      await page.getByRole('button',{name:'Исходный список',exact:true}).click()
+      await expect(page.getByRole('heading',{name:'Исходный список',exact:true})).toBeVisible()
+      await page.context().setOffline(true)
+      try{
+        await page.getByRole('button',{name:'Действия со списком',exact:true}).click()
+        await page.getByRole('menuitem',{name:'Изменить пиктограмму',exact:true}).click()
+        const picker=page.getByRole('dialog',{name:'Изменить пиктограмму'})
+        await picker.getByRole('button',{name:'Яблоко',exact:true}).click()
+        await picker.getByRole('button',{name:'Сохранить',exact:true}).click()
+        await expect(picker).toHaveCount(0)
+        await page.getByLabel('Сортировка товаров').selectOption('quantity-desc')
+        await expect(page.getByLabel('Сортировка товаров')).toHaveValue('quantity-desc')
+        expect(sql(`SELECT symbol,sort_mode FROM public.shopping_lists WHERE id='${f.listId}';`)).toBe('🛒|recent')
+      }finally{await page.context().setOffline(false)}
+      await page.reload();await page.addScriptTag({content:f.script});await mountApp()
+      await expect(page.getByLabel('Сортировка товаров')).toHaveValue('quantity-desc')
+      await page.getByRole('button',{name:'Действия со списком',exact:true}).click()
+      await page.getByRole('menuitem',{name:'Изменить пиктограмму',exact:true}).click()
+      const picker=page.getByRole('dialog',{name:'Изменить пиктограмму'})
+      await expect(picker.getByRole('button',{name:'Яблоко',exact:true})).toHaveAttribute('aria-pressed','true')
+      await picker.getByRole('button',{name:'Отмена',exact:true}).click()
+      // Explicit drain of the same durable commands via production adapters.
+      await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName),client=r.makeRecoverySqlClient()
+        try{
+          const changes=await db.readLocalListChanges(f.accountId)
+          if(changes.length!==1||changes[0].change.action!=='symbol')throw new Error('Expected durable symbol edit')
+          for(const change of changes){
+            const base=(await db.readAccountFeedLists(f.accountId)).find(row=>row.id===change.remoteListId)!
+            const prepared=await db.prepareLocalListChange(f.accountId,change,base)
+            await r.sendCloudListChange(client,prepared,change.operationId,change.change)
+            await db.finishLocalListChange(f.accountId,change)
+          }
+          if((await r.syncAccountListSorts(db,client,f.accountId,()=>true)).failed)throw new Error('Sort queue failed')
+        }finally{await db.close()}
+      },f)
+      const second=await syncSnapshot(f.dbName+'-second-device')
+      expect(second.find(row=>row.id===f.listId)).toMatchObject({symbol:'🍎',sortMode:'quantity-desc',sortRevision:1})
+      expect(second.find(row=>row.id===f.targetId)).toMatchObject({symbol:'🛒',sortMode:'recent',sortRevision:0})
+      await syncSnapshot(f.dbName)
+      // Independent intent: remote creation occurs only AFTER the local
+      // draft exists, as on another offline client. No automatic suffix.
+      await page.reload();await page.addScriptTag({content:f.script});await mountApp()
+      await page.getByRole('button',{name:'Новый список',exact:true}).click()
+      await expect(page.getByRole('heading',{name:'Список',exact:true})).toBeVisible()
+      await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Чай\nСахар')
+      await page.getByRole('button',{name:'Добавить товар'}).click()
+      await expect(page.getByRole('checkbox',{name:'Чай',exact:true})).toBeVisible()
+      await expect(page.getByRole('checkbox',{name:'Сахар',exact:true})).toBeVisible()
+      const draft=await page.evaluate(async f=>{
+        const db=window.recovery.createStorage(f.dbName)
+        try{return (await db.readAccountDraftLists(f.accountId))[0]}finally{await db.close()}
+      },f)
+      const target=rpc(f.accountId,'create_e4_list_equivalent_v2',{p_operation:uid(),p_name:draft.name,p_kind:draft.kind,p_symbol:draft.symbol}).list_id as string
+      const tea=uid();add(f,target,tea,'Чай',false,null,null)
+      const archived=archives(f)
+      const outcome=await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName),client=r.makeRecoverySqlClient()
+        try{
+          const result=await r.syncAccountDrafts(db,client,f.accountId,()=>true)
+          if(result.failed||result.nameConflict||result.promoted.length!==1)throw new Error('Equivalent draft promotion failed')
+          await r.flushAccountBatch(db,client as never,f.accountId,()=>true,()=>{},undefined,undefined,true)
+          return {result,pending:await db.readAccountPending(f.accountId),drafts:await db.readAccountDraftLists(f.accountId)}
+        }finally{await db.close()}
+      },f)
+      expect(outcome.result.promoted[0].remote.id).toBe(target)
+      expect(outcome.pending).toEqual([]);expect(outcome.drafts).toEqual([])
+      await syncSnapshot(f.dbName)
+      expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${f.accountId}' AND name='Список' AND deleted_at IS NULL;`)).toBe('1')
+      expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${target}' AND deleted_at IS NULL;`)).toBe('2')
+      expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${target}' AND id='${tea}' AND deleted_at IS NULL;`)).toBe('1')
+      expect(archives(f)).toEqual(archived)
     })
   })
 }
