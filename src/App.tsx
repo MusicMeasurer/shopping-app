@@ -1,8 +1,8 @@
 import type { LateOperationActions, LateReviewView } from './data/late-operation-review'
 import type { Item } from './domain/shopping'
-import { listIntentCandidateEnabled, type ListIntentActions, type ListIntentReviewView } from './data/list-intent-integration'
+import { listIntentCandidateEnabled, type ListIntentActions, type ListIntentReviewView, type LegacyListIntentReviewView } from './data/list-intent-integration'
 import { enqueueCandidateCompletion, enqueueCandidateMerge } from './data/list-intent-enqueue'
-import { projectIntentReview, projectLateOperation } from './list-intent-workspace'
+import { projectIntentReview, projectLateOperation, projectLegacyIntentReview } from './list-intent-workspace'
 import { createSemanticActionGate } from './domain/semantic-action-gate'
 import { SyncDiagnosticsControl } from './SyncDiagnosticsControl'
 import { markSync, syncDiagnosticsEnabled } from './data/sync-diagnostics'
@@ -992,8 +992,18 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   const [lateReview,setLateReview]=useState<{operationId:string;view:LateReviewView}>()
   const [intentReview,setIntentReview]=useState<{operationId:string;view:ListIntentReviewView}>()
+  const [legacyReview,setLegacyReview]=useState<LegacyListIntentReviewView>()
   for (const work of syncView.inventory) {
     const row = workspaceRows.get(work.id)
+    if(work.legacyReview&&row&&listIntentActions?.reviewLegacy){
+      const shown=legacyReview?.local.key
+      const same=shown?.accountId===work.legacyReview.accountId&&shown?.operationId===work.id&&
+        shown?.remoteListId===work.legacyReview.remoteListId&&shown?.localListId===work.legacyReview.localListId&&
+        shown?.kind===work.legacyReview.kind
+      workspaceRows.set(work.id,projectLegacyIntentReview(row,same?legacyReview:undefined,
+        itemSyncOnline&&cloudStatus==='connected'&&row.state!=='running'))
+      continue
+    }
     if(work.lateOperation&&row){
       workspaceRows.set(work.id,projectLateOperation(row,lateReview?.operationId===work.id?lateReview.view:undefined,
         !!lateOperationActions&&itemSyncOnline&&cloudStatus==='connected'))
@@ -1049,6 +1059,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       const view=await lateOperationActions.run(work.lateOperation,rowId,actionId,
         lateReview?.operationId===rowId?lateReview.view:undefined)
       setLateReview(view?{operationId:rowId,view}:undefined)
+      return
+    }
+    if(actionId==='legacy-intent-review'&&work?.legacyReview&&listIntentActions?.reviewLegacy){
+      setLegacyReview(undefined)
+      const review=await listIntentActions.reviewLegacy(work.legacyReview)
+      if(!review)throw new Error('Операция изменилась. Повторите сверку.')
+      setLegacyReview(review)
       return
     }
     if(actionId==='intent-discard-local'&&work?.listIntent&&work.listIntent.key.accountId===accountId){

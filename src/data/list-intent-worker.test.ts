@@ -678,3 +678,33 @@ it('retains the claimed immutable queue and list lock when the server refuses a 
     expect(rpc.mock.calls.filter(call=>call[0]==='apply_e4_list_intent_v2')).toHaveLength(1)
   }finally{await reopened.close()}
 })
+
+it('compares a claimed legacy completion after reload without adopting even a matching cloud state',async()=>{
+  const {db,name,key,item,request}=await fixture()
+  await db.discardUnsentListIntentReview(key,0)
+  await db.queueAccountCompletion(request,false)
+  const intent={...key,mode:request.mode,expectedRevision:2,itemIds:[item.id],createdAt:100}
+  await db.beginAccountCompletion(intent,true)
+  await db.close()
+  const reopened=createStorage(name)
+  try {
+    const rpc=vi.fn(async()=>({data:{position:'9',lists:[],items:[]},error:null}))
+    const work=(await reopened.readListSyncWork(key.accountId))[0]
+    expect(work.legacyReview).toEqual(key)
+    const worker=createListIntentWorker(reopened,{rpc} as never,key.accountId,()=>true)
+    const review=await worker.reviewLegacy(key)
+    expect(review).toMatchObject({local:{key,mode:'all_purchased',source:{revision:2,itemIds:[item.id],
+      items:[[item.id,'Milk',true,null,null]]}},server:[]})
+    expect(rpc.mock.calls).toEqual([['snapshot_e4_account_changes',{p_account:key.accountId}]])
+    expect(await reopened.readAccountCompletions(key.accountId)).toEqual([intent])
+    expect(await reopened.readAccountItems(key.accountId)).toEqual([item])
+    expect(await reopened.discardUnsentListIntentReview(key,0)).toBe(false)
+    await expect(worker.reviewLegacy({...key,accountId:crypto.randomUUID()})).rejects.toThrow('Аккаунт изменился')
+    expect(rpc).toHaveBeenCalledTimes(1)
+    rpc.mockImplementationOnce(async()=>{
+      await reopened.discardRejectedCompletion(intent)
+      return {data:{position:'10',lists:[],items:[]},error:null}
+    })
+    expect(await worker.reviewLegacy(key)).toBeUndefined()
+  } finally { await reopened.close() }
+})

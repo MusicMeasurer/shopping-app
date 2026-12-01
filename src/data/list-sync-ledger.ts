@@ -20,6 +20,7 @@ export interface SyncWork {
   completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
   listIntentItems?: readonly ListIntentItemEvidence[]
   lateOperation?: 'item'|'list'
+  legacyReview?: ListIntentQueueKey
   listIntent?: {
     key:ListIntentQueueKey
     canRetryCommand?:true

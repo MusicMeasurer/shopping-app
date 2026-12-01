@@ -2036,6 +2036,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
           if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
           return listIntentIntegration(currentAccount,client,stillActive).actions.run(work,listIds,action,view)
+        },reviewLegacy:async key=>{
+          const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
+          if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
+          return listIntentIntegration(currentAccount,client,stillActive).actions.reviewLegacy?.(key)
         }}:undefined}
       onRetryAccountSync={currentAccount && readyAccount === currentAccount ? retrySync : undefined}
       onRetryListSync={currentAccount && readyAccount === currentAccount ? (id, kinds, itemId) => void retryListSync(id, kinds, itemId) : undefined}

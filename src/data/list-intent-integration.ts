@@ -10,7 +10,9 @@ type Worker=ReturnType<typeof createListIntentWorker>
 export type ListIntentReviewView=
   | {kind:'claimed';review:NonNullable<Awaited<ReturnType<Worker['reviewClaimed']>>>}
   | {kind:'unsent';review:NonNullable<Awaited<ReturnType<Worker['reviewUnsent']>>>}
+export type LegacyListIntentReviewView=NonNullable<Awaited<ReturnType<Worker['reviewLegacy']>>>
 export type ListIntentActions = {
+  reviewLegacy?: Worker['reviewLegacy']
   run(work:NonNullable<SyncWork['listIntent']>,listIds:readonly string[],action:string,view?:ListIntentReviewView):Promise<ListIntentReviewView|undefined>
 }
 export function createListIntentIntegration(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,isActive:()=>boolean,
@@ -38,6 +40,7 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
     }finally{if(isActive()){ledger.changed();onChanged(domainChanged)}}
   }
   const actions:ListIntentActions={
+    reviewLegacy:worker.reviewLegacy,
     async run(work,listIds,action,view){
       if(!isActive()||work.key.accountId!==accountId)throw new Error('Аккаунт изменился')
       const {key}=work

@@ -138,6 +138,21 @@ export type ListIntentReview = Readonly<{
   target?:{listId:string;name:string;kind:ShoppingListRecord['kind'];items:readonly CompletionItems[number][]};
   mergeChoices?:readonly [string,MergeChoice][]
 }>
+type LegacyReviewScope = {
+  listId: string
+  revision: number
+  name?: string
+  kind?: ShoppingListRecord['kind']
+  itemIds: readonly string[]
+  items: readonly CompletionItems[number][]
+}
+export type LegacyListIntentReview = {
+  key: ListIntentQueueKey
+  mode: ListIntentMode
+  source: LegacyReviewScope
+  target?: LegacyReviewScope
+  merge?: Pick<QueuedListMerge, 'choices' | 'result' | 'source' | 'target'>
+}
 export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:number;snapshotFence:string;executionFence?:ListIntentFence;removals?:readonly RemovalEvidence[]}>
 export class TerminalFeedEvidenceMissing extends Error {
   constructor(){super('Недостаточно подтверждённых данных для завершения синхронизации')}
@@ -737,6 +752,9 @@ export function createStorage(name = 'shopping-app') {
           add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', !!merge.reviewOnly, undefined, undefined, 'merge')
           projectListIntent(rows.get(merge.operationId)!,{accountId,operationId:merge.operationId,
             ...merge.source,kind:'merge'},merge.v2,!!merge.reviewOnly)
+          if(!merge.v2&&!merge.reviewOnly&&merge.revisions)rows.get(merge.operationId)!.legacyReview={
+            accountId,operationId:merge.operationId,...merge.source,kind:'merge'
+          }
         }
       }
       const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
@@ -760,6 +778,10 @@ export function createStorage(name = 'shopping-app') {
           work.completionItems ??= intent.itemIds.map(id=>({id,archive:intent.mode==='marked_only'?undefined:
             intent.mode==='all_purchased'||intent.mode==='archive_purchased'}))
           work.canCancelList = false
+          if(!work.listIntent)work.legacyReview={
+            accountId,operationId:intent.operationId,localListId:intent.localListId,
+            remoteListId:intent.remoteListId,kind:'completion',
+          }
         }
       }
       for (const change of feed?.deferred ?? []) add('deferred:' + change.entity + ':' +
@@ -2353,6 +2375,40 @@ export function createStorage(name = 'shopping-app') {
         else if(mapping&&merge)await mappings.put({...mapping,pendingMerge:{...merge,v2:next}})
         await tx.done;return {kind:'saved',state:next}
       }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
+    },
+    /** A legacy review is evidence for display only. It cannot consume the old queue. */
+    async readLegacyListIntentReview(key:ListIntentQueueKey):Promise<LegacyListIntentReview|undefined>{
+      const tx=(await database).transaction(['accountDeletions','accountCompletions','accountCompletionRequests','accountListMappings'])
+      if(await tx.objectStore('accountDeletions').get(key.accountId)){await tx.done;return undefined}
+      const mapping=await tx.objectStore('accountListMappings').get(accountKey(key.accountId,key.localListId))
+      if(mapping?.remoteListId!==key.remoteListId){await tx.done;return undefined}
+      if(key.kind==='completion'){
+        const {intent}=(await tx.objectStore('accountCompletions').get(accountKey(key.accountId,key.operationId)))??{}
+        const request=await tx.objectStore('accountCompletionRequests').get(accountKey(key.accountId,key.remoteListId))
+        await tx.done
+        if(!intent||intent.accountId!==key.accountId||intent.operationId!==key.operationId||
+          intent.remoteListId!==key.remoteListId||intent.localListId!==key.localListId)return undefined
+        if(request&&(request.operationId!==key.operationId||request.localListId!==key.localListId||
+          request.mode!==intent.mode||request.reviewOnly||request.v2))return undefined
+        const selected=new Set(intent.itemIds)
+        return {key,mode:intent.mode,source:{listId:key.remoteListId,revision:intent.expectedRevision,
+          name:request?.name,kind:request?.localKind,itemIds:intent.itemIds,
+          items:request?(JSON.parse(request.items) as CompletionItems).filter(([id])=>selected.has(id)):[]}}
+      }
+      const merge=mapping.pendingMerge
+      const target=merge&&await tx.objectStore('accountListMappings').get(accountKey(key.accountId,merge.target.localListId))
+      await tx.done
+      if(!merge?.revisions||merge.operationId!==key.operationId||merge.v2||merge.reviewOnly||
+        merge.source.localListId!==key.localListId||merge.source.remoteListId!==key.remoteListId||
+        target?.remoteListId!==merge.target.remoteListId)return undefined
+      const scope=(metadata:ListMergeSnapshot['source'],listId:string,revision:number):LegacyReviewScope=>{
+        const items=merge.expected.items.filter(item=>item.listId===metadata.id)
+        return {listId,revision,name:metadata.name,kind:metadata.kind,itemIds:items.map(item=>item.id),
+          items:JSON.parse(completionItemSnapshot(items)) as CompletionItems}
+      }
+      return {key,mode:'merge',source:scope(merge.expected.source,merge.source.remoteListId,merge.revisions.sourceRevision),
+        target:scope(merge.expected.target,merge.target.remoteListId,merge.revisions.targetRevision),
+        merge:{choices:merge.choices,result:merge.result,source:merge.source,target:merge.target}}
     },
     /** Read the original local choice, never attach fresh server evidence
      * to this identifier. Claimed/unknown operations are NOT releasable here. */

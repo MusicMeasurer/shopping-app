@@ -1,5 +1,5 @@
 import { lateReviewCanAccept, lateReviewDestination, type LateReviewView } from './data/late-operation-review'
-import type { ListIntentReviewView } from './data/list-intent-integration'
+import type { ListIntentReviewView, LegacyListIntentReviewView } from './data/list-intent-integration'
 import type { SyncRow } from './sync-workspace-model'
 import type { SyncWork } from './data/list-sync-ledger'
 
@@ -66,6 +66,35 @@ export function projectIntentReview(row:SyncRow,work:NonNullable<SyncWork['listI
     actions.push({id:'intent-discard',label:'Снять неотправленную операцию'})
   }
   return {...row,state:status==='conflict'?'conflict':row.state,details,actions}
+}
+
+export function projectLegacyIntentReview(row:SyncRow,view:LegacyListIntentReviewView|undefined,online:boolean):SyncRow{
+  const actions=[{id:'legacy-intent-review',label:'Сверить с облаком',disabled:!online}]
+  const description='Исход прежней операции не подтверждён. Сверка показывает текущее состояние списка.'
+  if(!view)return {...row,description,actions}
+  const details:NonNullable<SyncRow['details']>[number][]=[{label:'Исход операции',value:'Неизвестен'}]
+  for(const old of [view.local.source,view.local.target]){
+    if(!old)continue
+    const list=view.server.find(change=>change.entity==='list'&&change.listId===old.listId)
+    const current=view.server.flatMap(change=>change.entity==='item'&&change.listId===old.listId&&change.item?[change.item]:[])
+    const before=(old.name??'Прежний список')+(old.kind?' · '+kindLabel(old.kind):'')
+    details.push({label:'Сохранённое намерение',value:before+' · версия '+old.revision+' · товаров: '+old.itemIds.length},
+      {label:'Сейчас в облаке',value:list?.entity==='list'&&list.metadata
+        ? list.metadata.name+' · версия '+list.metadata.revision+' · товаров: '+current.length
+        : 'Список недоступен'})
+    const show=(name:string,quantity:number|null|undefined,unit:string|null|undefined,purchased:boolean)=>
+      [name,quantity==null?'':[quantity,unit].filter(value=>value!=null).join(' '),purchased?'куплено':'не куплено']
+        .filter(Boolean).join(' · ')
+    const byId=new Map(current.map(item=>[item.id,item]))
+    const savedById=new Map(old.items.map(item=>[item[0],item]))
+    for(const id of old.itemIds){
+      const saved=savedById.get(id),item=byId.get(id)
+      details.push({label:'Сохранённый товар → сейчас',value:
+        (saved?show(saved[1],saved[3],saved[4],saved[2]):'Сохранённый товар '+id)+' → '+
+        (item?show(item.name,item.quantity,item.unit,item.purchased):'не виден в списке')})
+    }
+  }
+  return {...row,description,details,actions}
 }
 
 export function projectLateOperation(row:SyncRow,view:LateReviewView|undefined,online:boolean):SyncRow{

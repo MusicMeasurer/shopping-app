@@ -8,7 +8,8 @@ import { applyCloudListMerge } from './cloud-list-merge'
 import { ListMergeConflict } from '../domain/list-merge'
 
 const accountId = 'account-a'
-async function fixture() {
+async function fixture(account = accountId) {
+  const accountId=account
   const name = 'local-merge-' + crypto.randomUUID()
   const db = createStorage(name)
   const source = { id: crypto.randomUUID(), ownerId: accountId, name: 'Поездка', kind: 'oneoff' as const, position: 0, revision: 1 }
@@ -230,4 +231,28 @@ it('still recognizes an explicit legacy domain conflict rather than generic acce
   try {
     for(let i=0;i<2;i++)await expect(applyCloudListMerge({rpc} as never,snapshot,a,b,new Map(),operationId)).rejects.toBeInstanceOf(ListMergeConflict)
   }finally{await db.close()}
+})
+
+it('reads both saved legacy merge scopes and keeps the original prepared request',async()=>{
+  const owner=crypto.randomUUID()
+  const {db,source,target,expected,operationId,sourceItem,targetItem}=await fixture(owner)
+  try {
+    const key={accountId:owner,operationId,localListId:source.id,remoteListId:source.id,kind:'merge' as const}
+    await db.queueLocalListMerge(owner,expected,new Map(),operationId)
+    const [queued]=await db.readQueuedListMerges(owner)
+    expect(await db.readLegacyListIntentReview(key)).toBeUndefined()
+    const prepared=await db.prepareQueuedListMerge(owner,queued,{sourceRevision:2,targetRevision:4})
+    expect((await db.readListSyncWork(owner))[0].legacyReview).toEqual(key)
+    const rpc=vi.fn(async()=>({data:{position:'12',lists:[
+      {id:target.id,owner_id:owner,name:'Дом',kind:'permanent',position:1,revision:5},
+      {id:crypto.randomUUID(),owner_id:owner,name:'Отдельный',kind:'permanent',position:2,revision:1},
+    ],items:[]},error:null}))
+    const worker=createListIntentWorker(db,{rpc} as never,owner,()=>true)
+    expect(await worker.reviewLegacy(key)).toMatchObject({local:{key,source:{listId:source.id,revision:2,itemIds:[sourceItem.id]},
+      target:{listId:target.id,revision:4,itemIds:[targetItem.id]},merge:{choices:[]}},
+      server:[{entity:'list',listId:target.id}]})
+    expect(await db.readQueuedListMerges(owner)).toEqual([prepared])
+    expect(await db.readAccountItems(owner)).toEqual(expect.arrayContaining([sourceItem,targetItem]))
+    expect(rpc.mock.calls).toEqual([['snapshot_e4_account_changes',{p_account:owner}]])
+  } finally { await db.close() }
 })

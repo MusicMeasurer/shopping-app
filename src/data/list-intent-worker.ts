@@ -5,7 +5,7 @@ import { readSyncEventBatch } from './sync-event-feed'
 import { fetchReceiptArchives } from './cloud-archive'
 import { createListIntentTransport,inspectRemovalEvidence,type ListIntentDecision,type ListIntentQueueState,type ListIntentReceipt } from './list-intent-origin'
 
-type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readTerminalFeedBoundary'|'applyAccountFeed'|'readUnsentListIntentReview'|'discardUnsentListIntentReview'>
+type QueueStorage=Pick<Storage,'readAccountCompletionRequests'|'readQueuedListMerges'|'transitionListIntent'|'readTerminalFeedBoundary'|'applyAccountFeed'|'readUnsentListIntentReview'|'discardUnsentListIntentReview'|'readLegacyListIntentReview'>
 type Result=Awaited<ReturnType<Storage['transitionListIntent']>>
 type Action='apply'|'cancel'|'resolve'
 
@@ -25,6 +25,22 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
   const transport=createListIntentTransport(client,ownerId,isActive)
   function assertActive(key:ListIntentQueueKey){
     if(key.accountId!==ownerId||!isActive())throw new Error('Аккаунт изменился')
+  }
+  async function reviewSnapshot<T extends {source:{listId:string};target?:{listId:string}}>(
+    key:ListIntentQueueKey,read:(key:ListIntentQueueKey)=>Promise<T|undefined>,
+  ){
+    assertActive(key)
+    const local=await read(key)
+    assertActive(key)
+    if(!local)return undefined
+    const batch=await readSyncEventBatch(client,ownerId,undefined,isActive)
+    assertActive(key)
+    if(batch.kind!=='snapshot')throw new Error('Не удалось получить актуальный снимок для сверки')
+    const scopes=new Set([local.source.listId,local.target?.listId])
+    const current=await read(key)
+    assertActive(key)
+    if(!current||JSON.stringify(current)!==JSON.stringify(local))return undefined
+    return {local,serverPosition:batch.position,server:batch.changes.filter(change=>scopes.has(change.listId))}
   }
   async function current(key:ListIntentQueueKey):Promise<ListIntentQueueState|undefined>{
     assertActive(key)
@@ -196,20 +212,8 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
     },
     /** Explicit comparison only; never persists a refreshed origin or sends
      * a destructive RPC. A caller must present this evidence to the user. */
-    reviewUnsent:async(key:ListIntentQueueKey)=>{
-      assertActive(key)
-      const local=await storage.readUnsentListIntentReview(key)
-      assertActive(key)
-      if(!local)return undefined
-      const batch=await readSyncEventBatch(client,ownerId,undefined,isActive)
-      assertActive(key)
-      if(batch.kind!=='snapshot')throw new Error('Не удалось получить актуальный снимок для сверки')
-      const scopes=new Set([local.source.listId,...(local.target?[local.target.listId]:[])])
-      const current=await storage.readUnsentListIntentReview(key)
-      assertActive(key)
-      if(!current||current.generation!==local.generation||JSON.stringify(current)!==JSON.stringify(local))return undefined
-      return {local,serverPosition:batch.position,server:batch.changes.filter(change=>scopes.has(change.listId))}
-    },
+    reviewUnsent:(key:ListIntentQueueKey)=>reviewSnapshot(key,k=>storage.readUnsentListIntentReview(k)),
+    reviewLegacy:(key:ListIntentQueueKey)=>reviewSnapshot(key,k=>storage.readLegacyListIntentReview(k)),
     discardReviewedUnsent:async(key:ListIntentQueueKey,generation:number)=>{
       assertActive(key)
       const discarded=await storage.discardUnsentListIntentReview(key,generation)

@@ -228,3 +228,45 @@ test('a lost late-purchase receipt replays after reload without a second purchas
     if(realSQL)sql(`DELETE FROM public.shopping_lists WHERE owner_id='${accountId}'; DELETE FROM auth.users WHERE id='${accountId}';`)
   }
 })
+
+test('legacy completion review leaves a prepared operation locked when its list is absent',async({page})=>{
+  const accountId=randomUUID(),remoteListId=randomUUID(),operationId=randomUUID(),itemId=randomUUID()
+  const key={accountId,remoteListId,localListId:'groceries',operationId},dbName='legacy-review-'+randomUUID()
+  const requests:string[]=[]
+  await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+    requests.push(method)
+    expect(method).toBe('snapshot_e4_account_changes')
+    expect(args).toEqual({p_account:accountId})
+    return {data:{position:'8',lists:[],items:[]},error:null}
+  })
+  const script=await buildRecoveryHarness()
+  await page.goto('/shopping-app/')
+  await page.addScriptTag({content:script})
+  await page.evaluate(async({key,dbName,itemId})=>{
+    const db=window.recovery.createStorage(dbName)
+    await db.bindAccountList(key.accountId,key.localListId,key.remoteListId)
+    await db.cacheAccountListMetadata(key.accountId,[{id:key.remoteListId,ownerId:key.accountId,name:'Покупки',
+      kind:'permanent',position:0,revision:1}])
+    await db.saveAccountItem(key.accountId,{id:itemId,listId:key.localListId,name:'Молоко',purchased:true,createdAt:100})
+    await db.queueAccountCompletion({...key,name:'Покупки',mode:'all_purchased',createdAt:100})
+    await db.beginAccountCompletion({...key,expectedRevision:1,mode:'all_purchased',createdAt:100,itemIds:[itemId]},true)
+    await db.close()
+  },{key,dbName,itemId})
+  await page.reload()
+  await page.addScriptTag({content:script})
+  await page.evaluate(({dbName,accountId})=>{
+    window.recovery.mountListIntentWorkspace(window.recovery.createStorage(dbName),{rpc:window.recoveryRpc} as never,accountId)
+  },{dbName,accountId})
+  const workspace=page.getByRole('dialog',{name:'Синхронизация'})
+  await workspace.getByRole('button',{name:'Сверить с облаком'}).click()
+  await expect(workspace.getByText('Неизвестен',{exact:true})).toBeVisible()
+  await expect(workspace.getByText('Список недоступен',{exact:true})).toBeVisible()
+  await expect(workspace.getByRole('button',{name:/Снять|Отменить|Принять|Повторить/})).toHaveCount(0)
+  expect(requests).toEqual(['snapshot_e4_account_changes'])
+  const durable=await page.evaluate(async({dbName,accountId})=>{
+    const db=window.recovery.createStorage(dbName)
+    try{return {pending:await db.readAccountCompletions(accountId),items:await db.readAccountItems(accountId)}}
+    finally{await db.close()}
+  },{dbName,accountId})
+  expect(durable).toMatchObject({pending:[{operationId,expectedRevision:1}],items:[{id:itemId,name:'Молоко'}]})
+})

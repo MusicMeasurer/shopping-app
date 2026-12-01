@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { SyncWorkspace } from '../../src/SyncWorkspace'
-import { projectIntentReview } from '../../src/list-intent-workspace'
-import { createListIntentIntegration, type ListIntentReviewView } from '../../src/data/list-intent-integration'
+import { projectIntentReview, projectLegacyIntentReview } from '../../src/list-intent-workspace'
+import { createListIntentIntegration, type ListIntentReviewView, type LegacyListIntentReviewView } from '../../src/data/list-intent-integration'
 import type { SyncWork } from '../../src/data/list-sync-ledger'
 import type { Storage } from '../../src/data/storage'
 
@@ -14,14 +14,21 @@ export function mountListIntentWorkspace(storage:Storage,client:Pick<SupabaseCli
   function Harness(){
     const [work,setWork]=useState<SyncWork>()
     const [view,setView]=useState<ListIntentReviewView>()
-    const refresh=()=>void storage.readListSyncWork(accountId).then(rows=>setWork(rows.find(row=>row.listIntent)))
+    const [legacy,setLegacy]=useState<LegacyListIntentReviewView>()
+    const refresh=()=>void storage.readListSyncWork(accountId).then(rows=>setWork(rows.find(row=>row.listIntent||row.legacyReview)))
     useEffect(refresh,[])
-    const row=work?.listIntent?projectIntentReview({id:work.id,listIds:work.listIds,state:work.phase,
-      counted:true,title:'Завершение списка',description:'Требуется сверка.'},work.listIntent,view,true):undefined
+    const base=work&&{id:work.id,listIds:work.listIds,state:work.phase,
+      counted:true,title:'Завершение списка',description:'Требуется сверка.'}
+    const row=base&&work?.listIntent?projectIntentReview(base,work.listIntent,view,true):
+      base&&work?.legacyReview?projectLegacyIntentReview(base,legacy,true):undefined
     return <SyncWorkspace rows={row?[row]:[]} readiness="confirmed" onClose={()=>root.unmount()} onAction={async(id,action)=>{
-      if(!work?.listIntent||work.id!==id)throw new Error('Missing reviewed operation')
+      if(work?.id!==id)throw new Error('Missing reviewed operation')
       const integration=createListIntentIntegration(storage,client,accountId,()=>true,refresh)
-      setView(await integration.actions.run(work.listIntent,work.listIds,action,view))
+      if(work.legacyReview&&action==='legacy-intent-review'){
+        setLegacy(await integration.actions.reviewLegacy?.(work.legacyReview))
+      }else if(work.listIntent){
+        setView(await integration.actions.run(work.listIntent,work.listIds,action,view))
+      }else throw new Error('Missing reviewed operation')
     }}/>
   }
   root.render(<Harness/>)
