@@ -31,6 +31,7 @@ const allowed:Record<string,readonly string[]>={
   inspect_e4_list_receipt_v2:['p_marker','p_operation','p_nonce'],
   inspect_e4_removal_v2:['p_marker','p_list','p_item'],
   resolve_e4_list_conflict_v2:['p_marker','p_operation','p_nonce','p_conflict','p_revision','p_decision_nonce','p_choice','p_details'],
+  push_e4_account_changes:['p_account','p_operations'],
   snapshot_e4_account_changes:['p_account'],
   pull_e4_account_changes_v2:['p_account','p_after','p_limit','p_through'],
   apply_e4_item_change:['p_operation','p_list','p_action','p_item','p_name','p_purchased','p_expected_version','p_quantity','p_unit'],
@@ -40,8 +41,9 @@ const allowed:Record<string,readonly string[]>={
 }
 function rpc(owner:string,method:string,args:Record<string,unknown>){
   if(!Object.hasOwn(allowed,method)||Object.keys(args).some(k=>!allowed[method].includes(k)))throw new Error('Unexpected RPC '+method)
+  if(method==='push_e4_account_changes'&&(args.p_account!==owner||!Array.isArray(args.p_operations)||args.p_operations.length<1||args.p_operations.length>50))throw new Error('Invalid batch scope')
   const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+
-    (k==='p_payload'||k==='p_details'||k==='p_expected'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
+    (k==='p_payload'||k==='p_details'||k==='p_expected'||k==='p_operations'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
   return JSON.parse(asActor(owner,`SELECT public.${method}(${params.join(',')})`))
 }
 function archive(owner:string,table:string,ids:string[],start:number,end:number){
