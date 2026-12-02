@@ -120,3 +120,17 @@ export function createLateOperationActions(storage:Storage,client:Pick<SupabaseC
     if(isActive())onChanged()
   }}
 }
+
+
+/** A confirmed absence can satisfy a delete; moved items and saved edits
+ * keep their existing choice. Reuse the same durable reconciliation CAS. */
+export async function reconsiderLateItemDelete(storage:Storage,client:Pick<SupabaseClient,'rpc'>,
+  accountId:string,operationId:string,isActive:()=>boolean):Promise<boolean>{
+  const review=await createLateOperationReview(storage,client,accountId,isActive).item(operationId)
+  if(!review||!isActive()||review.original.operation.kind!=='cloud-delete'||review.item||
+    review.evidence.expired||(review.evidence.status!=='deleted'&&review.evidence.status!=='archived'))return false
+  await storage.reconcileLateItemReview(accountId,operationId,review.original,review.evidence,undefined,isActive)
+  if(review.evidence.status==='archived')
+    storage.listSyncLedger.notifyCancellation(accountId,'Удаление не выполнено: покупка уже сохранена в архиве.')
+  return true
+}

@@ -537,3 +537,62 @@ test('v2 deletion: named new purchases, stale choice refresh and explicit list p
     [milkConflict,1],[milkConflict,2],[breadConflict,1],[listConflict,1],
   ])
 })
+
+test('SYNC-AUTO keeps a dirty editor through remote deletion and reload in WebKit',async({page})=>{
+  const accountId=randomUUID(),listId=randomUUID(),itemId=randomUUID(),operationId=randomUUID()
+  const dbName='sync-auto-editor-'+randomUUID()
+  const now=new Date().toISOString()
+  const lists=[{id:listId,owner_id:accountId,name:'Мой список',kind:'permanent',position:0,revision:1}]
+  const item={id:itemId,list_id:listId,name:'Чай',quantity:null,unit:null,purchased:false,version:1,created_at:now}
+  let removed=false
+  await page.exposeFunction('recoveryRpc',()=>removed?{data:{head:'2',through:'2',events:[{
+    event_position:'2',list_id:listId,entity_id:itemId,entity:'item',deleted:true,snapshot:null,
+    semantics:{operation_id:operationId,event_reason:'deleted',source_name:'Чай'},
+  }]},error:null}:{data:{position:'1',lists,items:[item]},error:null})
+  const script=await buildRecoveryHarness()
+  await page.goto('/shopping-app/')
+  await page.addScriptTag({content:script})
+  await page.evaluate(async({dbName,accountId})=>{
+    const {createStorage,pullSemanticAccountFeed,mountFeatureListApp}=window.recovery
+    const db=createStorage(dbName)
+    await pullSemanticAccountFeed({rpc:window.recoveryRpc} as never,db,accountId,()=>true)
+    await mountFeatureListApp(db,accountId)
+  },{dbName,accountId})
+  await page.getByRole('button',{name:'Изменить Чай',exact:true}).click()
+  const editor=page.getByRole('dialog',{name:'Редактирование товара'})
+  await editor.getByLabel('Название').fill('Зелёный чай')
+  await editor.getByLabel('Количество').fill('2')
+  await editor.getByLabel('Единица измерения').fill('уп.')
+  await expect.poll(async()=>page.evaluate(async({dbName,accountId})=>{
+    const db=window.recovery.createStorage(dbName)
+    try{return (await db.readAccountSemanticState(accountId))?.editorDraft?.unit}
+    finally{await db.close()}
+  },{dbName,accountId})).toBe('уп.')
+  removed=true
+  await page.evaluate(async({dbName,accountId})=>{
+    const db=window.recovery.createStorage(dbName)
+    try{await window.recovery.pullSemanticAccountFeed({rpc:window.recoveryRpc} as never,db,accountId,()=>true)}
+    finally{await db.close()}
+  },{dbName,accountId})
+  await page.reload()
+  await page.addScriptTag({content:script})
+  await page.evaluate(async({dbName,accountId})=>{
+    await window.recovery.mountFeatureListApp(window.recovery.createStorage(dbName),accountId)
+  },{dbName,accountId})
+  await page.getByRole('button',{name:'Понятно',exact:true}).click()
+  const recovered=page.getByRole('dialog',{name:'Несохранённые изменения товара'})
+  await expect(recovered).toContainText('Зелёный чай')
+  await expect(recovered).toContainText('2 уп.')
+  await recovered.getByRole('button',{name:'Сохранить как новую покупку'}).click()
+  await expect(recovered).toHaveCount(0)
+  await expect(page.getByRole('heading',{name:'Мой список',exact:true})).toBeVisible()
+  await expect(page.getByRole('checkbox',{name:'Зелёный чай · 2 уп.'})).toBeVisible()
+  const queue=await page.evaluate(async({dbName,accountId})=>{
+    const db=window.recovery.createStorage(dbName)
+    try{return await db.readAccountPending(accountId)}
+    finally{await db.close()}
+  },{dbName,accountId})
+  expect(queue).toHaveLength(1)
+  expect(queue[0]).toMatchObject({kind:'cloud-add',localListId:listId,item:{name:'Зелёный чай',quantity:2,unit:'уп.'}})
+  if(queue[0].kind==='cloud-add')expect(queue[0].itemId).not.toBe(itemId)
+})

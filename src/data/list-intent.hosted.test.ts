@@ -132,6 +132,36 @@ describe.skipIf(env.E4_V2_HOSTED !== 'true')('managed v2 recovery', () => {
       expect((await transport.resolve(pending,{conflictId:issue.conflict_id,revision:issue.revision,nonce:id(),
         choice:'archive',details:{}})).state).toBe('done')
 
+      const auto=await fixture('sync auto')
+      const firstArchived=await item(auto.id,'First confirmed')
+      const recheckedItem=await item(auto.id,'Second purchase')
+      const autoIntent=await makeSavedListIntent(await origin(auto.id),id(),'all_purchased')
+      const updateAuto=async(name:string,version:number)=>{
+        const result=await a.rpc('apply_e4_item_change',{p_operation:id(),p_list:auto.id,p_action:'update',p_item:recheckedItem,
+          p_name:name,p_purchased:true,p_expected_version:version,p_quantity:2,p_unit:'l'})
+        if(result.error)throw result.error
+      }
+      await updateAuto('Changed purchase',1)
+      const autoPartial=await transport.apply(autoIntent)
+      if(autoPartial.state!=='partial')throw new Error('Expected partially settled recheck fixture')
+      const autoConflict=autoPartial.conflicts.find(row=>row.subject_id===recheckedItem)
+      if(typeof autoConflict?.conflict_id!=='string'||typeof autoConflict.revision!=='number')
+        throw new Error('Missing recheck fixture conflict')
+      const recheck={id:autoConflict.conflict_id,revision:autoConflict.revision}
+      const args={p_marker:autoIntent.identity.marker,p_operation:autoIntent.identity.operationId,p_nonce:autoIntent.identity.nonce,
+        p_conflict:recheck.id,p_revision:recheck.revision}
+      expect((await b.rpc('recheck_e4_list_intent_v2',args)).error).toBeTruthy()
+      expect((await anon.rpc('recheck_e4_list_intent_v2',args)).error).toBeTruthy()
+      await updateAuto('Second purchase',2)
+      const autoDone=await transport.recheck(autoIntent,recheck)
+      expect(autoDone.state).toBe('done')
+      if(autoDone.state!=='done')throw new Error('Recheck did not settle')
+      expect(autoDone.objects).toEqual(expect.arrayContaining([...autoPartial.objects]))
+      expect(await transport.recheck(autoIntent,recheck)).toEqual(autoDone)
+      const archivedOnce=await a.from('e4_archive_items').select('source_item_id').in('source_item_id',[firstArchived,recheckedItem])
+      expect(archivedOnce.error).toBeNull()
+      expect(archivedOnce.data?.map(row=>row.source_item_id).sort()).toEqual([firstArchived,recheckedItem].sort())
+
       const late=await fixture('late')
       const gone=await item(late.id,'Oil')
       const intended=await makeSavedListIntent(await origin(late.id),id(),'all_purchased')

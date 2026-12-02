@@ -1,14 +1,14 @@
 import { cloudListSortEnabled } from './domain/list-sort'
 import { syncAccountListSorts } from './data/cloud-list-sort'
-import { createLateOperationActions } from './data/late-operation-review'
+import { createLateOperationActions, reconsiderLateItemDelete } from './data/late-operation-review'
 import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
-import { createListIntentIntegration, listIntentCandidateEnabled } from './data/list-intent-integration'
+import { createListIntentIntegration, listIntentCandidateEnabled, listIntentRecheckEnabled } from './data/list-intent-integration'
 import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
 import { pullAccountFeed as pullLegacyAccountFeed } from './data/account-feed'
 import { pullSemanticAccountFeed, workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
 import { flushAccountBatch } from './data/account-batch'
-import { syncAccountDrafts, reviewAccountDraftCreation } from './data/sync-account-drafts'
+import { syncAccountDrafts, reviewAccountDraftCreation, reconsiderAccountDraftCreation } from './data/sync-account-drafts'
 import { applyCloudListMerge, previewCloudListMerge } from './data/cloud-list-merge'
 import { ListMergeConflict, sameMergeSnapshot, type ListMergeActions } from './domain/list-merge'
 import { fetchRemoteItems } from './data/remote-snapshot'
@@ -29,7 +29,7 @@ import { lists, type Item, type ListId } from './domain/shopping'
 import { fetchOwnedCloudLists, type OwnedCloudList } from './data/owned-cloud-lists'
 import { fetchCloudListMetadata, type CloudListMetadata } from './data/e4-cloud-list-metadata'
 import { watchCloudListChanges } from './data/cloud-list-watch'
-import { retainLateCloudListChange, sendCloudListChange, type CloudListChange } from './data/e4-cloud-list-operations'
+import { metadataIntentOutcome, retainLateCloudListChange, sendCloudListChange, type CloudListChange } from './data/e4-cloud-list-operations'
 import { createCloudList } from './data/e4-cloud-list-create'
 import { fetchCloudArchive, type CloudArchiveCompletion } from './data/cloud-archive'
 import { inspectCloudCompletion } from './data/cloud-completion-preflight'
@@ -127,6 +127,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const [pendingSync, setPendingSync] = useState<{ account: string; pending: boolean }>()
   const [syncQueueRevision, setSyncQueueRevision] = useState(0)
   const [dismissedSyncError, setDismissedSyncError] = useState(false)
+  const recheckWork = useRef<{accountId:string; pending:boolean; observations:Map<string,string>} | undefined>(undefined)
   const completionWorkers = useRef(new Map<string, Promise<'retry' | void>>())
   const completionRequested = useRef(new Set<string>())
   const viewAccount = view.status === 'account' || view.status === 'offline-account' ? view.accountId : null
@@ -176,6 +177,15 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       if (!active) return
       pendingRecoveryWork.current = { account, runnable: work.some(row => row.phase !== 'error' &&
         row.kind !== 'feed' && row.listIntent?.status !== 'review' && !row.legacyReview) }
+      if(listIntentCandidateEnabled){
+        const same=recheckWork.current?.accountId===account?recheckWork.current:undefined
+        const review=work.filter(row=>row.lateOperation==='item'||row.listAction==='create'&&row.phase==='error'||
+          listIntentRecheckEnabled&&row.listIntent?.status==='conflict')
+        const ids=new Set(review.map(row=>row.id))
+        const observations=same?.observations??new Map<string,string>()
+        for(const id of observations.keys())if(!ids.has(id))observations.delete(id)
+        recheckWork.current={accountId:account,pending:review.length>0,observations}
+      }
       markSync('profile-pending', 'ok', { pending })
       setPendingSync({ account, pending })
     }).catch(() => {
@@ -578,7 +588,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         if (activeAccount.current !== accountId) return
         const stillActive = () => !disposed && activeAccount.current === accountId
         stage = 'account-feed'
-        if (await storage.readAccountFeedPosition(accountId) !== undefined) {
+        const beforeFeed=await storage.readAccountFeedPosition(accountId)
+        if (beforeFeed !== undefined) {
           await pullAccountFeed(client, storage, accountId, stillActive, () => requests++)
           if (!stillActive()) return
           const [rows, mappings] = await Promise.all([
@@ -589,6 +600,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           setCloudLists(rows.map(({ id, name }) => ({ id, name })))
           setCloudBindings(Object.fromEntries(mappings.map(row => [row.localListId, row.remoteListId])))
           setWorkspaceRevision(value => value + 1)
+          if(recheckWork.current?.accountId===accountId&&recheckWork.current.pending&&
+            await storage.readAccountFeedPosition(accountId)!==beforeFeed&&stillActive())void processListOperations(accountId)
           pulling = true
           return
         }
@@ -1247,6 +1260,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   function recoverAfterLocalResolution(accountId: string) {
     if (activeAccount.current !== accountId) return
     deferredCloudRefresh.current = accountId
+    if(recheckWork.current?.accountId===accountId)recheckWork.current.observations.clear()
     requestRecovery.current?.(false)
   }
 
@@ -1258,13 +1272,16 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     clearListOperation(request.accountId, request.localListId)
   }
 
-  async function syncLocalListChanges(accountId: string, client: SupabaseClient, stillActive: () => boolean, onlyListId?: string) {
+  async function syncLocalListChanges(accountId: string, client: SupabaseClient, stillActive: () => boolean,
+    onlyListId?: string, retryLater?:()=>void) {
     const queue = (await storage.readSyncableLocalListChanges(accountId)).filter(row => !onlyListId ||
       row.localListId === onlyListId || row.targetId === (cloudBindings[onlyListId] ?? onlyListId))
     if (!queue.length) return true
     if (await verifiedAccountId(client) !== accountId || !stillActive()) return false
     let metadata = await fetchCloudListMetadata(client, accountId)
+    const blocked=new Set<string>()
     for (const operation of queue) {
+      if(blocked.has(operation.remoteListId)||operation.targetId&&blocked.has(operation.targetId))continue
       if (!stillActive() || !navigator.onLine) return false
       const current = metadata.find(row => row.id === operation.remoteListId)
       if(listIntentCandidateEnabled&&!current&&await retainLateCloudListChange(storage,client,accountId,operation,stillActive)){
@@ -1278,9 +1295,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         : change.action === 'kind' ? current.kind === before.kind
           : change.action === 'symbol' ? current.symbol === before.symbol
           : current.position === before.position && metadata.some(row => row.id === targetId && row.position === change.position))
-      let conflict = !prepared && !unchanged
-      if (!conflict) {
-        const base = prepared ?? await storage.prepareLocalListChange(accountId, operation, current!)
+      const outcome=listIntentCandidateEnabled?metadataIntentOutcome(change,before,current):'different'
+      let conflict = !prepared && !unchanged && outcome!=='satisfied'
+      let base=prepared
+      let failureReason:'changed'|'occupied'='changed'
+      if (!conflict && (prepared||outcome!=='satisfied')) {
+        base = prepared ?? await storage.prepareLocalListChange(accountId, operation, current!)
         if (!stillActive()) return false
         try {
           storage.listSyncLedger.begin(accountId, operation.operationId, affected, 'lists')
@@ -1292,15 +1312,44 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             setWorkspaceRevision(value=>value+1)
             continue
           }
+          if(listIntentCandidateEnabled&&failure.message==='List unavailable')throw error
+          if(failure.code==='23505')failureReason='occupied'
           conflict = failure.code === '23505' || (failure.code === 'P0001' &&
             ['List revision conflict', 'List unavailable'].includes(failure.message ?? ''))
           if (!conflict) throw error
         }
       }
       if (!stillActive()) return false
-      metadata = await fetchCloudListMetadata(client, accountId)
+      if(prepared||outcome!=='satisfied')metadata = await fetchCloudListMetadata(client, accountId)
       if (!stillActive()) return false
       await storage.cacheAccountListMetadata(accountId, metadata)
+      if(conflict&&listIntentCandidateEnabled){
+        const fresh=metadata.find(row=>row.id===operation.remoteListId)
+        const rejected=base?{...operation,prepared:base}:operation
+        if(!fresh){
+          if(await retainLateCloudListChange(storage,client,accountId,rejected,stillActive)){
+            setWorkspaceRevision(value=>value+1)
+            continue
+          }
+          throw new Error('Исход списка ещё уточняется.')
+        }
+        const observed=metadataIntentOutcome(change,before,fresh)
+        if(observed!=='satisfied'){
+          blocked.add(operation.remoteListId)
+          if(targetId)blocked.add(targetId)
+          const next=await storage.updateLocalMetadataConflict(accountId,rejected,fresh,
+            failureReason==='changed'&&observed==='unchanged'&&base&&fresh.revision>base.revision?'rebase':failureReason,stillActive)
+          if(next&&next.operationId!==operation.operationId){
+            if(onlyListId||operation.rejectedAttempts?.length)retryLater?.()
+            else completionRequested.current.add(accountId)
+          }
+          setCloudMetadata(metadata)
+          setCloudLists(metadata.map(row=>({id:row.id,name:row.name})))
+          setWorkspaceRevision(value=>value+1)
+          continue
+        }
+        conflict=false
+      }
       await storage.finishLocalListChange(accountId, operation)
       if (!conflict) await storage.markAccountListsChanged(accountId)
       if (!stillActive()) return false
@@ -1420,6 +1469,36 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       const candidates=listIntentCandidateEnabled?listIntentIntegration(accountId,client,stillActive):undefined
       do {
         if (!onlyListId) completionRequested.current.delete(accountId)
+        const recheck=recheckWork.current
+        if(!onlyListId&&candidates&&recheck?.accountId===accountId&&recheck.pending){
+          const position=await storage.readAccountFeedPosition(accountId)
+          if(position!==undefined){
+            const [drafts,late]=await Promise.all([storage.readAccountDraftLists(accountId),storage.readLateItemReviews(accountId)])
+            const checks=[
+              ...drafts.filter(row=>row.creationConflict&&!row.creationDecision&&!row.creationReceipt)
+                .map(row=>({id:row.operationId,run:()=>reconsiderAccountDraftCreation(storage,client,row,stillActive)})),
+              ...late.filter(row=>row.operation.kind==='cloud-delete')
+                .map(row=>({id:row.operation.operationId,run:async()=>{
+                  if(await reconsiderLateItemDelete(storage,client,accountId,row.operation.operationId,stillActive)){
+                    setWorkspaceRevision(value=>value+1)
+                    recoverAfterLocalResolution(accountId)
+                  }
+                }})),
+            ]
+            for(const check of checks){
+              if(recheck.observations.get(check.id)===position)continue
+              if(!navigator.onLine||!stillActive()||await verifiedAccountId(client)!==accountId||!stillActive())return
+              try{
+                await check.run()
+                recheck.observations.set(check.id,position)
+              }catch(error){
+                if(!stillActive())return
+                if(isRetryableSyncFailure(error))retry=true
+                else recheck.observations.set(check.id,position)
+              }
+            }
+          }
+        }
         if ((await storage.readAccountDraftLists(accountId)).some(row => (!onlyListId || row.id === onlyListId) && (!row.nameConflict||!!row.creationDecision||!!row.creationReceipt) && !attemptedDrafts.has(row.operationId))) {
           if (await verifiedAccountId(client) !== accountId || !stillActive()) return
           const result = await syncAccountDrafts(storage, client, accountId, stillActive, attemptedDrafts, onlyListId)
@@ -1442,7 +1521,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           if (!stillActive()) return
           if (sortResult.failed) setCompletionError('Не удалось синхронизировать сортировку. Повторите синхронизацию.')
         }
-        if (!await syncLocalListChanges(accountId, client, stillActive, onlyListId)) return
+        if (!await syncLocalListChanges(accountId, client, stillActive, onlyListId,()=>{retry=true})) return
         if (!await syncQueuedListMerges(accountId, client, stillActive, onlyListId)) return
         const draftIds = new Set((await storage.readAccountDraftLists(accountId)).map(draft => draft.id))
         const [requests, intents] = await Promise.all([
@@ -1462,11 +1541,21 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             })),
           ]
           for(const {key,ids,state} of rows){
-            if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state?.fence||
-              (!state?.unknown&&state?.receipt?.conflicts.length))continue
+            if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state?.fence)continue
+            const conflict=!state?.unknown&&!state?.command&&!!state?.receipt?.conflicts.length
+            if(conflict&&!listIntentRecheckEnabled)continue
             if(!stillActive()||!navigator.onLine)return
             attempted.add(key.operationId)
             try{
+              if(conflict){
+                const position=await storage.readAccountFeedPosition(accountId)
+                if(position===undefined||recheckWork.current?.accountId!==accountId||
+                  recheckWork.current.observations.get(key.operationId)===position)continue
+                if(await verifiedAccountId(client)!==accountId||!stillActive())return
+                await candidates.recheck(key,ids)
+                recheckWork.current?.observations.set(key.operationId,position)
+                continue
+              }
               if(await verifiedAccountId(client)!==accountId||!stillActive())return
               // Ordinary dependencies must settle through their own receipts.
               if(!state||state.delivery==='unsent'){

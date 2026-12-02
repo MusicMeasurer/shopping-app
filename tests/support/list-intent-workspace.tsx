@@ -96,13 +96,14 @@ export async function mountFeatureListApp(storage:Storage,accountId:string){
   await storage.ensureVerifiedAccountProfile(accountId)
   const container=document.createElement('div')
   document.body.replaceChildren(container)
+  let refreshMounted=()=>{}
   function Harness(){
     const [revision,setRevision]=useState(0)
     const [maps,setMaps]=useState<Awaited<ReturnType<Storage['readLocalListMappings']>>>([])
     const refresh=useCallback(()=>{
       void storage.readLocalListMappings(accountId).then(rows=>{setMaps(rows);setRevision(n=>n+1)})
     },[])
-    useEffect(refresh,[refresh])
+    useEffect(()=>{refreshMounted=refresh;refresh()},[refresh])
     const lists=maps.flatMap(row=>row.metadata?[{id:row.localListId,name:row.metadata.name,kind:row.metadata.kind,symbol:row.metadata.symbol}]:[])
     return <App storage={storage} accountId={accountId} accountCloudLists={lists}
       cloudBoundLists={Object.fromEntries(maps.map(row=>[row.localListId,row.remoteListId]))}
@@ -114,4 +115,5 @@ export async function mountFeatureListApp(storage:Storage,accountId:string){
       }}/>
   }
   createRoot(container).render(<Harness/>)
+  return {refresh:()=>refreshMounted()}
 }

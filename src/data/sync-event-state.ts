@@ -5,6 +5,10 @@ import type { SyncEventBatch } from './sync-event-feed'
 export type SemanticBatch = Exclude<SyncEventBatch, { kind: 'unsupported' }>
 type Recovery = Extract<ContextFate, { kind: 'recover' | 'merge' }>
 export interface RecoveryCandidate { origin: ActiveSyncContext; fate: Recovery }
+export type AccountEditorDraft = Readonly<{
+  id: string; localListId: string; listId: string; itemId: string
+  name: string; quantity: string; unit: string; lost?: true
+}>
 export interface AccountSemanticState {
   accountId: string
   activity: string[]
@@ -15,6 +19,7 @@ export interface AccountSemanticState {
   ready?: boolean
   pending?: RecoveryCandidate
   presented?: RecoveryCandidate
+  editorDraft?: AccountEditorDraft
   own: { id: string; at: number }[]
   /** Confirmed archive-priority outcomes awaiting the existing nonmodal toast. */
   archivePriorityNotice?: { key: string; count: number }
@@ -87,7 +92,10 @@ export function evaluateSemanticState(state: AccountSemanticState, current: Reco
   if (fate.kind === 'wait') return { ...state, own }
   if (fate.kind === 'unchanged') return { ...state, own, pending: undefined }
   if (!('nextListId' in fate)) throw new Error('Invalid semantic recovery')
-  return { ...state, own, pending: { origin: context, fate } }
+  const draft=state.editorDraft
+  const editorDraft=draft?.listId===context.listId&&draft.itemId===context.itemId
+    ? {...draft,lost:true as const} : draft
+  return { ...state, own, editorDraft, pending: { origin: context, fate } }
 }
 
 export function noticeKey(candidate: RecoveryCandidate): string | undefined {

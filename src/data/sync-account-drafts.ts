@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { captureListOrigin } from './list-intent-origin'
 import { createCloudList } from './e4-cloud-list-create'
-import { cloudListEquivalenceEnabled, createEquivalentCloudList, inspectCloudListCreation, ListCreationRejectedError, readListCreationTarget, resolveCloudListCreation } from './e4-list-equivalence'
+import { cloudListEquivalenceEnabled, createEquivalentCloudList, inspectCloudListCreation, ListCreationRejectedError, readListCreationTarget, resolveCloudListCreation, sameListProperties } from './e4-list-equivalence'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { Storage } from './storage'
 import { isRetryableSyncFailure } from './sync-recovery'
@@ -84,4 +84,21 @@ export async function reviewAccountDraftCreation(storage:Storage,client:Pick<Sup
   const review=await inspectCloudListCreation(client,draft)
   if(!isActive()||review.kind!=='open'||!await storage.refreshAccountDraftCreationConflict(draft,review.candidate,isActive))
     throw new Error('Конфликт списков изменился. Повторите сверку.')
+}
+
+
+/** Recheck an open choice when the account feed advances. Only the original
+ * create/equivalent semantics may proceed without a new choice. */
+export async function reconsiderAccountDraftCreation(storage:Storage,client:Pick<SupabaseClient,'rpc'>,
+  draft:Awaited<ReturnType<Storage['readAccountDraftLists']>>[number],isActive:()=>boolean):Promise<void>{
+  if(!draft.creationConflict||draft.creationDecision||draft.creationReceipt||!isActive())return
+  const review=await inspectCloudListCreation(client,draft)
+  if(!isActive()||review.kind!=='open')return
+  if(!await storage.refreshAccountDraftCreationConflict(draft,review.candidate,isActive)||!isActive())return
+  const candidate=review.candidate
+  if(candidate&&!sameListProperties(candidate,draft))return
+  if(candidate&&(await storage.readAccountCompletionRequests(draft.accountId)).some(row=>row.localListId===draft.id))return
+  if(!isActive())return
+  await storage.queueAccountDraftCreationDecision(draft.accountId,draft.id,draft.operationId,candidate,
+    candidate?'adopt_equivalent':'create')
 }

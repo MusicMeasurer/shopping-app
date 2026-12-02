@@ -1,8 +1,9 @@
 import { ItemSaveError } from './item-save-error'
 import type { Item } from '../domain/shopping'
 import type { Storage } from './storage'
+import type { AccountEditorDraft } from './sync-event-state'
 
-function validateCloudItem(item: Item) {
+export function validateCloudItem(item: Item) {
   if (item.quantity !== undefined && (!Number.isFinite(item.quantity) || item.quantity <= 0 ||
       item.quantity >= 1e9 || Number(item.quantity.toFixed(3)) !== item.quantity))
     throw new ItemSaveError('Введите положительное количество с точностью до трёх знаков после запятой')
@@ -22,12 +23,13 @@ export function cloudAwareItemStore(storage: Storage, accountId: string, onQueue
       await storage.saveAccountItemsToSync(accountId, items, marksOnly)
       onQueued?.()
     },
-    async save(item: Item, _waitForSync = false): Promise<void> {
+    async save(item: Item, waitForSync = false, _pair?:unknown, editor?:AccountEditorDraft): Promise<void> {
       validateCloudItem(item)
       if (await storage.writeDraftItem(accountId, item)) { onQueued?.(); return }
       const bindings = await storage.readAccountListMappings(accountId)
       const binding = bindings.find(row => row.localListId === item.listId)
       if (!binding) {
+        if(editor)throw new ItemSaveError('Исходный список недоступен.')
         await storage.saveAccountItem(accountId, item)
         return
       }
@@ -43,6 +45,7 @@ export function cloudAwareItemStore(storage: Storage, accountId: string, onQueue
         throw new Error('Item version belongs to a different cloud list')
       }
       const existing = (await storage.readAccountItems(accountId)).some(row => row.id === item.id)
+      if(waitForSync&&!existing)throw new ItemSaveError('Товар больше недоступен для редактирования.')
       if (existing && !known) throw new ItemSaveError('Версия товара ещё не подтверждена. Дождитесь синхронизации и повторите сохранение.')
       await storage.saveAccountEdit(accountId, known ? {
         kind: 'cloud-update', operationId: crypto.randomUUID(),
@@ -52,7 +55,7 @@ export function cloudAwareItemStore(storage: Storage, accountId: string, onQueue
         kind: 'cloud-add', operationId: crypto.randomUUID(),
         localListId: item.listId, remoteListId: binding.remoteListId,
         itemId: item.id, item,
-      })
+      },editor)
       onQueued?.()
     },
     async remove(itemId: string): Promise<void> {

@@ -1,12 +1,15 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createListIntentWorker } from './list-intent-worker'
-import type { ListIntentQueueKey, Storage } from './storage'
+import { ListIntentPreparationBlocked, type ListIntentQueueKey, type Storage } from './storage'
 import type { SyncWork } from './list-sync-ledger'
 import { workspaceSemanticFeedEnabled } from './sync-event-runtime'
 import { cloudListEquivalenceEnabled } from './e4-list-equivalence'
 import { makeListRestoreDetails, type ListRestoreAction } from './list-intent-origin'
 
 export const listIntentCandidateEnabled = workspaceSemanticFeedEnabled && import.meta.env.VITE_LIST_INTENTS_V2 === 'true'
+
+// Enable only on a server with the approved 061 RPC installed.
+export const listIntentRecheckEnabled = listIntentCandidateEnabled && import.meta.env.VITE_LIST_INTENT_RECHECK_V2 === 'true'
 
 type Worker=ReturnType<typeof createListIntentWorker>
 export type ListIntentReviewView=
@@ -43,7 +46,7 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
       else ledger.cancel(accountId,key.operationId)
       return result
     }catch(error){
-      if(isActive())ledger.fail(accountId,key.operationId)
+      if(isActive()&&!(error instanceof ListIntentPreparationBlocked))ledger.fail(accountId,key.operationId)
       else ledger.cancel(accountId,key.operationId)
       throw error
     }finally{if(isActive()){ledger.changed();onChanged(domainChanged,released,archiveChanged)}}
@@ -127,5 +130,5 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
       if(isActive())onChanged(action==='intent-accept',true,false)
     },
   }
-  return {process,actions}
+  return {process,recheck:(key:ListIntentQueueKey,ids:readonly string[])=>process(key,ids,()=>worker.recheck(key)),actions}
 }

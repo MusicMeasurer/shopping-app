@@ -253,6 +253,19 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
      * Subsequent automatic processing inspects rather than replays. */
     advance,
     recover,
+    recheck:(key:ListIntentQueueKey)=>withCurrent(key,async state=>{
+      if(state.delivery!=='claimed'||state.fence||state.command||state.unknown)return {kind:'saved',state}
+      const conflict=state.receipt?.conflicts[0]
+      if(!conflict)return {kind:'saved',state}
+      const receipt=await transport.recheck(state.saved,{id:String(conflict.conflict_id),revision:Number(conflict.revision)})
+      assertActive(key)
+      if(JSON.stringify(receipt)===JSON.stringify(state.receipt))return {kind:'saved',state}
+      const archives=await fetchReceiptArchives(client,receipt,ownerId,isActive)
+      assertActive(key)
+      const result=await storage.transitionListIntent(key,state.generation,{kind:'record',receipt,source:'inspect',archives})
+      assertActive(key)
+      return result
+    }),
     inspect:(key:ListIntentQueueKey)=>withCurrent(key,state=>inspect(key,state)),
     /** Explicit retry sends the same durable command; unknown is not a
      * request to refresh the origin or create a replacement ID. */

@@ -54,3 +54,12 @@ it('validates independent sort metadata while accepting legacy rows',()=>{
   for(const invalid of [{sort_mode:'name-desc'},{sort_revision:3},{sort_mode:'bad',sort_revision:0},{sort_mode:'recent',sort_revision:-1}])
     expect(()=>parseCloudListMetadata([{...row,...invalid}],account)).toThrow()
 })
+
+it('separates exact no-op, compatible edits and same-field conflicts without inferring reorder equivalence',async()=>{
+  const { metadataIntentOutcome }=await import('./e4-cloud-list-operations')
+  const [before]=parseCloudListMetadata([{...row,symbol:'🛒'}],account)
+  expect(metadataIntentOutcome({action:'rename',name:'Новый'},before,{...before,name:'Новый',revision:4})).toBe('satisfied')
+  expect(metadataIntentOutcome({action:'rename',name:'Новый'},before,{...before,symbol:'🎁',revision:4})).toBe('unchanged')
+  expect(metadataIntentOutcome({action:'rename',name:'Новый'},before,{...before,name:'Другой',revision:4})).toBe('different')
+  expect(metadataIntentOutcome({action:'reorder',position:0},before,before)).toBe('different')
+})

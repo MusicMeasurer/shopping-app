@@ -1,5 +1,6 @@
 import type { Item } from '../domain/shopping'
 import type { Storage } from './storage'
+import type { AccountEditorDraft } from './sync-event-state'
 
 /**
  * Select a local item namespace. Guest data is never implicitly migrated
@@ -22,4 +23,4 @@ export function itemStoreForAccount(storage: Storage, accountId: string | null) 
       : storage.removeAccountItem(accountId, id),
   }
 }
-export type ItemStore = Pick<ReturnType<typeof itemStoreForAccount>, 'read' | 'remove'> & { save: (item: Item, waitForSync?: boolean, pair?: { keep: Item; change: Item }) => Promise<void>; saveMany?: (items: Item[], marksOnly?: boolean) => Promise<void> }
+export type ItemStore = Pick<ReturnType<typeof itemStoreForAccount>, 'read' | 'remove'> & { save: (item: Item, waitForSync?: boolean, pair?: { keep: Item; change: Item }, editor?: AccountEditorDraft) => Promise<void>; saveMany?: (items: Item[], marksOnly?: boolean) => Promise<void> }

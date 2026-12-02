@@ -1,3 +1,4 @@
+import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { ListIntentQueueKey } from './storage'
 import type { Item } from '../domain/shopping'
 /** One account-scoped source for the state of operations, independent of UI size. */
@@ -20,6 +21,7 @@ export interface SyncWork {
   completionItems?: readonly { id: string; name?: string; archive?: boolean }[]
   listIntentItems?: readonly ListIntentItemEvidence[]
   lateOperation?: 'item'|'list'
+  metadataConflict?: { current: CloudListMetadata; reason: 'changed'|'occupied' }
   legacyReview?: ListIntentQueueKey
   listIntent?: {
     key:ListIntentQueueKey

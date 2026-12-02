@@ -3,6 +3,7 @@ import { createItemBatch, normalizeItemName, parseItems, type Item, type ListId,
 import { filterNewItemNames, hasItemName, itemNameKey, type ItemNameDecision } from '../domain/item-names'
 import { ItemSaveError } from '../data/item-save-error'
 import { ItemReadGate } from './item-read-gate'
+import type { AccountEditorDraft } from '../data/sync-event-state'
 import type { ItemStore } from '../data/account-item-store'
 export function useShopping(storage: ItemStore, refreshRevision = 0) {
   const [items, setItems] = useState<Item[]>([])
@@ -76,7 +77,7 @@ export function useShopping(storage: ItemStore, refreshRevision = 0) {
       }
     },
     // E4 full-field editing through the E3 profile/account-scoped item store.
-    edit: async (item: Item, rawName: string, quantity?: number, unit?: string) => {
+    edit: async (item: Item, rawName: string, quantity?: number, unit?: string, editor?:AccountEditorDraft) => {
       try {
         const name = normalizeItemName(rawName)
         if (itemNameKey(name) !== itemNameKey(item.name) && hasItemName(items, item.listId, name, item.id))
@@ -85,7 +86,7 @@ export function useShopping(storage: ItemStore, refreshRevision = 0) {
         const normalizedUnit = unit?.trim() || undefined
         const updated = { ...item, name, quantity, unit: normalizedUnit }
         if (name === item.name && quantity === item.quantity && normalizedUnit === item.unit) return true
-        return await mutate(() => storage.save(updated, true), current => current.map(row => row.id === item.id ? updated : row))
+        return await mutate(() => storage.save(updated, true, undefined, editor), current => current.map(row => row.id === item.id ? updated : row))
       } catch (error) { setError((error as Error).message); return false }
     },
     resolveName: (decision: ItemNameDecision) => {

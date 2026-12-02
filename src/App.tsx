@@ -10,7 +10,7 @@ import { createSemanticActionGate } from './domain/semantic-action-gate'
 import { SyncDiagnosticsControl } from './SyncDiagnosticsControl'
 import { markSync, syncDiagnosticsEnabled } from './data/sync-diagnostics'
 import { workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
-import { noticeKey, type AccountSemanticState, type Acknowledgement } from './data/sync-event-state'
+import { noticeKey, type AccountEditorDraft, type AccountSemanticState, type Acknowledgement } from './data/sync-event-state'
 import { cachedFallbackList, deferListFallback, localSyncListId, lostSyncListId, applyListFallback, newerLiveSelection } from './domain/sync-notice-ui'
 import { SyncContextNotice } from './SyncContextNotice'
 import { ListMergeDialog } from './ListMergeDialog'
@@ -35,11 +35,11 @@ import type { SyncWorkKind } from './data/list-sync-ledger'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef, type FormEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { placeList, orderLists, orderArchives } from './domain/ordering'
-import { lists, itemsForList, sortShoppingItems, type ItemSort, type ListId } from './domain/shopping'
+import { createItem, lists, itemsForList, sortShoppingItems, type ItemSort, type ListId } from './domain/shopping'
 import { useShopping } from './hooks/useShopping'
 import type { AccountDraftList, ArchivedListRecord, ShoppingListRecord, Storage } from './data/storage'
 import { itemStoreForAccount } from './data/account-item-store'
-import { cloudAwareItemStore } from './data/cloud-aware-item-store'
+import { cloudAwareItemStore, validateCloudItem } from './data/cloud-aware-item-store'
 import type { CloudArchiveCompletion } from './data/cloud-archive'
 import type { CompletionMode } from './data/cloud-completion-rpc'
 import { profileItemStore } from './data/profile-item-store'
@@ -902,9 +902,78 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [editingName, setEditingName] = useState('')
   const [editingQuantity, setEditingQuantity] = useState('')
   const [editingUnit, setEditingUnit] = useState('')
+  const editorBase=useRef<{id:string;item:Item;listId:string} | undefined>(undefined)
+  const editorWrite=useRef<Promise<AccountEditorDraft|undefined>>(Promise.resolve(undefined))
+  const restoredEditor=useRef<string|undefined>(undefined)
+  const [editorError,setEditorError]=useState('')
+  const [recoveringEditor,setRecoveringEditor]=useState(false)
+  const storedEditor=semanticState?.editorDraft
+  const recoveredEditor=storedEditor?.lost?storedEditor:undefined
+  function updateEditor(fields:{name:string;quantity:string;unit:string}) {
+    setEditingName(fields.name);setEditingQuantity(fields.quantity);setEditingUnit(fields.unit)
+    const base=editorBase.current
+    if(!base||!accountId||!semanticEnabled)return
+    const dirty=fields.name!==base.item.name||fields.quantity!==(base.item.quantity?.toString()??'')||
+      fields.unit!==(base.item.unit??'')
+    const draft:AccountEditorDraft={...fields,id:base.id,listId:base.listId,itemId:base.item.id,localListId:base.item.listId}
+    editorWrite.current=editorWrite.current.catch(()=>undefined).then(async previous=>{
+      if(!dirty){
+        if(previous&&!await storage.discardAccountEditorDraft(accountId,previous,false))
+          throw new Error('Введённые данные сохранены для решения после синхронизации.')
+        return undefined
+      }
+      if(!await storage.recordAccountEditorDraft(accountId,draft))
+        throw new Error('Другой черновик редактирования уже сохранён.')
+      return draft
+    })
+    void editorWrite.current.then(()=>setEditorError(''),error=>setEditorError(error.message))
+  }
+  async function closeEditor() {
+    try{
+      const draft=await editorWrite.current
+      if(accountId&&draft){
+        await storage.discardAccountEditorDraft(accountId,draft,false)
+        setSemanticRefresh(value=>value+1)
+      }
+      editorWrite.current=Promise.resolve(undefined)
+      editorBase.current=undefined
+      shopping.clearError();setEditorError('');setEditingId(null)
+    }catch(error){setEditorError((error as Error).message)}
+  }
+  async function resolveRecoveredEditor(draft:AccountEditorDraft,save:boolean){
+    if(!accountId||recoveringEditor)return
+    setRecoveringEditor(true);setEditorError('')
+    try{
+      if(save){
+        const item={...createItem(draft.localListId,draft.name),
+          quantity:draft.quantity.trim()?Number(draft.quantity):undefined,unit:draft.unit.trim()||undefined}
+        validateCloudItem(item)
+        await storage.saveAccountItemsToSync(accountId,[item],false,draft)
+        onQueued?.()
+        void shopping.refresh()
+      }else if(!await storage.discardAccountEditorDraft(accountId,draft,true)){
+        throw new Error('Черновик уже изменился.')
+      }
+      editorBase.current=undefined
+      editorWrite.current=Promise.resolve(undefined)
+      setSemanticRefresh(value=>value+1)
+    }catch(error){setEditorError((error as Error).message)}
+    finally{setRecoveringEditor(false)}
+  }
   // Guest remains the default until a verified auth session is available.
   const itemStore = useMemo(() => accountId === null ? (guestProfileId ? profileItemStore(storage, guestProfileId) : itemStoreForAccount(storage, null)) : cloudAwareItemStore(storage, accountId, onQueued), [storage, accountId, guestProfileId, onQueued])
   const shopping = useShopping(itemStore, refreshRevision)
+  useEffect(()=>{
+    if(!storedEditor||storedEditor.lost||storedEditor.localListId!==active||editingId||
+      restoredEditor.current===storedEditor.id||editorBase.current||showArchive)return
+    const item=shopping.items.find(row=>row.id===storedEditor.itemId&&row.listId===active)
+    if(!item)return
+    restoredEditor.current=storedEditor.id
+    editorBase.current={id:storedEditor.id,item,listId:storedEditor.listId}
+    editorWrite.current=Promise.resolve(storedEditor)
+    setEditingId(item.id);setEditingName(storedEditor.name)
+    setEditingQuantity(storedEditor.quantity);setEditingUnit(storedEditor.unit)
+  },[storedEditor,active,editingId,shopping.items,showArchive])
   const [writeNotice, setWriteNotice] = useState('')
   useEffect(() => {
     if (!shopping.writeError) { setWriteNotice(''); return }
@@ -1044,6 +1113,15 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         itemSyncOnline&&cloudStatus==='connected'&&row.state!=='running'))
       continue
     }
+    if(work.metadataConflict&&row){
+      const {current,reason}=work.metadataConflict
+      workspaceRows.set(work.id,{...row,state:'conflict',
+        description:reason==='occupied'?'Название уже занято.':`Параметры списка «${current.name}» изменились на другом устройстве.`,
+        actions:[{id:'metadata-keep',label:'Оставить как в облаке'},
+          ...(reason==='changed'&&work.listAction!=='reorder'?[{id:'metadata-apply',label:'Применить моё изменение',
+            disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[])]})
+      continue
+    }
     if(work.lateOperation&&row){
       workspaceRows.set(work.id,projectLateOperation(row,lateReview?.operationId===work.id?lateReview.view:undefined,
         !!lateOperationActions&&itemSyncOnline&&cloudStatus==='connected'))
@@ -1093,6 +1171,17 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       if(active!==listId) {setName('');setItemNotice('');setItemInputError('')}
       setShowArchive(false);selectExplicitList(listId);setMenuTarget(null);setSyncEntry(undefined);setRevealCard({id:listId})
       if(item) setSyncNavigationTarget({listId,itemId:item.id})
+      return
+    }
+    if((actionId==='metadata-keep'||actionId==='metadata-apply')&&accountId&&work?.metadataConflict){
+      const lifetime=semanticLifetime.current
+      const current=(await storage.readLocalListChanges(accountId)).find(change=>change.operationId===rowId)
+      if(!current||JSON.stringify(current.metadataConflict)!==JSON.stringify(work.metadataConflict)||
+        !await storage.updateLocalMetadataConflict(accountId,current,work.metadataConflict.current,
+          actionId==='metadata-keep'?'discard':'apply',()=>semanticLifetime.current===lifetime))
+        throw new Error('Изменение списка уже обновилось.')
+      setDraftRevision(value=>value+1)
+      if(work.listIds[0])onRetryListSync?.(work.listIds[0],['lists'])
       return
     }
     if(actionId.startsWith('late-')&&work?.lateOperation&&lateOperationActions){
@@ -1402,7 +1491,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     window.scrollTo(target.x, target.y)
     if (listRail.current) listRail.current.scrollLeft = target.rail
   }, [semanticNavigation, semanticPending, semanticPresented, active, shopping.loading])
-  const editingItem = rows.find(item => item.id === editingId)
+  const editingItem = recoveredEditor ? undefined : rows.find(item => item.id === editingId)
   const deletionItems = deleteListId ? itemsForList(visibleItems, deleteListId) : []
   const hasMarkedItems = deletionItems.some(item => item.purchased)
   const remaining = visibleItems.filter(item => item.listId === active && !item.purchased &&
@@ -1535,9 +1624,16 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   async function saveEdit(event: FormEvent, item: typeof shopping.items[number]) {
     event.preventDefault()
     if (activeListLocked || itemSyncLocked(item, true)) return
-    if (await shopping.edit(item, editingName, editingQuantity.trim() ? Number(editingQuantity) : undefined, editingUnit)) {
-      setEditingId(null); setEditingName(''); setEditingQuantity(''); setEditingUnit('')
-    }
+    try{
+      const draft=await editorWrite.current
+      if(await shopping.edit(item,editingName,editingQuantity.trim()?Number(editingQuantity):undefined,editingUnit,draft)){
+        if(accountId&&draft)await storage.discardAccountEditorDraft(accountId,draft,false)
+        editorBase.current=undefined
+        editorWrite.current=Promise.resolve(undefined)
+        setEditingId(null);setEditingName('');setEditingQuantity('');setEditingUnit('')
+        setSemanticRefresh(value=>value+1)
+      }
+    }catch(error){setEditorError((error as Error).message)}
   }
   return <WorkspaceViewport scope={JSON.stringify([workspaceKey, active, showArchive, sort, cardSize, contentSize])}
     overlay={JSON.stringify([editingId, renaming, settingsOpen, mergeSourceId, deleteListId,
@@ -1877,7 +1973,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
               aria-description={pendingKind === 'add' ? 'Покупка ожидает добавления в облако' : pendingKind === 'edit' ? 'Изменение ожидает синхронизации' : undefined}
               onChange={() => { if (!disabled) void shopping.toggle(item) }}/><span>{itemText}</span></label>}
           <button type="button" aria-label={`Изменить ${item.name}`} disabled={disabled}
-            onClick={() => { if (disabled) return; shopping.clearError(); setEditingId(item.id); setEditingName(item.name); setEditingQuantity(item.quantity?.toString() ?? ''); setEditingUnit(item.unit ?? '') }}
+            onClick={() => {
+              if(disabled||storedEditor)return
+              shopping.clearError();setEditorError('')
+              const listId=cloudBoundLists[item.listId]
+              editorBase.current=listId?{id:crypto.randomUUID(),item,listId}:undefined
+              setEditingId(item.id);setEditingName(item.name);setEditingQuantity(item.quantity?.toString()??'');setEditingUnit(item.unit??'')
+            }}
             className="e4-small item-pencil">✎</button>
           {state ? <SyncIndicator item state={state} since={state==='success'?sync?.since:undefined} name={item.name}
               onWaiting={() => openItemSync(item.id)} onError={() => openItemSync(item.id)} onConflict={() => openItemSync(item.id)}/>
@@ -1899,16 +2001,27 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           await onResolveItemName(decision)
         } else if (!await shopping.resolveName(decision)) throw new Error('Local item changed')
       }}/>}
-    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} restoreBackgroundScroll={accountId === null || localCopy} onDismiss={() => { if (!shopping.busy) { shopping.clearError(); setEditingId(null) } }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event => setEditingName(event.target.value)} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event => setEditingQuantity(event.target.value)} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event => setEditingUnit(event.target.value)} disabled={shopping.busy}/>
+    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} restoreBackgroundScroll={accountId === null || localCopy} onDismiss={() => { if(!shopping.busy)void closeEditor() }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event=>updateEditor({name:event.target.value,quantity:editingQuantity,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event=>updateEditor({name:editingName,quantity:event.target.value,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event=>updateEditor({name:editingName,quantity:editingQuantity,unit:event.target.value})} disabled={shopping.busy}/>
       <div className="item-unit-options" role="group" aria-label="Быстрый выбор единицы измерения">
         {['шт.', 'уп.'].map(unit => <button type="button" key={unit} aria-pressed={editingUnit === unit}
-          disabled={shopping.busy} onClick={() => setEditingUnit(unit)}>{unit}</button>)}
-      </div>{shopping.error && <p role="alert">{shopping.error}</p>}
+          disabled={shopping.busy} onClick={()=>updateEditor({name:editingName,quantity:editingQuantity,unit})}>{unit}</button>)}
+      </div>{(editorError||shopping.error) && <p role="alert">{editorError||shopping.error}</p>}
       <div className="item-editor-actions">
         <button type="submit" disabled={shopping.loading || shopping.busy || itemSyncLocked(editingItem, true) || !editingName.trim()}>Сохранить</button>
-        <button type="button" onClick={() => { shopping.clearError(); setEditingId(null) }} disabled={shopping.busy}>Отмена</button>
+        <button type="button" onClick={()=>void closeEditor()} disabled={shopping.busy}>Отмена</button>
       </div>
     </form></WorkspaceDialog>}
+    {recoveredEditor && !semanticPending && !semanticPresented && <WorkspaceDialog label="Несохранённые изменения товара" className="create-dialog" onDismiss={()=>{}}>
+      <h2>Несохранённые изменения товара</h2>
+      <p>Остались несохранённые изменения товара «{recoveredEditor.name}»{recoveredEditor.quantity&&
+        ` · ${recoveredEditor.quantity} ${recoveredEditor.unit}`}.</p>
+      {editorError && <p role="alert">{editorError}</p>}
+      <button type="button" disabled={recoveringEditor||!contextLists.some(row=>row.id===recoveredEditor.localListId)||
+        cloudBoundLists[recoveredEditor.localListId]!==recoveredEditor.listId}
+        onClick={()=>void resolveRecoveredEditor(recoveredEditor,true)}>Сохранить как новую покупку</button>
+      <button type="button" disabled={recoveringEditor}
+        onClick={()=>void resolveRecoveredEditor(recoveredEditor,false)}>Отказаться от изменений</button>
+    </WorkspaceDialog>}
     {semanticNotice && semanticNoticeKey && <SyncContextNotice key={semanticNoticeKey} notice={semanticNotice}
       itemRemoval={semanticPresented?.fate.itemRemoval}
       busy={semanticBusy || (!semanticLoaded && !semanticError)} error={semanticError}

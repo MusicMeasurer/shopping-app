@@ -44,7 +44,8 @@ async function prepare(storage:Storage,accountId:string,localListId:string,opera
       }
     }catch(error){
       if(!server.isActive())throw error
-      return 'review' as const
+      // A server read failure does not invalidate a previously proven exact
+      // local origin. The writer still checks retention on the original marker.
     }
   }
   if(server&&!server.isActive())throw new Error('Аккаунт изменился.')

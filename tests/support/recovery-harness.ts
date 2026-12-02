@@ -5,6 +5,7 @@ import type { createListIntentWorker } from '../../src/data/list-intent-worker'
 import type { mountListIntentWorkspace, mountArchivePriorityApp, makeRecoverySqlClient, mountNameConflictApp } from './list-intent-workspace'
 import type { makeSavedListIntent, captureListOrigin, captureMergeOrigins } from '../../src/data/list-intent-origin'
 
+import type { pullSemanticAccountFeed } from '../../src/data/sync-event-runtime'
 import type { readSyncEventBatch } from '../../src/data/sync-event-feed'
 import type { syncAccountDrafts } from '../../src/data/sync-account-drafts'
 import type { syncAccountListSorts } from '../../src/data/cloud-list-sort'
@@ -25,6 +26,7 @@ declare global {
       captureListOrigin: typeof captureListOrigin
       captureMergeOrigins: typeof captureMergeOrigins
       readSyncEventBatch: typeof readSyncEventBatch
+      pullSemanticAccountFeed: typeof pullSemanticAccountFeed
       makeRecoverySqlClient: typeof makeRecoverySqlClient
       mountNameConflictApp: typeof mountNameConflictApp
       mountListIntentWorkspace: typeof mountListIntentWorkspace
@@ -54,7 +56,8 @@ export async function buildRecoveryHarness(){
         import {makeSavedListIntent,captureListOrigin,captureMergeOrigins} from '/src/data/list-intent-origin'
         import {mountListIntentWorkspace,mountArchivePriorityApp,makeRecoverySqlClient,mountNameConflictApp} from '/tests/support/list-intent-workspace'
         import {readSyncEventBatch} from '/src/data/sync-event-feed'
-        window.recovery={syncAccountDrafts,syncAccountListSorts,sendCloudListChange,mountFeatureListApp,readSyncEventBatch,createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,captureMergeOrigins,mountListIntentWorkspace,mountArchivePriorityApp,makeRecoverySqlClient,mountNameConflictApp}
+        import {pullSemanticAccountFeed} from '/src/data/sync-event-runtime'
+        window.recovery={pullSemanticAccountFeed,syncAccountDrafts,syncAccountListSorts,sendCloudListChange,mountFeatureListApp,readSyncEventBatch,createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,captureMergeOrigins,mountListIntentWorkspace,mountArchivePriorityApp,makeRecoverySqlClient,mountNameConflictApp}
       `}}],
     build:{write:false,lib:{entry:'recovery-test',name:'RecoveryTest',formats:['iife']}},
   })

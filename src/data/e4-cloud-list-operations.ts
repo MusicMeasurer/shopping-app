@@ -12,6 +12,16 @@ export type CloudListChange =
   | { action: 'reorder'; position: number }
   | { action: 'symbol'; symbol: string }
 
+/** Reordering still requires the separate peer-scope check. */
+export function metadataIntentOutcome(change:CloudListChange,before:Pick<CloudListMetadata,'name'|'kind'|'symbol'>,
+  current:CloudListMetadata|undefined):'satisfied'|'unchanged'|'different' {
+  if(!current||change.action==='reorder')return 'different'
+  const field=change.action==='rename'?'name':change.action
+  const desired=change.action==='rename'?change.name.trim():change.action==='kind'?change.kind:change.symbol
+  if(current[field]===desired)return 'satisfied'
+  return current[field]===before[field]?'unchanged':'different'
+}
+
 /**
  * Fail-closed client contract for the reviewed versioned metadata RPC.
  * Caller must durably persist the operation UUID before invoking this adapter.

@@ -381,7 +381,7 @@ export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,owne
     if(serverError)throw serverError
     return parseListIntentFence(data,request)
   }
-  async function send(saved:SavedListIntent,action:'inspect'|'apply'|'cancel'|'resolve',decision?:ListIntentDecision):Promise<ListIntentReceipt>{
+  async function send(saved:SavedListIntent,action:'inspect'|'apply'|'cancel'|'resolve'|'recheck',decision?:ListIntentDecision,conflict?:{id:string;revision:number}):Promise<ListIntentReceipt>{
     assertActive(isActive)
     if(saved.identity.ownerId!==entityId(ownerId))throw error()
     const request=structuredClone(saved), choice=decision===undefined?undefined:structuredClone(decision)
@@ -392,7 +392,11 @@ export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,owne
     const base={p_marker:identity.marker,p_operation:identity.operationId}
     let rpc:string, args:Record<string,unknown>
     if(action==='inspect'){rpc='inspect_e4_list_receipt_v2';args={...base,p_nonce:identity.nonce}}
-    else if(action==='resolve'){
+    else if(action==='recheck'){
+      if(!conflict||integer(conflict.revision)===0)throw error()
+      rpc='recheck_e4_list_intent_v2'
+      args={...base,p_nonce:identity.nonce,p_conflict:entityId(conflict.id),p_revision:conflict.revision}
+    }else if(action==='resolve'){
       if(!choice||integer(choice.revision)===0)throw error()
       rpc=choice.choice==='restore_list'&&choice.details.restore_version===1?'resolve_e4_list_restore_v2':'resolve_e4_list_conflict_v2'
       args={...base,p_nonce:identity.nonce,p_conflict:entityId(choice.conflictId),p_revision:choice.revision,
@@ -408,7 +412,8 @@ export function createListIntentTransport(client:Pick<SupabaseClient,'rpc'>,owne
     if(action!=='inspect'&&receipt.state==='unknown')throw error()
     return receipt
   }
-  return {fence,inspect:(saved:SavedListIntent)=>send(saved,'inspect'),apply:(saved:SavedListIntent)=>send(saved,'apply'),
+  return {fence,recheck:(saved:SavedListIntent,conflict:{id:string;revision:number})=>send(saved,'recheck',undefined,conflict),
+    inspect:(saved:SavedListIntent)=>send(saved,'inspect'),apply:(saved:SavedListIntent)=>send(saved,'apply'),
     cancel:(saved:SavedListIntent)=>send(saved,'cancel'),resolve:(saved:SavedListIntent,d:ListIntentDecision)=>send(saved,'resolve',d)}
 }
 

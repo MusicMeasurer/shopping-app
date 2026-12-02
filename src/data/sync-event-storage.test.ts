@@ -273,3 +273,37 @@ it('keeps a presented deletion during an incomplete feed after restart and accep
     expect((await reopened.readAccountSemanticState(account))?.presented).toBeUndefined()
   } finally { await reopened.close() }
 })
+
+it.each([false,true])('preserves a dirty editor across restart and binds recovery to the original live list (%s)',async listRemoved=>{
+  const {db,storage,rpc,api}=await setup()
+  const draft={id:uid(801),localListId:a,listId:a,itemId:item,name:'Green tea',quantity:'2',unit:'pack'}
+  expect(await storage.recordAccountEditorDraft(account,draft)).toBe(true)
+  expect(await storage.readAccountSemanticState(foreign)).toBeUndefined()
+  const itemRemoval={event_position:'11',list_id:a,entity_id:item,entity:'item',deleted:true,snapshot:null,
+    semantics:{operation_id:op,event_reason:'deleted',source_name:'Tea'}}
+  rpc.mockResolvedValueOnce(page(11,[listRemoved?rem(11,a,b):itemRemoval]))
+  await pullSemanticAccountFeed(api,storage,account,active)
+  const before=(await storage.readAccountSemanticState(account))!
+  const key=noticeKey(before.pending!)!
+  await storage.presentAccountSyncNotice(account,key)
+  await storage.close()
+  const reopened=createStorage(db)
+  try {
+    const recovered=(await reopened.readAccountSemanticState(account))?.editorDraft
+    expect(recovered).toEqual({...draft,lost:true})
+    expect(await reopened.discardAccountEditorDraft(account,draft,false)).toBe(false)
+    expect(await reopened.acknowledgeAccountSyncNotice(account,key)).toMatchObject({kind:'navigate',nextListId:listRemoved?b:a})
+    const replacement={id:uid(812),listId:a,name:'Green tea',quantity:2,unit:'pack',purchased:false,createdAt:Date.now()}
+    await expect(reopened.saveAccountItemsToSync(account,[{...replacement,listId:b}],false,recovered)).rejects.toThrow()
+    if(listRemoved){
+      await expect(reopened.saveAccountItemsToSync(account,[replacement],false,recovered)).rejects.toThrow()
+      expect(await reopened.readAccountPending(account)).toEqual([])
+      expect(await reopened.discardAccountEditorDraft(account,recovered!,true)).toBe(true)
+    }else{
+      await reopened.saveAccountItemsToSync(account,[replacement],false,recovered)
+      await expect(reopened.saveAccountItemsToSync(account,[{...replacement,id:uid(813)}],false,recovered)).rejects.toThrow()
+      expect(await reopened.readAccountPending(account)).toMatchObject([{kind:'cloud-add',localListId:a,item:replacement}])
+    }
+    expect((await reopened.readAccountSemanticState(account))?.editorDraft).toBeUndefined()
+  } finally {await reopened.close()}
+})

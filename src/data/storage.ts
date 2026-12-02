@@ -7,7 +7,7 @@ import { canAcceptFencedSnapshot, compareListIntent, provenListRemoval } from '.
 import type { AccountFeedChange } from './account-feed'
 import type { RemoteItem } from './remote-snapshot'
 import { ListSyncLedger, type SyncWork } from './list-sync-ledger'
-import { newSemanticState, rememberContext, rememberOwnOperation, storeSemanticBatch, evaluateSemanticState, semanticReady, presentSemanticNotice, acknowledgeSemanticNotice, consumeSilentRecovery, type AccountSemanticState, type SemanticBatch } from './sync-event-state'
+import { newSemanticState, rememberContext, rememberOwnOperation, storeSemanticBatch, evaluateSemanticState, semanticReady, presentSemanticNotice, acknowledgeSemanticNotice, consumeSilentRecovery, type AccountSemanticState, type AccountEditorDraft, type SemanticBatch } from './sync-event-state'
 import type { ReconciledSyncContext } from './sync-event-fate'
 import { mergeItemEdit, recordEditTimes, type EditTimes, type ItemDeletionConflict } from './item-conflict'
 import { openDB, type DBSchema, type IDBPObjectStore } from 'idb'
@@ -129,6 +129,8 @@ export interface LocalListChange {
   before: ListMetadata
   targetId?: string
   prepared?: CloudListMetadata
+  rejectedAttempts?: { operationId: string; expectedRevision: number }[]
+  metadataConflict?: { current: CloudListMetadata; reason: 'changed'|'occupied' }
   lateReview?: RemovalEvidence
 }
 export interface QueuedListMerge {
@@ -589,7 +591,7 @@ export function createStorage(name = 'shopping-app') {
     await store.put({ ...record, registry: { ...record.registry, profiles } })
   }
 
-  async function writeAccountEdit(accountId: string, operation: CloudPendingOperation, mergeOnly = false): Promise<boolean> {
+  async function writeAccountEdit(accountId: string, operation: CloudPendingOperation, mergeOnly = false, editor?:AccountEditorDraft): Promise<boolean> {
     if (!operation.itemId.trim() || !operation.localListId.trim() ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(operation.remoteListId) ||
         (operation.kind !== 'cloud-add' && (!Number.isSafeInteger(operation.expectedVersion) || operation.expectedVersion < 0)) ||
@@ -598,7 +600,7 @@ export function createStorage(name = 'shopping-app') {
     }
     const key = accountKey(accountId, operation.operationId)
     const db = await database
-    const tx = db.transaction(['accountDeletions', 'localProfileRegistry', 'accountItems', 'accountOperations', 'accountListMappings', 'accountCompletions', 'accountCompletionRequests', 'accountItemVersions'], 'readwrite')
+    const tx = db.transaction(['accountDeletions', 'localProfileRegistry', 'accountItems', 'accountOperations', 'accountListMappings', 'accountCompletions', 'accountCompletionRequests', 'accountItemVersions', 'accountSyncEvents'], 'readwrite')
     if (await tx.objectStore('accountDeletions').get(accountId)) { tx.abort(); await tx.done.catch(() => {}); throw new Error('Account data was deleted') }
     const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, operation.localListId))
     if (!mapping || mapping.remoteListId !== operation.remoteListId) {
@@ -618,6 +620,18 @@ export function createStorage(name = 'shopping-app') {
       tx.abort()
       await tx.done.catch(() => {})
       throw new Error('Completion pending; list edits are temporarily locked')
+    }
+    const states=tx.objectStore('accountSyncEvents')
+    const state=editor ? await states.get(accountId) : undefined
+    if(editor&&(!mapping.metadata||operation.kind!=='cloud-update'||editor.itemId!==operation.itemId||
+      editor.localListId!==operation.localListId||editor.listId!==operation.remoteListId||state?.editorDraft?.lost||
+      stableIntentJson(state?.editorDraft)!==stableIntentJson(editor)||
+      !(await tx.objectStore('accountItems').get(accountKey(accountId,editor.itemId))))){
+      tx.abort();await tx.done.catch(()=>{})
+      throw new ItemSaveError('Товар больше недоступен для редактирования.')
+    }
+    const clearEditor=async ()=>{
+      if(state&&editor){const {editorDraft:_draft,...rest}=state;await states.put(rest)}
     }
     const operations = tx.objectStore('accountOperations')
     const existing = await operations.get(key)
@@ -655,6 +669,7 @@ export function createStorage(name = 'shopping-app') {
       }
       await tx.objectStore('accountItems').put({ key: accountKey(accountId, operation.itemId), accountId, item: operation.item })
       await operations.put(mergePendingUpdate(updateRow, operation.item))
+      await clearEditor()
       await markListsChanged(tx.objectStore('localProfileRegistry'), { accountId })
       await tx.done
       if (updateRow.neverDispatched) listSyncLedger.queued(accountId, pending.operationId, [operation.localListId], 'items', [operation.itemId])
@@ -706,6 +721,7 @@ export function createStorage(name = 'shopping-app') {
       await items.put({ key: itemKey, accountId, item: operation.item })
     }
     await operations.add({ key, accountId, operation, queuedAt: Date.now(), neverDispatched: true })
+    await clearEditor()
     await markListsChanged(tx.objectStore('localProfileRegistry'), { accountId })
     await tx.done
     listSyncLedger.queued(accountId, operation.operationId, [operation.localListId], 'items', [operation.itemId])
@@ -794,8 +810,9 @@ export function createStorage(name = 'shopping-app') {
         for (const change of row.pendingSort ?? []) add(change.operationId,[row.localListId],'lists',false,undefined,undefined,'sort')
         for (const change of row.pendingMetadata ?? []){
           add(change.operationId,[change.localListId,change.targetId?local.get(change.targetId):undefined],
-            'lists',!!change.lateReview,undefined,undefined,change.change.action)
+            'lists',!!(change.lateReview||change.metadataConflict),undefined,undefined,change.change.action)
           if(change.lateReview)rows.get(change.operationId)!.lateOperation='list'
+          if(change.metadataConflict)rows.get(change.operationId)!.metadataConflict=change.metadataConflict
         }
         const merge = row.pendingMerge
         if (merge) {
@@ -2810,6 +2827,30 @@ export function createStorage(name = 'shopping-app') {
       await tx.done
       return true
     },
+    async recordAccountEditorDraft(accountId:string,draft:AccountEditorDraft):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountSyncEvents','accountListMappings'],'readwrite')
+      const states=tx.objectStore('accountSyncEvents')
+      const state=await states.get(accountId)??newSemanticState(accountId)
+      const current=state.editorDraft
+      const mapping=await tx.objectStore('accountListMappings').get(accountKey(accountId,draft.localListId))
+      const loss=[state.pending,state.presented].some(row=>row?.origin.listId===draft.listId&&row.origin.itemId===draft.itemId)
+      if(await tx.objectStore('accountDeletions').get(accountId)||current&&current.id!==draft.id||
+        (mapping?.remoteListId!==draft.listId&&current?.id!==draft.id&&!loss)){
+        await tx.done;return false
+      }
+      await states.put({...rememberContext(state,{accountId,listId:draft.listId,itemId:draft.itemId}),
+        editorDraft:{...draft,...(loss||current?.lost?{lost:true as const}:{})}})
+      await tx.done;return true
+    },
+    async discardAccountEditorDraft(accountId:string,expected:AccountEditorDraft,allowLost:boolean):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountSyncEvents'],'readwrite')
+      const states=tx.objectStore('accountSyncEvents'),state=await states.get(accountId)
+      if(!state||await tx.objectStore('accountDeletions').get(accountId)||!state.editorDraft||stableIntentJson(state.editorDraft)!==stableIntentJson(expected)||
+        (!allowLost&&state.editorDraft.lost)){await tx.done;return false}
+      const {editorDraft:_draft,...rest}=state
+      await states.put(rest)
+      await tx.done;return true
+    },
     async recordAccountSyncContext(accountId: string, localListId: string, itemId?: string): Promise<void> {
       const tx = (await database).transaction(['accountDeletions', 'accountSyncEvents', 'accountListMappings', 'accountDraftLists'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) { await tx.done; return }
@@ -4025,7 +4066,7 @@ export function createStorage(name = 'shopping-app') {
     },
     async readSyncableLocalListChanges(accountId:string){
       const rows=orderedListChanges(await (await database).getAllFromIndex('accountListMappings','byAccount',accountId))
-      const blocked=new Set(rows.filter(row=>row.lateReview).flatMap(row=>[row.remoteListId,...(row.targetId?[row.targetId]:[])]))
+      const blocked=new Set(rows.filter(row=>row.lateReview||row.metadataConflict).flatMap(row=>[row.remoteListId,...(row.targetId?[row.targetId]:[])]))
       return rows.filter(row=>!blocked.has(row.remoteListId)&&(!row.targetId||!blocked.has(row.targetId)))
     },
     async retainLateListChange(accountId:string,change:LocalListChange,evidence:RemovalEvidence):Promise<boolean>{
@@ -4143,6 +4184,34 @@ export function createStorage(name = 'shopping-app') {
       await tx.done
       return saved.prepared ?? before
     },
+    async updateLocalMetadataConflict(accountId:string,previous:LocalListChange,current:CloudListMetadata,
+      action:'rebase'|'changed'|'occupied'|'discard'|'apply',isActive:()=>boolean):Promise<LocalListChange|undefined>{
+      if(current.ownerId!==accountId||current.id!==previous.remoteListId||!isActive())return
+      const tx=(await database).transaction(['accountDeletions','accountListMappings'],'readwrite')
+      const store=tx.objectStore('accountListMappings')
+      const mapping=await store.get(accountKey(accountId,previous.localListId))
+      const saved=mapping?.pendingMetadata?.find(row=>row.operationId===previous.operationId)
+      if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)||!mapping||!saved||
+        stableIntentJson(saved)!==stableIntentJson(previous)){
+        await tx.done;return
+      }
+      const rebase=action==='rebase'||action==='apply'
+      if(action==='rebase'&&(!saved.prepared||current.revision<=saved.prepared.revision||saved.change.action==='reorder')||
+        (action==='discard'||action==='apply')&&!saved.metadataConflict){
+        await tx.done;return
+      }
+      const {prepared,metadataConflict:_conflict,...rest}=saved
+      const next:LocalListChange=rebase?{...rest,operationId:crypto.randomUUID(),before:current,
+        ...(prepared?{rejectedAttempts:[...(saved.rejectedAttempts??[]),{operationId:saved.operationId,expectedRevision:prepared.revision}]}:{})}
+        :action==='changed'||action==='occupied'?{...saved,metadataConflict:{current,reason:action}}:saved
+      await store.put({...mapping,pendingMetadata:mapping.pendingMetadata!.flatMap(row=>row.operationId!==saved.operationId?
+        [row]:action==='discard'?[]:[next])})
+      if(!isActive()){tx.abort();await tx.done.catch(()=>{});return}
+      await tx.done
+      listSyncLedger.cancel(accountId,saved.operationId)
+      listSyncLedger.changed()
+      return next
+    },
     async finishLocalListChange(accountId: string, change: LocalListChange) {
       const tx = (await database).transaction('accountListMappings', 'readwrite')
       const mapping = await tx.store.get(accountKey(accountId, change.localListId))
@@ -4213,12 +4282,12 @@ export function createStorage(name = 'shopping-app') {
       await tx.done
     },
     /** Persist an account edit and its cloud operation in one IndexedDB transaction. */
-    async saveAccountItemsToSync(accountId: string, items: Item[], marksOnly = false): Promise<void> {
+    async saveAccountItemsToSync(accountId: string, items: Item[], marksOnly = false, recovered?:AccountEditorDraft): Promise<void> {
       const listId = items[0]?.listId
       if (!listId || items.some(item => item.listId !== listId))
         throw new Error('Batch must belong to one list')
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountOperations', 'accountListMappings', 'accountCompletions', 'accountCompletionRequests', 'accountDraftLists', 'accountItemVersions', 'localProfileRegistry'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'accountItems', 'accountOperations', 'accountListMappings', 'accountCompletions', 'accountCompletionRequests', 'accountDraftLists', 'accountItemVersions', 'localProfileRegistry','accountSyncEvents'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       try {
         const mapping = await tx.objectStore('accountListMappings').get(accountKey(accountId, listId))
@@ -4228,6 +4297,16 @@ export function createStorage(name = 'shopping-app') {
         const draft = !mapping && await tx.objectStore('accountDraftLists').get(accountKey(accountId, listId))
         if (!mapping && !draft) throw new Error('Missing verified list mapping')
         const remoteListId = mapping?.remoteListId ?? listId
+        if(recovered){
+          const states=tx.objectStore('accountSyncEvents'),state=await states.get(accountId)
+          if(!state||!recovered.lost||marksOnly||items.length!==1||items[0].id===recovered.itemId||
+            listId!==recovered.localListId||!mapping||!mapping.metadata||remoteListId!==recovered.listId||
+            stableIntentJson(state.editorDraft)!==stableIntentJson(recovered)||
+            await tx.objectStore('accountItems').get(accountKey(accountId,recovered.itemId)))
+            throw new ItemSaveError('Исходный список недоступен или черновик уже изменился.')
+          const {editorDraft:_draft,...rest}=state
+          await states.put(rest)
+        }
         const intents = await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)
         const request = await tx.objectStore('accountCompletionRequests').get(accountKey(accountId, remoteListId))
         if (request || intents.some(row => row.intent.remoteListId === remoteListId))
@@ -4290,8 +4369,8 @@ export function createStorage(name = 'shopping-app') {
         throw error
       }
     },
-    async saveAccountEdit(accountId: string, operation: CloudPendingOperation): Promise<void> {
-      await writeAccountEdit(accountId, operation)
+    async saveAccountEdit(accountId: string, operation: CloudPendingOperation, editor?:AccountEditorDraft): Promise<void> {
+      await writeAccountEdit(accountId, operation, false, editor)
     },
     async mergeUnsentAccountEdit(accountId: string, item: Item, remoteListId: string): Promise<boolean> {
       return writeAccountEdit(accountId, {

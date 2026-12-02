@@ -253,6 +253,10 @@ jobs:
           SYNC_UI_SQL: '1'
           SYNC_UI_FEATURES: '1'
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'feature-on:'
+      - name: Rehearse 061 intent recheck on isolated 060
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/061_e4_list_intent_recheck.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_list_intent_recheck.sql
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
