@@ -112,7 +112,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const requestCloudRefresh = useRef<(() => Promise<void> | undefined) | undefined>(undefined)
   const pullRunningFor = useRef<string | null>(null)
   const deferredCloudRefresh = useRef<string | null>(null)
-  const requestRecovery = useRef<((force: boolean) => void) | undefined>(undefined)
+  const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean) => void) | undefined>(undefined)
   const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
   const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
   const lastCloudCheck = useRef<{ accountId: string; at: number } | undefined>(undefined)
@@ -1816,7 +1816,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         return 'retry'
       }
     }, delayMs => markSync('recovery', 'waiting', { reason: 'retry-delay', delayMs }))
-    const request = (force: boolean) => {
+    const request = (force: boolean, workspaceReady = false) => {
       const state = latestRecovery.current
       const last = lastCloudCheck.current
       const unhealthy = !account || state.pushState?.account !== account || state.pushState.status !== 'done' ||
@@ -1824,7 +1824,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         (state.recoveryState?.account === account && state.recoveryState.status !== 'done') ||
         !!state.cloudArchiveError || !!state.completionError
       if (shouldRecoverSync({
-        force, unhealthy,
+        force, unhealthy: unhealthy || workspaceReady,
         pending: pendingRecoveryWork.current?.account === account && !!pendingRecoveryWork.current?.runnable,
         working: runner.running() || (!!account && (automaticFlushRunning.current.has(account) ||
           completionWorkers.current.has(account) || pullRunningFor.current === account || archiveWorkers.current.has(account))),
@@ -1867,8 +1867,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   }, [controller, localBrowsing, workspaceAccount])
   useEffect(() => {
     if (busy || deletion.booting || signOutError || localBrowsing) return
-    if (workspaceAccount || view.status === 'checking' || view.status === 'unavailable') requestRecovery.current?.(false)
-    // Only scope/lifecycle changes wake here. Outcomes use the retry timer.
+    if (workspaceAccount || view.status === 'checking' || view.status === 'unavailable')
+      requestRecovery.current?.(false, !!currentAccount && readyAccount === currentAccount)
+    // Opening a ready workspace always drains its durable queue. On a
+    // quick return the previous scope's idle status may still be cached.
+    // Other outcomes use the retry timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, busy, deletion.booting, localBrowsing, readyAccount, currentAccount, workspaceAccount, signOutError])
 

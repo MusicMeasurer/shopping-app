@@ -1153,3 +1153,28 @@ test('SYNC-RECOVERY retries the saved session and sends its persisted queue afte
   await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toHaveCount(0)
   expect(attempts).toHaveLength(exchanges)
 })
+
+test('SYNC-RECOVERY keeps the chosen local profile when cloud verification finishes late', async ({page}) => {
+  await openItemSyncFixture(page)
+  const profile = page.locator('.profile-menu-trigger')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
+  let checking = false
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route(`**${fixturePath}/auth/v1/user**`, async route => {
+    checking = true
+    await gate
+    await route.fallback()
+  })
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await expect.poll(() => checking).toBe(true)
+    await profile.click()
+    await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+    await expect(profile).toHaveAttribute('data-profile-mode','local')
+    release()
+    await expect(page.getByRole('button',{name:'Проверка товаров',exact:true})).toHaveCount(0)
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await expect(profile).toHaveAttribute('data-profile-mode','local')
+  } finally { release() }
+})
