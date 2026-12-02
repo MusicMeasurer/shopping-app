@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE — этап 1:** [матрица/граф](archive/2026-W49/SYNC_CORE_INTERACTIONS.md); 267 ячеек, 14 семейств. Достижимость, последовательности и переход до кода.
+**SYNC-CORE — этап 1:** [последовательности](archive/2026-W49/SYNC_CORE_SEQUENCES.md), 14 графов; имена, зависимости, импорт, переход до кода.
 
 ## Открытые задачи и ограничения
 
