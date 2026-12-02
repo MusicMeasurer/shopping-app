@@ -1248,7 +1248,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   function recoverAfterLocalResolution(accountId: string) {
     if (activeAccount.current !== accountId) return
     deferredCloudRefresh.current = accountId
-    requestRecovery.current?.(true)
+    requestRecovery.current?.(false)
   }
 
   async function cancelUnsentListRequest(request: CloudCompletionRequest) {
@@ -1323,12 +1323,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   }
 
   function listIntentIntegration(accountId:string,connection:SupabaseClient,stillActive:()=>boolean){
-    return createListIntentIntegration(storage,connection,accountId,stillActive,domainChanged=>{
+    return createListIntentIntegration(storage,connection,accountId,stillActive,(domainChanged,released,archiveChanged)=>{
       setWorkspaceRevision(value=>value+1)
-      if(domainChanged){
-        setCloudMappingRevision(value=>value+1)
-        void loadCloudArchive(true)
-      }
+      if(domainChanged && !released) setCloudMappingRevision(value=>value+1)
+      if(archiveChanged) void loadCloudArchive(true)
+      if(released) recoverAfterLocalResolution(accountId)
     })
   }
 

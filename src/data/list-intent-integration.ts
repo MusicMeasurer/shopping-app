@@ -18,28 +18,35 @@ export type ListIntentActions = {
   run(work:NonNullable<SyncWork['listIntent']>,listIds:readonly string[],action:string,view?:ListIntentReviewView,input?:string):Promise<ListIntentReviewView|undefined>
 }
 export function createListIntentIntegration(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,isActive:()=>boolean,
-  onChanged:(domainChanged?:boolean)=>void){
+  onChanged:(domainChanged:boolean,released:boolean,archiveChanged:boolean)=>void){
   const worker=createListIntentWorker(storage,client,accountId,isActive)
   const ledger=storage.listSyncLedger
   async function process(key:ListIntentQueueKey,listIds:readonly string[],run:()=>ReturnType<Worker['advance']>=()=>worker.advance(key)){
     if(!isActive()||key.accountId!==accountId)throw new Error('Аккаунт изменился')
     ledger.begin(accountId,key.operationId,listIds,'lists')
     let domainChanged=false
+    let released=false
+    let archiveChanged=false
     try {
       const result=await run()
       domainChanged=result.kind==='saved'&&!!result.state.receipt?.objects.some(row=>row.outcome==='archived'||row.outcome==='deleted')
+      archiveChanged=result.kind==='saved'&&!!result.state.receipt?.objects.some(row=>row.outcome==='archived')
       if(result.kind==='saved'&&result.state.receipt?.state==='done'){
         if(!await worker.reconcile(key))throw new Error('Состояние списка изменилось. Повторите сверку.')
         domainChanged=true
+        released=true
         ledger.confirm(accountId,key.operationId,listIds,Date.now(),'lists')
-      }else if(result.kind==='cancelled')ledger.discard(accountId,key.operationId,[])
+      }else if(result.kind==='cancelled'){
+        released=true
+        ledger.discard(accountId,key.operationId,[])
+      }
       else ledger.cancel(accountId,key.operationId)
       return result
     }catch(error){
       if(isActive())ledger.fail(accountId,key.operationId)
       else ledger.cancel(accountId,key.operationId)
       throw error
-    }finally{if(isActive()){ledger.changed();onChanged(domainChanged)}}
+    }finally{if(isActive()){ledger.changed();onChanged(domainChanged,released,archiveChanged)}}
   }
   const actions:ListIntentActions={
     reviewLegacy:worker.reviewLegacy,
@@ -98,10 +105,16 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
       }
       if(action==='intent-fence'&&view?.kind==='claimed'){
         const result=await worker.fenceClaimed(key,view.review.generation)
-        ledger.changed();onChanged(result.kind==='saved'&&!!result.state.receipt?.effects)
         if(result.kind==='stale')throw new Error('Операция изменилась. Повторите сверку.')
-        if(result.kind==='cancelled'){ledger.discard(accountId,key.operationId,[]);return}
+        if(result.kind==='cancelled'){
+          ledger.discard(accountId,key.operationId,[])
+          if(isActive())onChanged(false,true,false)
+          return
+        }
         if(result.state.receipt?.state==='done'){await process(key,listIds);return}
+        ledger.changed()
+        if(isActive())onChanged(!!result.state.receipt?.effects,false,
+          !!result.state.receipt?.objects.some(row=>row.outcome==='archived'))
         return review()
       }
       if(action==='intent-accept'&&view?.kind==='claimed'&&view.review.canAcceptCurrent){
@@ -111,7 +124,7 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
         if(!await worker.discardReviewedUnsent(key,view.review.local.generation))throw new Error('Операция уже изменилась.')
         ledger.discard(accountId,key.operationId,[])
       }else throw new Error('Действие недоступно.')
-      onChanged(action==='intent-accept')
+      if(isActive())onChanged(action==='intent-accept',true,false)
     },
   }
   return {process,actions}

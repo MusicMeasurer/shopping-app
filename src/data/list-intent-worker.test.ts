@@ -890,3 +890,32 @@ it('060 presents a reviewed candidate, proposes a free name and sends the exact 
     expect(await db.readAccountFeedLists(account)).toEqual(expect.arrayContaining([expect.objectContaining({id:newList,name:newName})]))
   }finally{await db.close();vi.unstubAllEnvs()}
 })
+
+it('wakes existing recovery after unsent discard so a durable deferred removal clears with the same cursor', async () => {
+  const { createListIntentIntegration } = await import('./list-intent-integration')
+  const { db, key, item } = await fixture()
+  const { accountId, remoteListId } = key
+  await db.applyAccountFeed(accountId, undefined, '1', [], true, () => true)
+  await db.applyAccountFeed(accountId, '1', '2', [
+    {entity:'item', listId:remoteListId, itemId:item.id, item:null},
+  ], false, () => true)
+  const archive = await db.readAccountArchive(accountId)
+  const work = (await db.readListSyncWork(accountId)).find(row => row.listIntent)!
+  expect(await db.readAccountItems(accountId)).toEqual([item])
+  expect((await db.readListSyncWork(accountId)).some(row => row.kind === 'feed')).toBe(true)
+  const rpc = vi.fn()
+  let resumed: Promise<boolean> | undefined
+  const onChanged = vi.fn((_domainChanged?: boolean, released?: boolean) => {
+    if (released) resumed = db.applyAccountFeed(accountId, '2', '2', [], false, () => true)
+  })
+  const integration = createListIntentIntegration(db, {rpc} as never, accountId, () => true, onChanged)
+  const local = (await db.readUnsentListIntentReview(key))!
+  await integration.actions.run(work.listIntent!, work.listIds, 'intent-discard', {kind:'unsent', review:{local, current: []} as never})
+  expect(onChanged).toHaveBeenCalledExactlyOnceWith(false, true, false)
+  expect(await resumed).toBe(true)
+  expect(await db.readListSyncWork(accountId)).toEqual([])
+  expect(await db.readAccountItems(accountId)).toEqual([])
+  expect(await db.readAccountArchive(accountId)).toEqual(archive)
+  expect(rpc).not.toHaveBeenCalled()
+  await db.close()
+})
