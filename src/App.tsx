@@ -487,6 +487,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [editListSymbol, setEditListSymbol] = useState(defaultListSymbol)
   const [symbolOnly, setSymbolOnly] = useState(false)
   const [savingList, setSavingList] = useState(false)
+  const listSaveInFlight = useRef(false)
+  const renameInput = useRef<HTMLInputElement>(null)
   const [accountSymbols, setAccountSymbols] = useState<Record<string, string>>({})
   const [accountSorts, setAccountSorts] = useState<Record<ListId, ItemSort>>({})
   useEffect(() => {
@@ -884,6 +886,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [itemNotice, setItemNotice] = useState('')
   const [itemInputError, setItemInputError] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
+  const itemEditorHeading = useRef<HTMLHeadingElement>(null)
   // Capture real selections, never the temporary recovery state.
   useEffect(() => {
     if (semanticEnabled && accountId && activeContextAvailable && !showArchive &&
@@ -1426,7 +1429,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
   async function submitListEdit(event: FormEvent) {
     event.preventDefault()
-    if (!renameList || !renameName.trim() || savingList || listLocked(renameList.id)) return
+    if (!renameList || !renameName.trim() || listSaveInFlight.current || listLocked(renameList.id)) return
+    listSaveInFlight.current = true
     setSavingList(true)
     setListError(null)
     try {
@@ -1445,17 +1449,19 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         if (name !== renameList.name && !await changeList('rename', renameList.id, name)) return
         if (savingSymbol) {
           if (cloudListSymbolsEnabled()) {
-            if (!await changeList('symbol', renameList.id, editListSymbol)) return
+            if (!await changeList('symbol', renameList.id, editListSymbol))
+              throw new Error('Пиктограмма не сохранена. Проверьте подключение и повторите.')
           } else await storage.setAccountListSymbol(accountId, renameList.id, remoteId, editListSymbol)
           setAccountSymbols(previous => ({ ...previous, [renameList.id]: editListSymbol }))
         }
       }
-      if (latestActive.current === renameList.id)
+      if (!symbolOnly && name !== renameList.name && latestActive.current === renameList.id)
         setRenameReveal({ id: renameList.id, selectionRevision: explicitSelection.current.revision })
       setRenaming(null)
     } catch (error) {
       setListError(error instanceof Error ? error.message : 'Не удалось сохранить список.')
     } finally {
+      listSaveInFlight.current = false
       setSavingList(false)
     }
   }
@@ -1733,9 +1739,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         {!symbolOnly && <>
           <label htmlFor="rename-name">Название списка</label>
           <div className="rename-input">
-            <input id="rename-name" maxLength={120} value={renameName} disabled={savingList}
+            <input ref={renameInput} id="rename-name" maxLength={120} value={renameName} disabled={savingList}
               onChange={event => setRenameName(event.target.value)}/>
-            <button type="button" aria-label="Очистить название" disabled={savingList} onClick={() => setRenameName('')}>🧹</button>
+            <button type="button" aria-label="Очистить название" disabled={savingList} onPointerDown={event => event.preventDefault()} onClick={() => {
+              setRenameName('')
+              renameInput.current?.focus({ preventScroll: true })
+            }}>🧹</button>
           </div>
         </>}
         <ListSymbolPicker value={editListSymbol} onChange={setEditListSymbol} disabled={savingList}/>
@@ -1813,7 +1822,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
 
       {activeListLocked && <p role="status">Обычные действия недоступны до завершения операции или её безопасной отмены. <button type="button" onClick={()=>setSyncEntry({listId:active})}>Открыть синхронизацию</button></p>}
       {list && !canWriteItems(active) && <p role="status">Облачный список доступен для просмотра. Добавление товаров станет доступно после подтверждённой привязки к локальному хранилищу.</p>}
-      <form onSubmit={submit}><div className="input-row"><textarea id="item-name" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={shopping.loading || shopping.busy || activeListLocked}/><button className="add" disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
+      <form onSubmit={submit}><div className="input-row"><textarea id="item-name" name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck inputMode="text" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={shopping.loading || shopping.busy || activeListLocked}/><button className="add" disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
             <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 6h9M4 12h7M4 18h5M17 5v14m-3-3 3 3 3-3"/>
             </svg>
@@ -1881,7 +1890,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           await onResolveItemName(decision)
         } else if (!await shopping.resolveName(decision)) throw new Error('Local item changed')
       }}/>}
-    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" onDismiss={() => { if (!shopping.busy) { shopping.clearError(); setEditingId(null) } }}><h2>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} value={editingName} maxLength={120} onChange={event => setEditingName(event.target.value)} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event => setEditingQuantity(event.target.value)} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event => setEditingUnit(event.target.value)} disabled={shopping.busy}/>
+    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} onDismiss={() => { if (!shopping.busy) { shopping.clearError(); setEditingId(null) } }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event => setEditingName(event.target.value)} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event => setEditingQuantity(event.target.value)} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event => setEditingUnit(event.target.value)} disabled={shopping.busy}/>
       <div className="item-unit-options" role="group" aria-label="Быстрый выбор единицы измерения">
         {['шт.', 'уп.'].map(unit => <button type="button" key={unit} aria-pressed={editingUnit === unit}
           disabled={shopping.busy} onClick={() => setEditingUnit(unit)}>{unit}</button>)}

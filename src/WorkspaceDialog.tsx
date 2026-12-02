@@ -12,19 +12,29 @@ export function WorkspaceDialog({ label, className, onDismiss, children, initial
   useLayoutEffect(() => {
     const dialog = ref.current!
     const viewport = window.visualViewport
+    let viewportFrame = 0
     function updateViewport() {
       if (!viewport) return
       dialog.style.setProperty('--visible-height', viewport.height + 'px')
       dialog.style.setProperty('--visible-top', viewport.offsetTop + 'px')
     }
+    function scheduleViewportUpdate() {
+      if (viewportFrame) return
+      viewportFrame = requestAnimationFrame(() => { viewportFrame = 0; updateViewport() })
+    }
     updateViewport()
+    const focusTarget = initialFocusRef?.current
+    const hasAutofocus = focusTarget?.hasAttribute('autofocus')
+    focusTarget?.setAttribute('autofocus', '')
     dialog.showModal()
-    initialFocusRef?.current?.focus({ preventScroll: true })
-    viewport?.addEventListener('resize', updateViewport)
-    viewport?.addEventListener('scroll', updateViewport)
+    if (!hasAutofocus) focusTarget?.removeAttribute('autofocus')
+    if (focusTarget && document.activeElement !== focusTarget) focusTarget.focus({ preventScroll: true })
+    viewport?.addEventListener('resize', scheduleViewportUpdate)
+    viewport?.addEventListener('scroll', scheduleViewportUpdate)
     return () => {
-      viewport?.removeEventListener('resize', updateViewport)
-      viewport?.removeEventListener('scroll', updateViewport)
+      viewport?.removeEventListener('resize', scheduleViewportUpdate)
+      viewport?.removeEventListener('scroll', scheduleViewportUpdate)
+      cancelAnimationFrame(viewportFrame)
       dialog.close()
     }
   }, [initialFocusRef])

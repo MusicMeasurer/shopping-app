@@ -175,7 +175,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     void Promise.all([storage.hasAccountSyncWork(account), storage.readListSyncWork(account)]).then(([pending, work]) => {
       if (!active) return
       pendingRecoveryWork.current = { account, runnable: work.some(row => row.phase !== 'error' &&
-        row.kind !== 'feed' && !row.legacyReview) }
+        row.kind !== 'feed' && row.listIntent?.status !== 'review' && !row.legacyReview) }
       markSync('profile-pending', 'ok', { pending })
       setPendingSync({ account, pending })
     }).catch(() => {
