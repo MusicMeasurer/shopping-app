@@ -1712,7 +1712,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   // Resume, reconnect and explicit retry all wake the same account-scoped owner.
   const recoveryContext = {
     currentAccount, offlineAccount, readyAccount, workspaceAccount, busy, signOutError,
-    booting: deletion.booting, pushState, pullState, recoveryState, cloudArchiveError, cloudArchiveBusy,
+    booting: deletion.booting, pushState, pullState, recoveryState, cloudArchiveError,
     cloudArchives, completionError, listOperations,
     onQueued, processListOperations, loadCloudArchive,
   }
@@ -1791,8 +1791,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         if (canSync()) await requestCloudRefresh.current?.()
         if (canSync()) {
           const latest = latestRecovery.current
-          if (force || latest.cloudArchiveError || latest.cloudArchiveBusy || latest.cloudArchives === null)
-            await latest.loadCloudArchive(true)
+          // Recovery reads join an in-flight archive read. Only an actual
+          // archive mutation invalidates a read that has already started.
+          if (force || latest.cloudArchiveError || latest.cloudArchives === null)
+            void latest.loadCloudArchive()
         }
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!canSync()) {
@@ -1826,7 +1828,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         force, unhealthy: unhealthy || workspaceReady,
         pending: pendingRecoveryWork.current?.account === account && !!pendingRecoveryWork.current?.runnable,
         working: runner.running() || (!!account && (automaticFlushRunning.current.has(account) ||
-          completionWorkers.current.has(account) || pullRunningFor.current === account || archiveWorkers.current.has(account))),
+          completionWorkers.current.has(account) || pullRunningFor.current === account)),
         deferred: runner.waiting() || (!!account && deferredCloudRefresh.current === account),
         lastSuccess: last?.accountId === account ? last.at : undefined,
         now: Date.now(),
