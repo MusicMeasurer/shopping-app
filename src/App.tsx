@@ -1741,7 +1741,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           <div className="rename-input">
             <input ref={renameInput} id="rename-name" maxLength={120} value={renameName} disabled={savingList}
               onChange={event => setRenameName(event.target.value)}/>
-            <button type="button" aria-label="Очистить название" disabled={savingList} onPointerDown={event => event.preventDefault()} onClick={() => {
+            <button type="button" aria-label="Очистить название" disabled={savingList} onMouseDown={event => event.preventDefault()} onClick={() => {
               setRenameName('')
               renameInput.current?.focus({ preventScroll: true })
             }}>🧹</button>
