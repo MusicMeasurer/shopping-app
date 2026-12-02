@@ -21,7 +21,7 @@ export function createListIntentIntegration(storage:Storage,client:Pick<Supabase
   onChanged:(domainChanged:boolean,released:boolean,archiveChanged:boolean)=>void){
   const worker=createListIntentWorker(storage,client,accountId,isActive)
   const ledger=storage.listSyncLedger
-  async function process(key:ListIntentQueueKey,listIds:readonly string[],run:()=>ReturnType<Worker['advance']>=()=>worker.advance(key)){
+  async function process(key:ListIntentQueueKey,listIds:readonly string[],run:()=>ReturnType<Worker['advance']>=()=>worker.recover(key)){
     if(!isActive()||key.accountId!==accountId)throw new Error('Аккаунт изменился')
     ledger.begin(accountId,key.operationId,listIds,'lists')
     let domainChanged=false

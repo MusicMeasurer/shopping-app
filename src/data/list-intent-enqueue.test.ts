@@ -204,3 +204,49 @@ it('does not refresh or enqueue after the account changes during capture',async(
     expect(await db.readAccountCompletionRequests(accountId)).toEqual([])
   }finally{await db.close()}
 })
+
+it.each(['all_purchased','none_purchased','marked_only','archive_purchased','delete_list'] as const)(
+  'prepares a promoted offline draft after restart from its original child receipts (%s)',async mode=>{
+  const accountId=crypto.randomUUID(),id=crypto.randomUUID(),remoteListId=crypto.randomUUID()
+  const dbName='promoted-intent-'+crypto.randomUUID()
+  let db=createStorage(dbName)
+  try {
+    const draft={id,name:'53 Б',kind:'permanent' as const,symbol:'🛒',createdAt:100}
+    await db.migrateLegacyGuestToProfile()
+    await db.markGuestCutoverReady()
+    await db.ensureVerifiedAccountProfile(accountId)
+    await db.saveAccountDraftList(accountId,draft)
+    const item={...createItem(id,'Молоко'),purchased:true}
+    await db.writeDraftItem(accountId,item)
+    const operationId=crypto.randomUUID()
+    await db.queueAccountCompletion({accountId,operationId,localListId:id,remoteListId:id,name:draft.name,
+      mode,confirmedMarked:true,confirmedItemIds:[item.id],createdAt:Date.now()},true,'review',[item])
+    const [before]=await db.readAccountDraftLists(accountId)
+    const claimed=(await db.claimAccountDraft(before,true))!
+    const remote={id:remoteListId,ownerId:accountId,name:draft.name,kind:draft.kind,
+      symbol:claimed.symbol,position:0,revision:0,sortMode:'recent' as const,sortRevision:0}
+    const {name,kind,symbol}=remote
+    const receipt={operationId:claimed.operationId,conflictOperationId:null,outcome:'created' as const,
+      incoming:{name,kind,symbol},candidate:{id:remoteListId,name,kind,symbol,revision:0},metadata:remote}
+    expect(await db.recordAccountDraftCreationReceipt(claimed,receipt)).toBe(true)
+    const origin:ListOrigin={ownerId:accountId,listId:remoteListId,marker:crypto.randomUUID(),issuedAt:new Date().toISOString(),
+      snapshot:{name,kind,symbol,revision:0,items:[]}}
+    await db.promoteAccountDraft(claimed,remote,receipt,()=>true,origin)
+    const [child]=await db.readAccountPending(accountId)
+    const key={accountId,localListId:id,remoteListId,operationId,kind:'completion' as const}
+    expect(await db.preparePromotedAccountCompletion(key,()=>true)).toBeUndefined()
+    await db.close()
+    db=createStorage(dbName)
+    expect(await db.readAccountCompletionRequests(accountId)).toMatchObject([{operationId, draftProof:{creation:receipt,
+      marker:origin.marker,children:[{itemId:item.id,operationId:child.operationId}]}}])
+    await db.claimAccountPending(accountId,child.operationId)
+    await db.commitAccountReceipt(accountId,child.operationId,remoteListId,item.id,1,1)
+    expect(await db.preparePromotedAccountCompletion(key,()=>false)).toBeUndefined()
+    const result=await db.preparePromotedAccountCompletion(key,()=>true)
+    expect(result).toMatchObject({delivery:'unsent',saved:{identity:{nonce:operationId,marker:origin.marker},
+      payload:{mode,item_dependencies:{[remoteListId]:{[item.id]:[child.operationId]}},
+        expected:{source:{items:{[item.id]:{name:item.name,purchased:true,version:1}}}}}}})
+    expect(await db.preparePromotedAccountCompletion(key,()=>true)).toBeUndefined()
+    expect(await db.readAccountItems(accountId)).toEqual([item])
+  } finally { await db.close() }
+})

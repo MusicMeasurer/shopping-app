@@ -37,12 +37,12 @@ import { createCloudCompletionCoordinator } from './data/cloud-completion-coordi
 import type { CompletionMode } from './data/cloud-completion-rpc'
 import { bindVerifiedOwnedList } from './data/verified-list-binding'
 import { createAccountSync } from './data/account-sync'
-import type { CloudCompletionRequest, Storage } from './data/storage'
+import { ListIntentPreparationBlocked, type CloudCompletionRequest, type Storage } from './data/storage'
 import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { createAuthController } from './data/auth-controller'
-import { createSyncRecovery, shouldRecoverSync } from './data/sync-recovery'
+import { createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
 import { checkVerifiedAccountId, readCloudSession, verifiedAccountId, verifySessionIdentity } from './data/verified-account'
@@ -127,7 +127,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const [pendingSync, setPendingSync] = useState<{ account: string; pending: boolean }>()
   const [syncQueueRevision, setSyncQueueRevision] = useState(0)
   const [dismissedSyncError, setDismissedSyncError] = useState(false)
-  const completionWorkers = useRef(new Map<string, Promise<void>>())
+  const completionWorkers = useRef(new Map<string, Promise<'retry' | void>>())
   const completionRequested = useRef(new Set<string>())
   const viewAccount = view.status === 'account' || view.status === 'offline-account' ? view.accountId : null
   const accountWasDeleted = !!viewAccount && deletion.deleted.has(viewAccount)
@@ -451,8 +451,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           setPushState({ account: accountId, status: 'done' })
         }
       } catch (cause) {
-        const { code, status } = (cause ?? {}) as { code?: string; status?: number }
-        retryable = !code || code === '57014' || code.startsWith('08') || (status ?? 0) >= 500
+        retryable = isRetryableSyncFailure(cause)
         pushOutcome = 'error'
         if (activeAccount.current === accountId) {
           setSyncError('Не удалось отправить изменения. Повторите синхронизацию.')
@@ -1403,7 +1402,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     return true
   }
 
-  function processListOperations(accountId: string, onlyListId?: string): Promise<void> | undefined {
+  function processListOperations(accountId: string, onlyListId?: string): Promise<'retry' | void> | undefined {
     if (!client || activeAccount.current !== accountId || !navigator.onLine) return
     if (!onlyListId) completionRequested.current.add(accountId)
     const running = completionWorkers.current.get(accountId)
@@ -1411,7 +1410,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     setCompletionBusy(true)
     const stillActive = () => activeAccount.current === accountId
     let createdDrafts = false
-    const task = (async () => {
+    let retry = false
+    const task = (async (): Promise<void> => {
     try {
       setCompletionError('')
       const coordinator = createCloudCompletionCoordinator(storage, client, accountId, stillActive)
@@ -1424,6 +1424,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           if (await verifiedAccountId(client) !== accountId || !stillActive()) return
           const result = await syncAccountDrafts(storage, client, accountId, stillActive, attemptedDrafts, onlyListId)
           if (!stillActive()) return
+          retry ||= result.retryable
           if (result.failed) setCompletionError('Не удалось подтвердить создание локальных списков. Повторите синхронизацию.')
           if (result.nameConflict || result.promoted.length) setWorkspaceRevision(value => value + 1)
           for (const { draftId, localListId, remote } of result.promoted) {
@@ -1451,9 +1452,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         if(candidates){
           const merges=await storage.readQueuedListMerges(accountId)
           const rows=[
-            ...requests.filter(row=>row.v2&&!draftIds.has(row.localListId)).map(row=>({
+            ...requests.filter(row=>(row.v2||row.draftProof)&&!draftIds.has(row.localListId)).map(row=>({
               key:{accountId,kind:'completion' as const,operationId:row.operationId,localListId:row.localListId,remoteListId:row.remoteListId},
-              ids:[row.localListId],state:row.v2!,
+              ids:[row.localListId],state:row.v2,
             })),
             ...merges.filter(row=>row.v2).map(row=>({
               key:{accountId,kind:'merge' as const,operationId:row.operationId,...row.source},
@@ -1461,14 +1462,14 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             })),
           ]
           for(const {key,ids,state} of rows){
-            if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state.fence||
-              (!state.unknown&&state.receipt?.conflicts.length))continue
+            if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state?.fence||
+              (!state?.unknown&&state?.receipt?.conflicts.length))continue
             if(!stillActive()||!navigator.onLine)return
             attempted.add(key.operationId)
             try{
               if(await verifiedAccountId(client)!==accountId||!stillActive())return
               // Ordinary dependencies must settle through their own receipts.
-              if(state.delivery==='unsent'){
+              if(!state||state.delivery==='unsent'){
                 const mappings=await storage.readAccountListMappings(accountId)
                 for(const listId of ids){
                   const mapping=mappings.find(row=>row.localListId===listId)
@@ -1476,8 +1477,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
                     remoteListId:mapping.remoteListId,isActive:stillActive,v2Removal:true}).flush()
                 }
               }
+              if(!state&&!await storage.preparePromotedAccountCompletion(key,stillActive))continue
               await candidates.process(key,ids)
-            }catch{if(!stillActive())return}
+            }catch(error){
+              if(!stillActive())return
+              if(!(error instanceof ListIntentPreparationBlocked)&&isRetryableSyncFailure(error))retry=true
+            }
           }
         }
         const queue = [
@@ -1580,13 +1585,17 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     } catch {
       if (stillActive()) setCompletionError('Не удалось синхронизировать операции со списками. Повторите синхронизацию.')
     }
-    })().finally((): void | Promise<void> => {
+    })().then(async (): Promise<'retry' | void> => {
       completionWorkers.current.delete(accountId)
       const requested = completionRequested.current.delete(accountId)
       if (stillActive()) {
         setCompletionBusy(false)
         if (createdDrafts) void onQueued()
-        if (requested && navigator.onLine) return processListOperations(accountId)
+        if (requested && navigator.onLine) retry = await processListOperations(accountId) === 'retry' || retry
+        if (retry && stillActive()) {
+          scheduleRecoveryRetry.current?.()
+          return 'retry'
+        }
       }
     })
     completionWorkers.current.set(accountId, task)
@@ -1782,7 +1791,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           navigator.onLine && document.visibilityState === 'visible'
         setRecoveryState({ account, status: 'syncing' })
         let sent = canSync() ? await latestRecovery.current.onQueued() : undefined
-        if (canSync()) await traceSync('list-work', async () => latestRecovery.current.processListOperations(account))
+        const listWork = canSync() ? await traceSync('list-work', async () => latestRecovery.current.processListOperations(account)) : undefined
         const push = automaticFlushRunning.current.get(account)
         if (canSync() && push) {
           const trailing = await push
@@ -1803,10 +1812,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           finish('deferred', { reason: navigator.onLine ? 'hidden' : 'offline' })
           return 'paused'
         }
-        if (sent === 'retry' || sent === 'error') {
+        if (listWork === 'retry' || sent === 'retry' || sent === 'error') {
           setRecoveryState({ account, status: 'error' })
           finish('error', { reason: 'write-failed' })
-          return sent === 'retry' ? 'retry' : undefined
+          return listWork === 'retry' || sent === 'retry' ? 'retry' : undefined
         }
         setRecoveryState({ account, status: 'done' })
         finish('ok')

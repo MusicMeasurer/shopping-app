@@ -52,9 +52,9 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
       r.localListId===key.localListId&&r.remoteListId===key.remoteListId))
     return row?.v2
   }
-  async function execute(key:ListIntentQueueKey,state:ListIntentQueueState,action:Action,decision?:ListIntentDecision):Promise<Result>{
+  async function execute(key:ListIntentQueueKey,state:ListIntentQueueState,action:Action,decision?:ListIntentDecision,admittedReplay?:true):Promise<Result>{
     assertActive(key)
-    const staged=await storage.transitionListIntent(key,state.generation,{kind:'stage',action,decision})
+    const staged=await storage.transitionListIntent(key,state.generation,{kind:'stage',action,decision,admittedReplay})
     assertActive(key)
     if(staged.kind!=='saved')return staged
     // Read the command persisted by the transaction, not the caller's
@@ -91,6 +91,34 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
   async function withCurrent(key:ListIntentQueueKey,fn:(state:ListIntentQueueState)=>Promise<Result>):Promise<Result>{
     const state=await current(key)
     return state?fn(state):{kind:'stale'}
+  }
+  async function advance(key:ListIntentQueueKey):Promise<Result>{
+    return withCurrent(key,state=>state.delivery==='unsent'?execute(key,state,'apply'):inspect(key,state))
+  }
+  async function recover(key:ListIntentQueueKey):Promise<Result>{
+    const observed=await advance(key)
+    if(observed.kind!=='saved')return observed
+    const state=observed.state,command=state.command
+    if(!command||state.fence)return observed
+    if(!state.unknown){
+      // A current receipt still allows a previously persisted decision or
+      // cancellation to finish. The RPC validates the exact revision and
+      // returns any already recorded result under the original nonce.
+      return execute(key,state,command.action,command.decision)
+    }
+    if(command.action==='resolve'||state.receipt)return observed
+    const {source,target}=state.saved.payload as {
+      source:{list_id:string;marker:string};target?:{list_id:string;marker:string}
+    }
+    // A missing receipt is not a no-effect proof. Check the original
+    // retained scopes using server time before attempting the same command.
+    // The mutating RPC revalidates the scopes, fence and expected snapshot.
+    for(const scope of [source,...(target?[target]:[])]){
+      const evidence=await inspectRemovalEvidence(client,ownerId,
+        {ownerId,listId:scope.list_id,marker:scope.marker},null,isActive)
+      if(evidence.status!=='active'||evidence.expired)return observed
+    }
+    return execute(key,state,command.action,command.decision,true)
   }
   async function reconcile(key:ListIntentQueueKey):Promise<boolean>{
     const state=await current(key)
@@ -223,8 +251,8 @@ export function createListIntentWorker(storage:QueueStorage,client:Pick<Supabase
     },
     /** First delivery is allowed only for a durable unsent intention.
      * Subsequent automatic processing inspects rather than replays. */
-    advance:(key:ListIntentQueueKey)=>withCurrent(key,state=>state.delivery==='unsent'?
-      execute(key,state,'apply'):inspect(key,state)),
+    advance,
+    recover,
     inspect:(key:ListIntentQueueKey)=>withCurrent(key,state=>inspect(key,state)),
     /** Explicit retry sends the same durable command; unknown is not a
      * request to refresh the origin or create a replacement ID. */

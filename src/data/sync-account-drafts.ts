@@ -1,13 +1,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { captureListOrigin } from './list-intent-origin'
 import { createCloudList } from './e4-cloud-list-create'
 import { cloudListEquivalenceEnabled, createEquivalentCloudList, inspectCloudListCreation, ListCreationRejectedError, readListCreationTarget, resolveCloudListCreation } from './e4-list-equivalence'
 import type { CloudListMetadata } from './e4-cloud-list-metadata'
 import type { Storage } from './storage'
+import { isRetryableSyncFailure } from './sync-recovery'
 
 export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseClient, 'rpc'> & Partial<Pick<SupabaseClient,'from'>>, accountId: string,
   isActive: () => boolean, attempted = new Set<string>(), onlyListId?: string) {
   const promoted: { draftId: string; localListId: string; remote: CloudListMetadata }[] = []
   let failed = false
+  let retryable = false
   let nameConflict = false
   for (const candidate of await storage.readAccountDraftLists(accountId)) {
     if (!isActive()) break
@@ -38,7 +41,11 @@ export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseC
       const remote=receipt?await readListCreationTarget(client as Pick<SupabaseClient,'from'>,draft,receipt):
         await createCloudList(client, accountId, draft.operationId, draft.name, draft.kind, draft.symbolProtocol ? draft.symbol : undefined)
       if (!isActive()) break
-      const localListId = await storage.promoteAccountDraft(draft, remote,receipt,isActive)
+      const needsOrigin=receipt?.outcome==='created'&&remote.revision===0&&
+        (await storage.readAccountCompletionRequests(accountId)).some(row=>row.reviewOnly&&row.draftSourceId===draft.id)
+      if(!isActive())break
+      const origin=needsOrigin?await captureListOrigin(client,accountId,remote.id,isActive):undefined
+      const localListId = await storage.promoteAccountDraft(draft, remote,receipt,isActive,origin)
       if (localListId) {
         storage.listSyncLedger?.confirm(accountId, draft.operationId, [localListId])
         promoted.push({ draftId: draft.id, localListId, remote })
@@ -50,7 +57,7 @@ export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseC
           nameConflict=await storage.recordAccountDraftCreationRejection(draft,error.rejection,isActive)||nameConflict
           storage.listSyncLedger?.cancel(accountId,draft.operationId)
           storage.listSyncLedger?.changed()
-        }catch{failed=true;storage.listSyncLedger?.fail(accountId,draft.operationId)}
+        }catch(cause){failed=true;retryable ||= isRetryableSyncFailure(cause);storage.listSyncLedger?.fail(accountId,draft.operationId)}
       }else if (!draft.equivalenceProtocol&&(error as { code?: string })?.code === '23505') {
         nameConflict = await storage.markAccountDraftNameConflict(draft) || nameConflict
         storage.listSyncLedger?.cancel(accountId, draft.operationId)
@@ -58,11 +65,12 @@ export async function syncAccountDrafts(storage: Storage, client: Pick<SupabaseC
       } else {
         // Preserve the attempt ID and payload. A network error may hide a receipt.
         failed = true
+        retryable ||= isRetryableSyncFailure(error)
         storage.listSyncLedger?.fail(accountId, draft.operationId)
       }
     } finally { if (!isActive()) storage.listSyncLedger?.cancel(accountId, draft.operationId) }
   }
-  return { promoted, failed, nameConflict }
+  return { promoted, failed, nameConflict, retryable }
 }
 
 /** An explicit review refreshes only an unresolved conflict, not a pending

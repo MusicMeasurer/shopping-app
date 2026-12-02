@@ -490,7 +490,7 @@ it.each(['done','cancelled','conflict'] as const)('adopts a discovered %s receip
       if(changeBeforeAdoption&&++knownReads===3)return {data:unknown,error:null}
       return {data:serverReceipt,error:null}
     }
-    if(method==='inspect_e4_removal_v2')return {data:{status:'active',list_id:list,item_id:null,expired:false,revision:metadata.revision,kind:'permanent'},error:null}
+    if(method==='inspect_e4_removal_v2')return {data:{status:'active',list_id:list,item_id:null,expired:true,revision:metadata.revision,kind:'permanent'},error:null}
     if(method==='snapshot_e4_account_changes')return {data:{position:'9',lists:[metadata],items:outcome==='done'?[]:[
       {id:item.id,list_id:list,name:item.name,purchased:true,quantity:null,unit:null,version:1,created_at:new Date(item.createdAt).toISOString()}
     ]},error:null}
@@ -535,6 +535,7 @@ it('adopts a cancellation during the ordinary sync cycle without opening the wor
   const unknown={operation_id:saved.identity.operationId,state:'unknown'}
   const rpc=vi.fn().mockRejectedValueOnce(new Error('lost'))
     .mockResolvedValueOnce({data:unknown,error:null})
+    .mockResolvedValueOnce({data:{status:'unknown'},error:null})
     .mockResolvedValueOnce({data:envelope('cancelled',0),error:null})
   const integration=createListIntentIntegration(db,{rpc} as never,key.accountId,()=>true,()=>{})
   const [work]=await db.readListSyncWork(key.accountId)
@@ -545,7 +546,7 @@ it('adopts a cancellation during the ordinary sync cycle without opening the wor
   expect(await db.hasAccountSyncWork(key.accountId)).toBe(false)
   expect(await db.readAccountItems(key.accountId)).toEqual([item])
   expect(rpc.mock.calls.map(([method])=>method)).toEqual(['apply_e4_list_intent_v2',
-    'inspect_e4_list_receipt_v2','inspect_e4_list_receipt_v2'])
+    'inspect_e4_list_receipt_v2','inspect_e4_removal_v2','inspect_e4_list_receipt_v2'])
   await db.close()
 })
 
@@ -922,4 +923,27 @@ it('wakes existing recovery after unsent discard so a durable deferred removal c
   expect(await db.readAccountArchive(accountId)).toEqual(archive)
   expect(rpc).not.toHaveBeenCalled()
   await db.close()
+})
+
+it.each([false,true])('replays a lost apply only with fresh scoped evidence (expired=%s)',async expired=>{
+  const {db,name,key,saved,envelope}=await fixture()
+  const rpc=vi.fn().mockRejectedValueOnce(new Error('lost before commit'))
+  await expect(createListIntentWorker(db,{rpc} as never,key.accountId,()=>true).recover(key)).rejects.toThrow('lost before commit')
+  await db.close()
+  const reopened=createStorage(name)
+  try {
+    rpc.mockResolvedValueOnce({data:{operation_id:saved.identity.operationId,state:'unknown'},error:null})
+    rpc.mockResolvedValueOnce({data:{status:'active',list_id:key.remoteListId,item_id:null,revision:0,kind:'permanent',expired},error:null})
+    if(!expired)rpc.mockResolvedValueOnce({data:envelope('done',0),error:null})
+    const result=await createListIntentWorker(reopened,{rpc} as never,key.accountId,()=>true).recover(key)
+    const [row]=await reopened.readAccountCompletionRequests(key.accountId)
+    expect(row.v2?.saved).toEqual(saved)
+    if(expired){
+      expect(result).toMatchObject({kind:'saved',state:{unknown:true,command:{action:'apply'}}})
+      expect(rpc).toHaveBeenCalledTimes(3)
+    }else{
+      expect(result).toMatchObject({kind:'saved',state:{receipt:{state:'done'}}})
+      expect(rpc.mock.calls[3]).toEqual(rpc.mock.calls[0])
+    }
+  }finally{await reopened.close()}
 })

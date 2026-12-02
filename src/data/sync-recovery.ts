@@ -16,6 +16,11 @@ export function shouldRecoverSync(state: ResumeConditions): boolean {
   return elapsed < 0 || elapsed >= 30_000
 }
 
+export function isRetryableSyncFailure(cause:unknown):boolean {
+  const {code,status}=(cause??{}) as {code?:string;status?:number}
+  return !code||code==='57014'||code==='40001'||code==='40P01'||code.startsWith('08')||(status??0)>=500
+}
+
 const retryDelays = [5_000, 15_000, 30_000, 60_000]
 type RecoveryResult = 'retry' | 'paused' | void
 

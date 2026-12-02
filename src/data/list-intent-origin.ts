@@ -489,13 +489,13 @@ export async function initialListIntentQueue(saved:SavedListIntent,ownerId:strin
 /** A local CAS generation fences delayed responses from earlier commands.
  * The caller persists the new generation BEFORE performing any RPC. */
 export function stageListIntentCommand(queue:ListIntentQueueState,action:'apply'|'cancel'|'resolve',
-  decision?:ListIntentDecision):ListIntentQueueState{
+  decision?:ListIntentDecision,admittedReplay=false):ListIntentQueueState{
   const receipt=queue.receipt
   if(queue.fence||receipt?.state==='done'||receipt?.state==='cancelled')throw error()
   const command={action,...(decision?{decision:structuredClone(decision)}:{})}
   if((action==='resolve')!==(decision!==undefined))throw error()
   if(action==='cancel'&&(queue.delivery==='unsent'||(receipt?.effects??0)>0))throw error()
-  if(queue.unknown&&action==='apply')throw new Error('Исход операции неизвестен. Требуется явная сверка.')
+  if(queue.unknown&&action==='apply'&&!admittedReplay)throw new Error('Исход операции неизвестен. Требуется явная сверка.')
   if(queue.command&&JSON.stringify(queue.command)===JSON.stringify(command))
     return {...queue,generation:queue.generation+1}
   if(action==='apply'&&(queue.delivery!=='unsent'||queue.unknown))throw error()

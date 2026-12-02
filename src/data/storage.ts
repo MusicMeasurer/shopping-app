@@ -77,6 +77,7 @@ export interface CloudCompletionRequest {
   v2?: ListIntentQueueState
   reviewOnly?: true
   draftSourceId?: string
+  draftProof?: { creation: ListCreationReceipt; marker: string; children: {itemId: string; operationId: string}[] }
 }
 interface ScopedCompletionRequest extends CloudCompletionRequest { key: string; items: string }
 
@@ -169,8 +170,9 @@ export type TerminalListIntent = Readonly<{key:ListIntentQueueKey;generation:num
 export class TerminalFeedEvidenceMissing extends Error {
   constructor(){super('Недостаточно подтверждённых данных для завершения синхронизации')}
 }
+export class ListIntentPreparationBlocked extends Error {}
 export type ListIntentQueueTransition =
-  | {kind:'stage';action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision}
+  | {kind:'stage';action:'apply'|'cancel'|'resolve';decision?:ListIntentDecision;admittedReplay?:true}
   | {kind:'record';receipt:ListIntentReceipt;source:'inspect'|'apply'|'cancel'|'resolve';archives?:readonly ReceiptArchiveProof[]}
   | {kind:'fence';receipt:ListIntentReceipt;proof:ListIntentFence;archives?:readonly ReceiptArchiveProof[]}
   | {kind:'cancel-unsent'}
@@ -2161,7 +2163,7 @@ export function createStorage(name = 'shopping-app') {
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },
     async promoteAccountDraft(draft: AccountDraftList, remote: { id: string; ownerId: string; name: string; kind: ShoppingListRecord['kind']; position: number; symbol?: string; revision?:number; sortMode?:ItemSort; sortRevision?:number; updatedAt?:number },
-      receipt?:ListCreationReceipt,isActive:()=>boolean=()=>true): Promise<string | undefined> {
+      receipt?:ListCreationReceipt,isActive:()=>boolean=()=>true,origin?:ListOrigin): Promise<string | undefined> {
       const adopting=receipt?.outcome==='equivalent'||receipt?.outcome==='adopted'
       if (remote.ownerId!==draft.accountId || (receipt
         ? !draft.equivalenceProtocol||receipt.outcome==='conflict'||receipt.metadata.ownerId!==draft.accountId||
@@ -2193,6 +2195,15 @@ export function createStorage(name = 'shopping-app') {
           throw new Error('Требуется сохранённая квитанция создания списка.')
         const localListId = remoteMapping?.localListId ?? (adopting?remote.id:draft.id)
         const { name, kind, position } = remote
+        const requests = tx.objectStore('accountCompletionRequests')
+        const request = await requests.get(key)
+        const provenCreation = origin && !remoteMapping && request?.reviewOnly && request.draftSourceId===draft.id &&
+          receipt?.outcome==='created' && receipt.metadata.revision===0 && remote.revision===0 &&
+          origin.ownerId===accountId && origin.listId===remote.id && origin.snapshot.revision===0 &&
+          origin.snapshot.items.length===0 && origin.snapshot.name===request.name && origin.snapshot.name===name &&
+          origin.snapshot.kind===request.localKind && origin.snapshot.kind===kind && origin.snapshot.symbol===remote.symbol
+          ? {creation:receipt,marker:origin.marker,children:[] as {itemId:string;operationId:string}[]}
+          : undefined
         const items = tx.objectStore('accountItems')
         const operations = tx.objectStore('accountOperations')
         const rows = (await items.index('byAccount').getAll(accountId)).filter(row => row.item.listId === draft.id)
@@ -2220,6 +2231,7 @@ export function createStorage(name = 'shopping-app') {
           ? incomingMetadata:remoteMapping?.metadata??incomingMetadata
         await mappings.put({ ...remoteMapping,key: accountKey(accountId, localListId), accountId, localListId, remoteListId: remote.id,
           metadata,
+          ...(provenCreation?{origin,originSteps:[]}:{}),
           ...(receipt?{cloudRevision:Math.max(remoteMapping?.cloudRevision??0,remote.revision??0)}:{}),
           ...(remoteMapping?.pendingSort?.length || current.sortChoice ? { pendingSort: [...(remoteMapping?.pendingSort ?? []), ...(current.sortChoice ? [current.sortChoice] : [])] } : {}),
           symbol: metadata.symbol ?? remoteMapping?.symbol ?? remote.symbol ?? (cloudListSymbolsEnabled() ? initialListSymbol(name) : draft.symbol) })
@@ -2230,13 +2242,13 @@ export function createStorage(name = 'shopping-app') {
             localListId, remoteListId: remote.id, itemId: item.id, item, preserveCreatedAt: true,
             ...(adopting?{recoverEquivalent:true as const,afterListAdoption:true as const}:{}) }
           await operations.add({ key: accountKey(accountId, operation.operationId), accountId, operation, queuedAt: Date.now(), neverDispatched: true })
+          provenCreation?.children.push({itemId:item.id,operationId:operation.operationId})
         }
-        const requests = tx.objectStore('accountCompletionRequests')
-        const request = await requests.get(key)
         if (request) {
           if(request.v2)throw new Error('Исход операции со списком уже привязан к облачному идентификатору.')
           await requests.delete(key)
-          await requests.add({ ...request, key: accountKey(accountId, remote.id), localListId, remoteListId: remote.id, name })
+          await requests.add({ ...request, key: accountKey(accountId, remote.id), localListId, remoteListId: remote.id, name,
+            ...(provenCreation?{draftProof:provenCreation}:{}) })
         }
         await drafts.delete(key)
         const semantic = tx.objectStore('accountSyncEvents')
@@ -2355,8 +2367,7 @@ export function createStorage(name = 'shopping-app') {
         if(pending.some(({operation})=>operation.kind==='cloud-add'&&operation.recoverEquivalent&&operation.localListId===localListId))
           throw new Error('Дождитесь подтверждения восстановления покупки.')
         if(reviewOnly){
-          // This is a local intention only. Never assign a marker to it
-          // when connectivity returns. A fresh confirmation is required.
+          // This local intention has no dispatchable server command yet.
           if(!draft&&(!mapping?.metadata||!projectListMetadata(await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).has(localListId)))
             throw new Error('Требуется доступная локальная копия списка.')
           if(request.mode!=='delete_list'&&!items.length)throw new Error('Список недоступен для завершения.')
@@ -2376,6 +2387,51 @@ export function createStorage(name = 'shopping-app') {
           ...(reviewOnly?{reviewOnly:true as const,localKind:reviewMeta!.kind,...(draft?{draftSourceId:draft.id}:{})}:{}),key: accountKey(accountId, remoteListId), items: completionItemSnapshot(items) })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
+    },
+    /** Bind only the new cloud list and the confirmed additions generated by
+     * its original promotion. Crypto runs outside the transaction. */
+    async preparePromotedAccountCompletion(key:ListIntentQueueKey,isActive:()=>boolean):Promise<ListIntentQueueState|undefined>{
+      if(key.kind!=='completion'||!isActive())return
+      const db=await database
+      const requestKey=accountKey(key.accountId,key.remoteListId)
+      const mappingKey=accountKey(key.accountId,key.localListId)
+      const [request,mapping]=await Promise.all([
+        db.get('accountCompletionRequests',requestKey),db.get('accountListMappings',mappingKey)])
+      const proof=request?.draftProof,origin=mapping?.origin,steps=mapping?.originSteps??[]
+      if(!request||request.v2||!request.reviewOnly||request.operationId!==key.operationId||
+        request.localListId!==key.localListId||!proof||!origin||origin.marker!==proof.marker||
+        proof.creation.outcome!=='created'||proof.creation.metadata.ownerId!==key.accountId||
+        proof.creation.metadata.id!==key.remoteListId||steps.length!==proof.children.length||
+        steps.some(step=>step.action!=='add'||!proof.children.some(child=>child.itemId===step.itemId&&child.operationId===step.operationId)))
+        return
+      const saved=await makeSavedListIntent(origin,key.operationId,request.mode,undefined,{source:steps})
+      const v2=await initialListIntentQueue(saved,key.accountId,key.operationId,key.remoteListId,request.mode)
+      const tx=db.transaction(['accountDeletions','accountCompletionRequests','accountListMappings','accountItems',
+        'accountItemVersions','accountOperations'],'readwrite')
+      try{
+        const requests=tx.objectStore('accountCompletionRequests')
+        const [deleted,current,bound,items,versions,operations]=await Promise.all([
+          tx.objectStore('accountDeletions').get(key.accountId),requests.get(requestKey),
+          tx.objectStore('accountListMappings').get(mappingKey),
+          tx.objectStore('accountItems').index('byAccount').getAll(key.accountId),
+          tx.objectStore('accountItemVersions').index('byAccount').getAll(key.accountId),
+          tx.objectStore('accountOperations').index('byAccount').getAll(key.accountId)])
+        const local=items.map(row=>row.item).filter(item=>item.listId===key.localListId)
+        if(!isActive()||deleted||!current||!bound||stableIntentJson(request)!==stableIntentJson(current)||
+          bound.origin?.marker!==proof.marker||stableIntentJson(bound.originSteps??[])!==stableIntentJson(steps)||
+          bound.pendingMetadata?.length||completionItemSnapshot(local)!==request.items||
+          operations.some(({operation:op})=>op.kind==='upsert'?op.item.listId===key.localListId:
+            op.kind==='delete'?local.some(item=>item.id===op.itemId):op.localListId===key.localListId||op.remoteListId===key.remoteListId)||
+          !intentSnapshotMatches(saved,'source',bound.metadata,local,versions,key.remoteListId)){
+          await tx.done;return
+        }
+        const {reviewOnly:_review,...rest}=current
+        await requests.put({...rest,v2})
+        if(!isActive())throw new Error('Аккаунт изменился.')
+        await tx.done
+        listSyncLedger.changed()
+        return v2
+      }catch(error){try{tx.abort()}catch{}await tx.done.catch(()=>{});throw error}
     },
     async cancelUnsentAccountCompletion(request: CloudCompletionRequest): Promise<boolean> {
       const tx = (await database).transaction(['accountCompletionRequests', 'accountCompletions'], 'readwrite')
@@ -2478,15 +2534,17 @@ export function createStorage(name = 'shopping-app') {
               const bound=await mappings.get(accountKey(key.accountId,scope.localListId))
               const wire=state.saved.payload[scope.scope] as {marker:string}
               if(!bound||bound.remoteListId!==scope.remoteListId||bound.origin?.marker!==wire.marker||bound.pendingMetadata?.length)
-                throw new Error('Требуется явная сверка исходного снимка.')
+                throw new ListIntentPreparationBlocked('Требуется явная сверка исходного снимка.')
               const projection=pendingOriginProjection(bound,operations,versions)
-              if(projection.hasPending)throw new Error('Ожидается подтверждение зависимых изменений.')
+              if(projection.hasPending)throw new ListIntentPreparationBlocked('Ожидается подтверждение зависимых изменений.')
               if(!matchesOriginProjection(state.saved,scope.scope,bound)||
                 !intentSnapshotMatches(state.saved,scope.scope,bound.metadata,rows.map(r=>r.item).filter(i=>i.listId===scope.localListId),versions,scope.remoteListId))
-                throw new Error('Требуется явная сверка исходного снимка.')
+                throw new ListIntentPreparationBlocked('Требуется явная сверка исходного снимка.')
             }
           }
-          next=stageListIntentCommand(state,transition.action,transition.decision)
+          if(transition.admittedReplay&&(state.delivery!=='claimed'||state.command?.action!==transition.action||
+            JSON.stringify(state.command.decision)!==JSON.stringify(transition.decision)))throw new Error('Команда синхронизации изменилась')
+          next=stageListIntentCommand(state,transition.action,transition.decision,transition.admittedReplay)
         }else if(transition.kind==='fence'){
           if(transition.proof.operationId!==state.saved.identity.operationId||
             !Number.isFinite(Date.parse(transition.proof.fencedAt))||
