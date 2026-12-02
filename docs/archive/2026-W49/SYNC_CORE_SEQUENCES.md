@@ -466,3 +466,61 @@ function explore(c){
 
 console.log(scenarios.map(explore));
 ```
+
+## Дополнительные графы: частичный результат и поздние подтверждения
+
+1. Составное архивирование двух позиций, A без противоречий, B с конкурентными изменениями (не более двух ревизий). Отдельно пользовательский выбор относительно актуальной версии B, последующая правка, применение выбора, отмена до первого эффекта, повторы, независимая операция, terminal ack. Результат: 70 состояний, 442 переходов, 2 конечных исхода, 0 нарушений шести проверяемых условий. Устаревший выбор не архивирует новую версию; частичный результат сохраняется; после первого эффекта отмена не допускается. Модель рассматривает один вариант разрешения (явное архивирование текущей версии), не весь UI и не все допустимые решения. Запись архива представлена счётчиком, не проверены реальные payload/атомарность.
+2. Два последовательных локальных изменения одной группы, повтор первой команды, запоздалый ack и feed, scope/network/restart. Результат: 68 состояний, 277 переходов, 1 конечный исход, 0 нарушений четырёх проверяемых условий. Значение local представлено порядковым номером намерения, а не данными; monotonic max — абстракция требуемого результата, не предложение алгоритма слияния всех полей. Допуск второй команды после квитанции первой — ограничение этой модели (согласованная причинность отправленной цепочки), не новая глобальная блокировка.
+
+```js
+function explore(initial,events,step,check,terminal){
+ const list=[initial],seen=new Set([JSON.stringify(initial)]),bad=new Set(),ends=new Set();let edges=0;
+ for(let i=0;i<list.length;i++){const s=list[i];if(terminal(s))ends.add(JSON.stringify(terminal(s)));
+  for(const e of events){const n=step(s,e);if(!n)continue;edges++;for(const b of check(s,n,e))bad.add(b);
+   const k=JSON.stringify(n);if(!seen.has(k)){seen.add(k);list.push(n)}
+  }
+ }
+ return {states:list.length,edges,terminalOutcomes:ends.size,violations:[...bad]};
+}
+const clone=s=>JSON.parse(JSON.stringify(s));
+const p0={a:'pending',b:'pending',rev:0,choice:null,archiveA:0,archiveB:0,cancelled:false,ind:false,ack:false};
+const pe=['applyA','applyB','editB','chooseArchive','resolve','cancel','third','ack','restart'];
+function ps(s,e){
+ const n=clone(s),end=s.cancelled||(s.a==='done'&&s.b==='done');
+ if(e==='applyA'){if(end||s.a==='done')return n;n.a='done';n.archiveA++}
+ else if(e==='applyB'){if(end||s.b==='done')return n;if(s.rev===0){n.b='done';n.archiveB++}else n.b='conflict'}
+ else if(e==='editB'){if(s.b==='done'||s.rev>=2)return null;n.rev++}
+ else if(e==='chooseArchive'){if(s.cancelled||s.b!=='conflict')return null;n.choice=s.rev}
+ else if(e==='resolve'){if(s.cancelled||s.b!=='conflict'||s.choice===null)return null;if(s.choice!==s.rev){n.choice=null;return n}n.b='done';n.archiveB++;n.choice=null}
+ else if(e==='cancel'){if(end||s.archiveA||s.archiveB)return n;n.cancelled=true;n.choice=null}
+ else if(e==='third')n.ind=true;
+ else if(e==='ack'){if(!end)return null;n.ack=true}
+ return n;
+}
+function pc(s,n,e){const a=[];
+ if(n.archiveA>1||n.archiveB>1)a.push('duplicate');
+ if(n.archiveA<s.archiveA||n.archiveB<s.archiveB)a.push('lost archive');
+ if(n.cancelled&&(n.archiveA||n.archiveB))a.push('cancel after effect');
+ if(e==='resolve'&&s.choice!==s.rev&&n.archiveB!==s.archiveB)a.push('stale choice applied');
+ if(n.ack&&!n.cancelled&&!(n.a==='done'&&n.b==='done'))a.push('false parent success');
+ if(s.ind&&!n.ind)a.push('lost independent effect');
+ return a;
+}
+const pEnd=s=>s.ack&&s.ind?{cancelled:s.cancelled,a:s.archiveA,b:s.archiveB}:null;
+const q0={server:0,local:0,queue:0,ack:0,feed:0,scope:true,online:true};
+const qe=['edit1','edit2','send1','send2','ack1','ack2','pull','scope','net','restart'];
+function qs(s,e){const n=clone(s);
+ if(e==='edit1'){if(s.queue!==0||!s.scope)return null;n.queue=1;n.local=1}
+ else if(e==='edit2'){if(s.queue!==1||!s.scope)return null;n.queue=2;n.local=2}
+ else if(e.startsWith('send')){let i=Number(e.at(-1));if(!s.scope||!s.online||s.queue<i||s.server<i-1||(i===2&&s.ack<1))return null;n.server=Math.max(s.server,i)}
+ else if(e.startsWith('ack')){let i=Number(e.at(-1));if(!s.scope||!s.online||s.server<i)return null;n.ack=Math.max(s.ack,i);n.local=Math.max(s.local,i)}
+ else if(e==='pull'){if(!s.scope||!s.online)return null;n.feed=s.server;n.local=Math.max(s.local,s.server)}
+ else if(e==='scope')n.scope=!s.scope;
+ else if(e==='net')n.online=!s.online;
+ return n;
+}
+function qc(s,n,e){const a=[];if(n.local<n.queue)a.push('local newer edit lost');if(n.ack>n.server)a.push('false ack');if(n.server<s.server||n.feed<s.feed||n.ack<s.ack)a.push('regression');if(!s.scope&&(e.startsWith('ack')||e==='pull'||e.startsWith('send'))&&JSON.stringify(n)!==JSON.stringify(s))a.push('foreign context');return a}
+const qEnd=s=>s.queue===2&&s.ack===2&&s.feed===2?{server:s.server,local:s.local}:null;
+
+console.log(explore(p0,pe,ps,pc,pEnd),explore(q0,qe,qs,qc,qEnd));
+```
