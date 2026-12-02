@@ -762,7 +762,8 @@ export function createStorage(name = 'shopping-app') {
         const status=reviewOnly?'review':state?.fence?'fenced':state?.receipt?.state==='done'?'done':
           state?.unknown?'unknown':state?.receipt?.conflicts.length?'conflict':state?.delivery??'unsent'
         work.listIntent={key,status,...(state?.command&&!state.unknown&&!state.fence?{canRetryCommand:true as const}:{})}
-        if(status==='review'||status==='unknown'||status==='fenced'||status==='conflict')work.phase='error'
+        if(status==='review')work.phase='waiting'
+        if(status==='unknown'||status==='fenced'||status==='conflict')work.phase='error'
         // Only the durable, validated receipt can establish individual outcomes.
         // A previous known effect survives an unknown inspection. A previous
         // conflict is not a current actionable choice after unknown/fence.
