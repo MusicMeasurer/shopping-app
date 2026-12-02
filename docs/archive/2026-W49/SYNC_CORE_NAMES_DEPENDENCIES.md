@@ -259,3 +259,404 @@ function dependencyGraph(target,policy){
 }
 console.log(modelNames(), [['fresh','review'],['existing','review'],['property-conflict','review'],['equiv-item','review'],['equiv-item','allow']].map(([t,p])=>dependencyGraph(t,p)));
 ```
+
+## 5. Конкретные последовательности пространства имён
+Дополнительный перебор 7 конечных сценариев и 16 допустимых порядков доставки с ограничением delete→recreate для повторного имени. Условные свойства create считаются равными, names уже нормализованы; metadata LWW, exact replay, конфликты свойств, принятие решения и rebind не моделируются. occupied-review и missing-origin-review — классификация незавершённых ситуаций, не утверждение нового UX. Delete — доказанное удаление конкретного исходного объекта; поздняя операция не уничтожает вновь созданный экземпляр по имени. В сценарии name-freed повторное наблюдение только фиксирует готовность к продолжению, не выбирает контракт. Нет нарушения уникальности имён/потери нового одноимённого экземпляра в данном эталоне. При swap оба целевых имени заняты, прежние требования не задают атомарную перестановку; не вводить специальный механизм без решения. При двух независимых rename в свободное C один занимает имя, второй сохраняет незавершённое намерение; результат выбора не утверждён. Rename→create и create→rename различаются по предметной семантике: независимое новое добавление может признать эквивалентный результат, переименование существующего объекта не должно незаметно поглотить его. Существующее требование автоматической сверки позволяет продолжить при освобождении имени только если исходная цель и доказательства остаются применимы.
+
+```json
+[
+  {
+    "id": "rename-collision",
+    "histories": [
+      {
+        "order": [
+          1,
+          2
+        ],
+        "outcomes": [
+          "renamed",
+          "occupied-review"
+        ],
+        "live": [
+          [
+            "A",
+            "c"
+          ],
+          [
+            "B",
+            "b"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          2,
+          1
+        ],
+        "outcomes": [
+          "occupied-review",
+          "renamed"
+        ],
+        "live": [
+          [
+            "A",
+            "a"
+          ],
+          [
+            "B",
+            "c"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  },
+  {
+    "id": "rename-swap",
+    "histories": [
+      {
+        "order": [
+          1,
+          2
+        ],
+        "outcomes": [
+          "occupied-review",
+          "occupied-review"
+        ],
+        "live": [
+          [
+            "A",
+            "a"
+          ],
+          [
+            "B",
+            "b"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          2,
+          1
+        ],
+        "outcomes": [
+          "occupied-review",
+          "occupied-review"
+        ],
+        "live": [
+          [
+            "A",
+            "a"
+          ],
+          [
+            "B",
+            "b"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  },
+  {
+    "id": "rename-create",
+    "histories": [
+      {
+        "order": [
+          1,
+          2
+        ],
+        "outcomes": [
+          "renamed",
+          "equivalent-name-and-assumed-equal-properties"
+        ],
+        "live": [
+          [
+            "A",
+            "c"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          2,
+          1
+        ],
+        "outcomes": [
+          "occupied-review",
+          "created"
+        ],
+        "live": [
+          [
+            "A",
+            "a"
+          ],
+          [
+            "C",
+            "c"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  },
+  {
+    "id": "name-freed",
+    "histories": [
+      {
+        "order": [
+          1,
+          2
+        ],
+        "outcomes": [
+          "occupied-review",
+          "renamed"
+        ],
+        "live": [
+          [
+            "A",
+            "a"
+          ],
+          [
+            "B",
+            "c"
+          ]
+        ],
+        "ready": [
+          0
+        ]
+      },
+      {
+        "order": [
+          2,
+          1
+        ],
+        "outcomes": [
+          "renamed",
+          "renamed"
+        ],
+        "live": [
+          [
+            "A",
+            "b"
+          ],
+          [
+            "B",
+            "c"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  },
+  {
+    "id": "same-new",
+    "histories": [
+      {
+        "order": [
+          1,
+          2
+        ],
+        "outcomes": [
+          "created",
+          "equivalent-name-and-assumed-equal-properties"
+        ],
+        "live": [
+          [
+            "A",
+            "a"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          2,
+          1
+        ],
+        "outcomes": [
+          "equivalent-name-and-assumed-equal-properties",
+          "created"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  },
+  {
+    "id": "delete-recreate-old-rename",
+    "histories": [
+      {
+        "order": [
+          1,
+          2,
+          3
+        ],
+        "outcomes": [
+          "deleted",
+          "created",
+          "missing-origin-review"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          1,
+          3,
+          2
+        ],
+        "outcomes": [
+          "deleted",
+          "created",
+          "missing-origin-review"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          3,
+          1,
+          2
+        ],
+        "outcomes": [
+          "deleted",
+          "created",
+          "renamed"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  },
+  {
+    "id": "delete-recreate-old-delete",
+    "histories": [
+      {
+        "order": [
+          1,
+          2,
+          3
+        ],
+        "outcomes": [
+          "deleted",
+          "created",
+          "already-deleted"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          1,
+          3,
+          2
+        ],
+        "outcomes": [
+          "deleted",
+          "created",
+          "already-deleted"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      },
+      {
+        "order": [
+          3,
+          1,
+          2
+        ],
+        "outcomes": [
+          "already-deleted",
+          "created",
+          "deleted"
+        ],
+        "live": [
+          [
+            "B",
+            "a"
+          ]
+        ],
+        "ready": []
+      }
+    ],
+    "bad": 0
+  }
+]
+```
+
+```js
+function nameSequences(){
+ const cases=[
+ {id:'rename-collision',initial:[['A','a'],['B','b']],ops:[['rename','A','c'],['rename','B','c']]},
+ {id:'rename-swap',initial:[['A','a'],['B','b']],ops:[['rename','A','b'],['rename','B','a']]},
+ {id:'rename-create',initial:[['A','a']],ops:[['rename','A','c'],['create','C','c']]},
+ {id:'name-freed',initial:[['A','a'],['B','b']],ops:[['rename','A','b'],['rename','B','c']]},
+ {id:'same-new',initial:[],ops:[['create','A','a'],['create','B','a']]},
+ {id:'delete-recreate-old-rename',initial:[['A','a']],ops:[['delete','A'],['create','B','a'],['rename','A','b']],deps:[[0,1]]},
+ {id:'delete-recreate-old-delete',initial:[['A','a']],ops:[['delete','A'],['create','B','a'],['delete','A']],deps:[[0,1]]}
+ ];
+ function perm(xs){return xs.length===0?[[]]:xs.flatMap(x=>perm(xs.filter(y=>y!==x)).map(p=>[x,...p]))}
+ const results=[];
+ for(const c of cases){const histories=[];let bad=0;
+ for(const p of perm(c.ops.map((_,i)=>i)).filter(p=>(c.deps||[]).every(([a,b])=>p.indexOf(a)<p.indexOf(b)))){
+ const live=new Map(c.initial),dead=new Set(),out=[];
+ function apply(i){const [op,id,name]=c.ops[i];const occupied=[...live].find(([k,n])=>n===name&&k!==id);
+ if(op==='create'){if(occupied)return 'equivalent-name-and-assumed-equal-properties';live.set(id,name);return 'created'}
+ if(op==='delete'){if(dead.has(id))return 'already-deleted';if(!live.has(id))return 'review';live.delete(id);dead.add(id);return 'deleted'}
+ if(!live.has(id))return 'missing-origin-review';
+ if(occupied)return 'occupied-review';
+ if(live.get(id)===name)return 'satisfied';live.set(id,name);return 'renamed'}
+ for(const i of p)out[i]=apply(i);
+ // A second observation of a blocked rename can establish that the desired
+ // name is free; record readiness only, without selecting execution policy.
+ const ready=out.map((x,i)=>x==='occupied-review'&&live.has(c.ops[i][1])&&![...live].some(([k,n])=>k!==c.ops[i][1]&&n===c.ops[i][2])?i:null).filter(x=>x!==null);
+ if(new Set(live.values()).size!==live.size)bad++;
+ if(c.id.startsWith('delete-recreate')&&live.get('B')!=='a')bad++;
+ histories.push({order:p.map(i=>i+1),outcomes:out,live:[...live].sort(),ready});
+ }
+ results.push({id:c.id,histories,bad});
+ }
+ return results;
+}
+console.log(nameSequences());
+```
