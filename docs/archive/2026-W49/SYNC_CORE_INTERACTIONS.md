@@ -115,3 +115,43 @@ D = разные экземпляры списков (не обязательн�
 
 ## 5. Контрольная точка
 Предметные семейства всех 267 ячеек классифицированы программно; условные исходы сведены по требованиям. Не доказано, что все условные комбинации достижимы, нет полного state-transition graph и проверки реализации. Следующий шаг: уточнить перечисленные пробелы по исходникам, построить формальные условия и граф последовательностей, включая потерю ответа до/после эффекта, конкурирующие отмену/решение и новые намерения, смену аккаунта, устаревшие доказательства. До этого не выбирать технический контракт.
+
+## 6. Черновой конечный граф наблюдаемых состояний одного намерения
+
+Абстракция 7 стадий (не отправлено, результат неизвестен, доказанный нулевой эффект попытки, частично, завершено, отменено, локально согласовано), доступ/сеть/область, 4 признака готовности, истечение исходного доказательства, монотонный признак уже подтверждённых эффектов/завершения и ожидание решения отмены. Отдельно простой и составной класс. События наблюдения обозначают достоверные факты, а не угадывание результата по отсутствию ответа. Scope-restore означает возвращение того же допустимого аккаунта, не восстановление удалённого. Нулевой эффект новой попытки не обнуляет прежний частичный эффект; запрос отмены может проиграть гонку частичному/полному выполнению. Это консервативный абстрактный граф для контроля согласованных ограничений, не полный исполнитель: exact replay с admission, item edit/delete cancellation chains, stale choices, многодевайсная причинность, частичные дочерние эффекты, истёкший scope и явное решение ещё не формализованы. Факты readiness допускаются внешними событиями; их доменная достижимость не доказана. Cancel-local здесь только для намерения, где отмена предусмотрена; не утверждает её доступность для всех операций. Restart — сохранение наблюдаемого состояния как требование, не проверка IDB. Нельзя считать отсутствие нарушений доказательством реализации или полноты модели.
+
+Перебор BFS до неподвижной точки: простой 544 состояний, 6418 переходов (включая самопереходы); составной 672, 8003; 0 нарушений пяти проверяемых условий в данной абстракции (не забывать подтверждённый эффект; не отменять после эффекта; не отправлять при запрете/неготовности/истечении; не переисполнять терминальный исход; не иметь partial в простом классе). В ходе подготовки устранён контрпример неполноты модели: наблюдение partial должно быть допустимо после запроса отмены, если серверная отмена проиграла гонку. Это коррекция эталона, не дефект приложения.
+
+Воспроизводимый код модели:
+```js
+const phases=['unsent','unknown','zero','partial','done','cancelled','reconciled'];
+const events=['offline','online','auth-loss','auth-restore','scope-lost','scope-restore','ready','dependency','conflict','insufficient','expire','dispatch','observe-zero','observe-partial','observe-done','observe-cancelled','cancel-local','cancel-request','cancel-denied','reconcile','restart'];
+const init={p:'unsent',net:true,auth:true,scope:true,f:'ready',expired:false,effects:false,cancelAsked:false};
+const key=s=>JSON.stringify(s);
+function step(s,e,compound){
+ const n={...s}, eligible=s.net&&s.auth&&s.scope, terminal=['done','cancelled','reconciled'].includes(s.p);
+ switch(e){
+ case 'offline':n.net=false;break;case 'online':n.net=true;break;
+ case 'auth-loss':n.auth=false;break;case 'auth-restore':n.auth=true;break;
+ case 'scope-lost':n.scope=false;break;case 'scope-restore':n.scope=true;break;
+ case 'ready':case 'dependency':case 'conflict':case 'insufficient':n.f=e;break;
+ case 'expire':if(!terminal&&s.p!=='unsent')n.expired=true;else return null;break;
+ case 'dispatch':if(!eligible||s.f!=='ready'||s.expired||!['unsent','zero','partial'].includes(s.p)||s.cancelAsked)return null;n.p='unknown';break;
+ case 'observe-zero':if(!eligible||s.p!=='unknown')return null;n.p=s.effects?'partial':'zero';if(s.effects)n.cancelAsked=false;break;
+ case 'observe-partial':if(!eligible||!compound||s.p!=='unknown')return null;n.p='partial';n.effects=true;n.cancelAsked=false;break;
+ case 'observe-done':if(!eligible||!['unknown','partial'].includes(s.p))return null;n.p='done';n.effects=true;n.cancelAsked=false;break;
+ case 'observe-cancelled':if(!eligible||!['unknown','zero'].includes(s.p)||s.effects||!s.cancelAsked)return null;n.p='cancelled';n.cancelAsked=false;break;
+ case 'cancel-local':if(!s.scope||s.p!=='unsent'||s.effects)return null;n.p='cancelled';break;
+ case 'cancel-request':if(!eligible||!['unknown','zero'].includes(s.p)||s.effects)return null;n.cancelAsked=true;break;
+ case 'cancel-denied':if(!eligible||!s.cancelAsked)return null;n.cancelAsked=false;break;
+ case 'reconcile':if(!s.scope||!['done','cancelled'].includes(s.p))return null;n.p='reconciled';break;
+ case 'restart':break;
+ default:return null;
+ }return n;
+}
+function explore(compound){let states=[init],seen=new Set([key(init)]),edges=0,violations=[];for(let i=0;i<states.length;i++){let s=states[i];for(let e of events){let n=step(s,e,compound);if(!n)continue;edges++;if((s.effects&&!n.effects)||(s.effects&&n.p==='cancelled')||(e==='dispatch'&&(!s.net||!s.auth||!s.scope||s.expired||s.f!=='ready'))||(['done','cancelled','reconciled'].includes(s.p)&&e==='dispatch')||(n.p==='partial'&&!compound))violations.push([s,e,n]);let k=key(n);if(!seen.has(k)){seen.add(k);states.push(n)}}}return {states:states.length,edges,violations:violations.length,phases:Object.fromEntries(phases.map(p=>[p,states.filter(s=>s.p===p).length]))}}
+
+console.log(explore(false),explore(true));
+```
+
+Сверка точного кандидата 14fee1c: src/data/e4-cloud-list-operations.ts metadataIntentOutcome сравнивает желаемое/исходное/текущее значение одного поля, отправка использует expected_revision; этого недостаточно для вывода общего правила конкурентного переименования в занятое имя. Архивное имя также требует дальнейшей проверки writers и принятых тестов. Не утверждены новые решения по этим вопросам.
