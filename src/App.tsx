@@ -778,6 +778,11 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }, [storage, accountId, refreshRevision])
   const listConflicts = itemConflicts.filter(conflict => conflict.localListId === active)
   const syncView = useListSyncIndicators(storage, accountId, refreshRevision, draftRevision, itemConflicts.map(row => row.localListId))
+  const pendingItemKind = new Map(syncView.inventory.flatMap(work => {
+    const change = work.itemChange
+    return change && !change.deletion && !change.cancelling && (work.phase === 'waiting' || work.phase === 'running')
+      ? [[change.after.id, change.addition ? 'add' : 'edit'] as const] : []
+  }))
   const cardSync = syncView.lists
   const mergedSources = new Set(queuedMerges.map(row => row.source.localListId))
   const mergedLists = new Set(queuedMerges.flatMap(row => [row.source.localListId, row.target.localListId]))
@@ -1860,12 +1865,16 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         const state = itemIndicatorState(sync?.state,specific)
         const deleting = pendingDeletionIds.has(item.id) || intent==='delete'
         const completing = !deleting && !!intent
+        const pendingKind = !deleting && !completing && (state === 'waiting' || state === 'running')
+          ? pendingItemKind.get(item.id) : undefined
         const disabled = deleting || completing || shopping.busy || activeListLocked || itemSyncLocked(item, true)
         const itemText = item.name + (item.quantity !== undefined || item.unit ? ` · ${[item.quantity, item.unit].filter(value => value !== undefined).join(' ')}` : '')
         return <li key={item.id} data-item-id={item.id} className={deleting ? 'item-pending-delete' : completing ? 'item-pending-complete' : item.purchased ? 'purchased' : ''}>
           {deleting ? <div className="item"><span className="pending-delete-mark" role="img" aria-label="Удаление ожидает подтверждения">X</span><span className="pending-delete-text">{itemText}</span></div>
             : completing ? <div className="item"><span className="pending-complete-mark" role="img" aria-label={intent==='archive'?'Архивирование ожидает подтверждения':'Завершение ожидает подтверждения'}>▣</span><span className="pending-complete-text">{itemText}</span></div>
-            : <label className="item"><input type="checkbox" checked={item.purchased} disabled={disabled}
+            : <label className="item" data-pending-edit={pendingKind}><input type="checkbox" checked={item.purchased} disabled={disabled}
+              aria-label={pendingKind ? itemText : undefined}
+              aria-description={pendingKind === 'add' ? 'Покупка ожидает добавления в облако' : pendingKind === 'edit' ? 'Изменение ожидает синхронизации' : undefined}
               onChange={() => { if (!disabled) void shopping.toggle(item) }}/><span>{itemText}</span></label>}
           <button type="button" aria-label={`Изменить ${item.name}`} disabled={disabled}
             onClick={() => { if (disabled) return; shopping.clearError(); setEditingId(item.id); setEditingName(item.name); setEditingQuantity(item.quantity?.toString() ?? ''); setEditingUnit(item.unit ?? '') }}
@@ -1890,11 +1899,16 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           await onResolveItemName(decision)
         } else if (!await shopping.resolveName(decision)) throw new Error('Local item changed')
       }}/>}
-    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} onDismiss={() => { if (!shopping.busy) { shopping.clearError(); setEditingId(null) } }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event => setEditingName(event.target.value)} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event => setEditingQuantity(event.target.value)} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event => setEditingUnit(event.target.value)} disabled={shopping.busy}/>
+    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} restoreBackgroundScroll={accountId === null || localCopy} onDismiss={() => { if (!shopping.busy) { shopping.clearError(); setEditingId(null) } }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event => setEditingName(event.target.value)} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event => setEditingQuantity(event.target.value)} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event => setEditingUnit(event.target.value)} disabled={shopping.busy}/>
       <div className="item-unit-options" role="group" aria-label="Быстрый выбор единицы измерения">
         {['шт.', 'уп.'].map(unit => <button type="button" key={unit} aria-pressed={editingUnit === unit}
           disabled={shopping.busy} onClick={() => setEditingUnit(unit)}>{unit}</button>)}
-      </div>{shopping.error && <p role="alert">{shopping.error}</p>}<button type="submit" disabled={shopping.loading || shopping.busy || itemSyncLocked(editingItem, true) || !editingName.trim()}>Сохранить</button><button type="button" onClick={() => { shopping.clearError(); setEditingId(null) }} disabled={shopping.busy}>Отмена</button></form></WorkspaceDialog>}
+      </div>{shopping.error && <p role="alert">{shopping.error}</p>}
+      <div className="item-editor-actions">
+        <button type="submit" disabled={shopping.loading || shopping.busy || itemSyncLocked(editingItem, true) || !editingName.trim()}>Сохранить</button>
+        <button type="button" onClick={() => { shopping.clearError(); setEditingId(null) }} disabled={shopping.busy}>Отмена</button>
+      </div>
+    </form></WorkspaceDialog>}
     {semanticNotice && semanticNoticeKey && <SyncContextNotice key={semanticNoticeKey} notice={semanticNotice}
       itemRemoval={semanticPresented?.fate.itemRemoval}
       busy={semanticBusy || (!semanticLoaded && !semanticError)} error={semanticError}

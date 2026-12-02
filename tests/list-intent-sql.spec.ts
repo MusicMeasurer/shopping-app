@@ -694,6 +694,7 @@ if(process.env.SYNC_UI_FEATURES==='1'){
       // Independent intent: remote creation occurs only AFTER the local
       // draft exists, as on another offline client. No automatic suffix.
       await page.reload();await page.addScriptTag({content:f.script});await mountApp()
+      await expect(page.getByRole('button',{name:'Исходный список',exact:true}).locator('.list-symbol')).toHaveText('🍎')
       await page.getByRole('button',{name:'Новый список',exact:true}).click()
       await expect(page.getByRole('heading',{name:'Список',exact:true})).toBeVisible()
       await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Чай\nСахар')

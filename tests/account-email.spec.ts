@@ -843,6 +843,7 @@ test('item indicators: error dialog, offline retry disabled and cancellation use
   await page.getByRole('button',{name:'Добавить товар'}).click()
   const failed = page.getByRole('button',{name:'Ошибка синхронизации — Ошибка доставки',exact:true})
   await expect(failed).toBeVisible()
+  await expect(page.getByRole('checkbox',{name:'Ошибка доставки',exact:true}).locator('..')).not.toHaveAttribute('data-pending-edit', /.+/)
   await failed.click()
   const dialog = page.getByRole('dialog',{name:'Синхронизация',exact:true})
   const retry = dialog.getByRole('button',{name:'Повторить синхронизацию'})
@@ -962,6 +963,7 @@ test('ordinary running update accepts bulk marks and a later edit before its imm
     await expect.poll(()=>writes.length).toBeGreaterThan(0)
     const head = writes.find(op=>op.item_id===syncMilk)!
     expect(head).toMatchObject({expected_version:1,quantity:3,purchased:false})
+    await expect(page.getByRole('checkbox',{name:'Молоко · 3 л',exact:true}).locator('..')).toHaveAttribute('data-pending-edit','edit')
     await expect(page.getByRole('checkbox',{name:'Молоко · 3 л',exact:true})).toBeEnabled()
     await page.getByRole('button',{name:'Завершить список',exact:true}).click()
     await page.getByRole('menuitem',{name:'Отметить всё купленным',exact:true}).click()
@@ -1069,6 +1071,7 @@ test('SYNC-UI: new durable work interrupts confirmed success and remains accessi
     })
     await expect(dialog.getByRole('group',{name:'Ожидающие операции'})).toContainText('Новая операция во время успеха')
     await expect.poll(()=>writes.length).toBeGreaterThan(0)
+    await expect(page.getByRole('checkbox',{name:'Новая операция во время успеха',exact:true,includeHidden:true}).locator('..')).toHaveAttribute('data-pending-edit','add')
     await expect(dialog.getByText('Все данные синхронизированы',{exact:true})).toHaveCount(0)
     // Observe beyond the original 3 s success deadline while the write is held.
     await page.waitForTimeout(3200)

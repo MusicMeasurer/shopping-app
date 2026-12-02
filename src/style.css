@@ -235,6 +235,14 @@ html:has(.workspace-dialog[open]){overflow:hidden}
 }
 .workspace-dialog::backdrop{background:#17281f88}
 .workspace-dialog .dialog-buttons{flex-wrap:wrap}
+.workspace-dialog.e4-editor:has(.item-editor-actions){scroll-padding-bottom:60px}
+.item-editor-actions{position:sticky;bottom:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;
+  padding:6px 0;background:white;z-index:1}
+.item[data-pending-edit="add"] > span{color:#1d6a43}
+.item[data-pending-edit="edit"] > span{color:#884b2c}
+.item[data-pending-edit] > span::before{display:inline-block;width:1.15em;font-weight:700}
+.item[data-pending-edit="add"] > span::before{content:"+" / ""}
+.item[data-pending-edit="edit"] > span::before{content:"✎" / ""}
 .workspace-dialog.e4-editor form button{min-height:44px}
 .workspace-dialog.profile-name-dialog form > label{display:grid;gap:6px}
 
