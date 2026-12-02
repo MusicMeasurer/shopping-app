@@ -666,6 +666,7 @@ if(process.env.SYNC_UI_FEATURES==='1'){
       }finally{await page.context().setOffline(false)}
       await page.reload();await page.addScriptTag({content:f.script});await mountApp()
       await expect(page.getByLabel('Сортировка товаров')).toHaveValue('quantity-desc')
+      await expect(page.getByRole('button',{name:'Исходный список',exact:true}).locator('.list-symbol')).toHaveText('🍎')
       await page.getByRole('button',{name:'Действия со списком',exact:true}).click()
       await page.getByRole('menuitem',{name:'Изменить пиктограмму',exact:true}).click()
       const picker=page.getByRole('dialog',{name:'Изменить пиктограмму'})
