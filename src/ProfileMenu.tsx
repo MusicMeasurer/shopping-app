@@ -5,18 +5,20 @@ export type ProfileMode = 'local' | 'linked' | 'offline' | 'cloud'
 const statusLabels: Record<ProfileMode, string> = {
   local: 'Локальный профиль',
   linked: 'Локальная копия аккаунта',
-  offline: 'Нет связи',
+  offline: 'Локальная копия аккаунта',
   cloud: 'В облаке',
 }
 
-export type ProfileSyncState = 'local' | 'syncing' | 'synced' | 'waiting' | 'offline' | 'error'
+export type ProfileSyncState = 'checking' | 'unavailable' | 'local' | 'syncing' | 'synced' | 'waiting' | 'offline' | 'error'
 
 const syncLabels: Record<ProfileSyncState, string> = {
+  checking: 'Проверяем облачный аккаунт…',
+  unavailable: 'Временно не удалось подтвердить облачный аккаунт',
   local: 'Локальные данные',
   syncing: 'Синхронизация…',
   synced: 'Синхронизировано',
   waiting: 'Требуется синхронизация',
-  offline: 'Нет связи',
+  offline: 'Нет интернет-соединения',
   error: 'Ошибка синхронизации',
 }
 

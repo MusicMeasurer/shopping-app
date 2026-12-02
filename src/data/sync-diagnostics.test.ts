@@ -88,7 +88,7 @@ describe('isolated sync diagnostics', () => {
     await controller.initialize()
     verify.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
     const stalled = controller.recheckSession(id)
-    await vi.advanceTimersByTimeAsync(20_000)
+    await vi.advanceTimersByTimeAsync(15_000)
     expect(await stalled).toBe(false)
     expect(await controller.recheckSession(id)).toBe(true)
     complete(null)
@@ -96,7 +96,7 @@ describe('isolated sync diagnostics', () => {
     controller.dispose()
     const log = exportSyncLog()
     expect(JSON.parse(log).events).toEqual(expect.arrayContaining([
-      expect.objectContaining({ stage: 'session', outcome: 'timeout', elapsedMs: 20_000 }),
+      expect.objectContaining({ stage: 'session', outcome: 'timeout', elapsedMs: 15_000 }),
       expect.objectContaining({ stage: 'session', outcome: 'ok' }),
     ]))
     expect(log).not.toContain(id)

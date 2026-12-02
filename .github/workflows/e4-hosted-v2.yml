@@ -2,6 +2,7 @@ name: E4 guarded Hosted v2
 on:
   push:
     tags: ['e4-v2-hosted-*']
+    branches: [feature/e4-accepted-reintegration]
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -15,7 +16,10 @@ concurrency:
   queue: max
 jobs:
   v2:
-    if: github.ref == 'refs/heads/feature/e4-accepted-reintegration' || startsWith(github.ref, 'refs/tags/e4-v2-hosted-')
+    if: >-
+      startsWith(github.ref, 'refs/tags/e4-v2-hosted-') ||
+      (github.ref == 'refs/heads/feature/e4-accepted-reintegration' &&
+      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run hosted v2]')))
     runs-on: ubuntu-latest
     environment: e3-lab
     timeout-minutes: 10
@@ -34,6 +38,8 @@ jobs:
           set -euo pipefail
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             CANDIDATE_SHA="${GITHUB_REF#refs/tags/e4-v2-hosted-}"
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            CANDIDATE_SHA="$GITHUB_SHA"
           fi
           git fetch origin refs/heads/feature/e4-accepted-reintegration
           [[ "$(git rev-parse FETCH_HEAD)" == "$CANDIDATE_SHA" ]]

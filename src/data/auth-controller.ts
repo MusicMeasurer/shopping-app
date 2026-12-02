@@ -3,11 +3,12 @@ import type { SignOutGuard } from './signout-guard'
 import { accountIdFromSessionCandidate, type SessionCandidate } from './auth-scope'
 import { transitionAuthView, type AuthView } from './auth-view'
 import { markAuthStage } from './auth-flow-diagnostics'
+import { invalidSession, withSessionDeadline, type SessionError } from './verified-account'
 
-const signOutTimeoutMs = 12000
-
+const signOutTimeoutMs = 12_000
+const sessionTimeoutMs = 15_000
 export interface AuthClient {
-  getSession(): Promise<{ data: { session: SessionCandidate | null }; error: { message: string } | null }>
+  getSession(): Promise<{ data: { session: SessionCandidate | null }; error: SessionError | null }>
   onAuthStateChange(callback: (event: string, session: SessionCandidate | null) => void): {
     data: { subscription: { unsubscribe(): void } }
   }
@@ -19,11 +20,23 @@ export interface AuthClient {
  * Adapter around Supabase Auth. No user ID may be supplied by the UI.
  * An auth event is only a local UI signal; Supabase RLS remains authoritative.
  */
-export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate) => Promise<string | null>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>) {
+export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate) => Promise<string | null>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void) {
   let active = true
   let generation = 0
   let pendingSignOut: ReturnType<AuthClient['signOut']> | undefined
   let signingOut = false
+  let intentionallySignedOut = false
+  let pendingRead: { generation: number; task: ReturnType<AuthClient['getSession']> } | undefined
+  let initialization: { generation: number; task: Promise<void> } | undefined
+  function readSession() {
+    if (pendingRead?.generation === generation) return pendingRead.task
+    const task = withSessionDeadline(traceSync('session-read', () => client.getSession(), {},
+      result => !result.error && !!result.data.session)).finally(() => {
+      if (pendingRead?.task === task) pendingRead = undefined
+    })
+    pendingRead = { generation, task }
+    return task
+  }
   let view: AuthView = { status: 'checking' }
   // Share only a currently pending verification of the exact candidate in
   // this controller generation. No positive/negative result cache. Each
@@ -38,7 +51,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       markAuthStage('identity_joined')
       return pendingIdentity.task
     }
-    const task = verifyIdentity(session).finally(() => {
+    const task = withSessionDeadline(verifyIdentity(session)).finally(() => {
       if (pendingIdentity?.task === task) pendingIdentity = undefined
     })
     pendingIdentity = { generation: startedAt, id, token: session.access_token, expiresAt: session.expires_at, task }
@@ -49,52 +62,59 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     view = next
     onChange(next)
   }
+  function invalidateSession() {
+    onInvalidSession?.()
+    emit(transitionAuthView(view, { type: 'SESSION_INVALIDATED' }))
+  }
+  async function restoreLocal(session: SessionCandidate, stillCurrent: () => boolean, unavailable: boolean) {
+    const offlineId = restoreOffline ? await withSessionDeadline(restoreOffline(session)).catch(() => null) : null
+    if (!stillCurrent()) return
+    if (offlineId && offlineId === accountIdFromSessionCandidate(session))
+      emit({ status: 'offline-account', accountId: offlineId })
+    else if (unavailable && restoreOffline) emit({ status: 'unavailable' })
+    else emit({ status: 'guest' })
+  }
   async function resolveSession(session: SessionCandidate | null, startedAt: number, stillCurrent: () => boolean = () => true): Promise<string | undefined> {
     markAuthStage('identity_check')
-    if (!active || signingOut || guard?.isPending() || generation !== startedAt || !stillCurrent()) return
-    if (!session || !verifyIdentity) {
-      emit(transitionAuthView(view, { type: 'SESSION_RESOLVED', session }))
+    const valid = () => active && !signingOut && !intentionallySignedOut && !guard?.isPending() &&
+      generation === startedAt && stillCurrent()
+    if (!valid()) return
+    if (!session) {
+      if (view.status === 'account' || view.status === 'offline-account') invalidateSession()
+      else emit({ status: 'guest' })
       return
     }
-    const sameAccount = (view.status === 'account' || view.status === 'offline-account') &&
-      view.accountId === accountIdFromSessionCandidate(session)
-    if (!sameAccount) emit({ status: 'checking' })
+    const candidate = accountIdFromSessionCandidate(session)
+    if (!verifyIdentity) {
+      emit(transitionAuthView(view, { type: 'SESSION_RESOLVED', session }))
+      return candidate ?? undefined
+    }
+    const sameAccount = (view.status === 'account' || view.status === 'offline-account') && view.accountId === candidate
+    if (!sameAccount && view.status !== 'unavailable') emit({ status: 'checking' })
     try {
       const verifiedId = await verifyCurrent(session, startedAt)
-      if (!active || signingOut || guard?.isPending() || generation !== startedAt || !stillCurrent()) return
-      if (verifiedId && verifiedId === accountIdFromSessionCandidate(session)) {
+      if (!valid()) return
+      if (verifiedId && verifiedId === candidate) {
         markAuthStage('identity_verified')
         emit(transitionAuthView(view, { type: 'SESSION_RESOLVED', session }))
         return verifiedId
-      } else {
-        markAuthStage('identity_rejected')
-        if (restoreOffline && typeof navigator !== 'undefined' && !navigator.onLine) {
-          const offlineId = await restoreOffline(session).catch(() => null)
-          if (!active || signingOut || guard?.isPending() || generation !== startedAt || !stillCurrent()) return
-          emit(offlineId && offlineId === accountIdFromSessionCandidate(session)
-            ? { status: 'offline-account', accountId: offlineId } : { status: 'guest' })
-        } else emit({ status: 'guest' })
       }
+      markAuthStage('identity_rejected')
+      if (restoreOffline && typeof navigator !== 'undefined' && !navigator.onLine)
+        await restoreLocal(session, valid, false)
+      else invalidateSession()
     } catch (cause) {
       markAuthStage('identity_unavailable', cause)
-      if (!active || signingOut || guard?.isPending() || generation !== startedAt || !stillCurrent()) return
-      // Keep the already verified workspace mounted during a transient failure.
-      // Cloud operations still verify identity before syncing.
-      if (sameAccount) return
-      if (session && restoreOffline) {
-        const offlineId = await restoreOffline(session).catch(() => null)
-        if (!active || signingOut || guard?.isPending() || generation !== startedAt || !stillCurrent()) return
-        emit(offlineId && offlineId === accountIdFromSessionCandidate(session)
-          ? { status: 'offline-account', accountId: offlineId } : { status: 'guest' })
-      } else emit({ status: 'guest' })
+      if (valid() && !sameAccount) await restoreLocal(session, valid, true)
     }
   }
   const subscription = client.onAuthStateChange((event, session) => {
     markAuthStage(event === 'SIGNED_OUT' || event === 'USER_DELETED' ? 'auth_event_signed_out' : 'auth_event')
+    if (signingOut || guard?.isPending() || intentionallySignedOut) return
+    if (event === 'INITIAL_SESSION' && verifyIdentity && initialization) return
     generation++
-    pendingIdentity = undefined
-    if (signingOut || guard?.isPending()) return
     if (event === 'SIGNED_OUT' || event === 'USER_DELETED') {
+      if (view.status === 'account' || view.status === 'offline-account') onInvalidSession?.()
       emit(transitionAuthView(view, { type: 'SIGNED_OUT' }))
     } else {
       const startedAt = generation
@@ -103,21 +123,33 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     }
   }).data.subscription
 
-  async function initialize() {
+  function initialize() {
     markAuthStage('initialize')
     if (guard?.isPending()) {
       emit({ status: 'checking' })
-      return
+      return Promise.resolve()
     }
+    if (!active || signingOut || intentionallySignedOut) return Promise.resolve()
+    if (initialization?.generation === generation) return initialization.task
     const startedAt = generation
-    try {
-      const { data, error } = await client.getSession()
-      if (!active || generation !== startedAt) return
-      if (error) throw new Error(error.message)
-      await resolveSession(data.session, startedAt)
-    } catch {
-      if (generation === startedAt && view.status === 'checking') emit({ status: 'guest' })
-    }
+    let expired = false
+    const valid = () => !expired && active && generation === startedAt && !signingOut && !guard?.isPending()
+    const task = withSessionDeadline((async () => {
+      const { data, error } = await readSession()
+      if (!valid()) return
+      if (error) {
+        if (invalidSession(error)) { invalidateSession(); return }
+        throw error
+      }
+      await resolveSession(data.session, startedAt, valid)
+    })()).catch(() => {
+      if (valid() && view.status !== 'account' && view.status !== 'offline-account') emit({ status: 'unavailable' })
+      expired = true
+    }).finally(() => {
+      if (initialization?.task === task) initialization = undefined
+    })
+    initialization = { generation: startedAt, task }
+    return task
   }
 
   /**
@@ -133,7 +165,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       if (!active || signingOut || guard?.isPending())
         throw new Error('Вход прерван сменой сессии.')
       const startedAt = generation
-      const { data, error } = await client.getSession()
+      const { data, error } = await readSession()
       if (error) throw new Error(error.message)
       const session = data.session
       const accountId = accountIdFromSessionCandidate(session)
@@ -161,6 +193,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
         throw new Error('Не удалось проверить аккаунт на сервере. Повторите вход.')
       }
       markAuthStage('session_confirmed')
+      intentionallySignedOut = false
       emit(transitionAuthView(view, { type: 'SESSION_RESOLVED', session }))
       return accountId
     }
@@ -176,18 +209,21 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     const finish = beginSync('session')
     let expired = false
     let timeout: ReturnType<typeof setTimeout> | undefined
-    const valid = () => !expired && active && !signingOut && !guard?.isPending() && isCurrent()
+    const valid = () => !expired && active && !signingOut && !intentionallySignedOut && !guard?.isPending() && isCurrent()
     const verify = async () => {
       for (let attempt = 0; attempt < 3 && valid(); attempt++) {
         const startedAt = generation
-        const { data, error } = await traceSync('session-read', () => client.getSession(), {}, result => !result.error && !!result.data.session)
+        const { data, error } = await readSession()
         if (!valid()) return false
         if (generation !== startedAt) continue
-        if (error) return false
+        if (error) {
+          if (invalidSession(error)) invalidateSession()
+          return false
+        }
         if (accountIdFromSessionCandidate(data.session) !== expectedAccountId) {
           // The old workspace must close, but its scope guard must not cancel
           // the normal verification of a genuinely different saved session.
-          emit(transitionAuthView(view, { type: 'SESSION_INVALIDATED' }))
+          invalidateSession()
           if (accountIdFromSessionCandidate(data.session)) void initialize()
           return false
         }
@@ -203,11 +239,8 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
         verify(),
         new Promise<boolean>(resolve => { timeout = setTimeout(() => {
           expired = true
-          // Do not let a stalled verification trap subsequent recovery attempts.
-          // Existing waiters retain their own generation/deadline guards.
-          pendingIdentity = undefined
           resolve(false)
-        }, 20_000) }),
+        }, sessionTimeoutMs) }),
       ])
       finish(expired ? 'timeout' : result ? 'ok' : 'rejected')
       return result
@@ -222,6 +255,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
 
   return {
     initialize,
+    status: () => view.status,
     confirmSession,
     recheckSession,
     async signIn(email: string, password: string) {
@@ -239,6 +273,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       // Hide account data before the remote sign-out request.
       if (signingOut) return
       signingOut = true
+      intentionallySignedOut = true
       generation++
       pendingIdentity = undefined
       emit({ status: 'checking' })

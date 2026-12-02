@@ -9,9 +9,11 @@ const stages = ['online','offline','visible','hidden','pageshow','manual','reque
 const outcomes = ['start','ok','error','timeout','rejected','cancelled','skipped','queued','deferred','waiting'] as const
 const codes = ['session_not_found','refresh_token_not_found','refresh_token_already_used','bad_jwt',
   'request_timeout','unexpected_failure','PGRST202','P0002','42501','23505','57014'] as const
+const reasons = ['offline', 'hidden', 'busy', 'profile-not-ready', 'inactive', 'healthy-idle',
+  'temporary-session', 'session-invalid', 'scope-changed', 'write-failed', 'retry-delay'] as const
 type Stage = typeof stages[number]
 type Outcome = typeof outcomes[number]
-type Fields = { span?: number; elapsedMs?: number; count?: number; pending?: boolean; status?: number; code?: typeof codes[number] }
+type Fields = { reason?: typeof reasons[number]; delayMs?: number; span?: number; elapsedMs?: number; count?: number; pending?: boolean; status?: number; code?: typeof codes[number] }
 type TraceEvent = Fields & { at: number; stage: Stage; outcome: Outcome }
 type TraceStorage = Pick<Storage, 'getItem' | 'setItem'>
 const limit = 320
@@ -44,6 +46,8 @@ export function createSyncDiagnostics(enabled: boolean, getStorage: () => TraceS
       ...(numeric(row.span, Number.MAX_SAFE_INTEGER) ? { span: row.span } : {}),
       ...(numeric(row.elapsedMs, retention) ? { elapsedMs: row.elapsedMs } : {}),
       ...(numeric(row.count, 1_000_000) ? { count: row.count } : {}),
+      ...(allowed(reasons, row.reason) ? { reason: row.reason } : {}),
+      ...(numeric(row.delayMs, 60_000) ? { delayMs: row.delayMs } : {}),
       ...(typeof row.pending === 'boolean' ? { pending: row.pending } : {}),
       ...errorFields(row) }
   }

@@ -45,3 +45,39 @@ describe('resume policy', () => {
     expect(run).toHaveBeenCalledOnce()
   })
 })
+
+it('backs off through temporary failures and resumes immediately after a foreground wake', async () => {
+  vi.useFakeTimers()
+  try {
+    const run = vi.fn<() => Promise<'retry' | void>>().mockResolvedValue('retry')
+    const schedule = vi.fn()
+    const runner = createSyncRecovery(run, schedule)
+    runner.request(false)
+    for (const delay of [5_000, 15_000, 30_000, 60_000, 60_000]) {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(schedule).toHaveBeenLastCalledWith(delay)
+      await vi.advanceTimersByTimeAsync(delay)
+    }
+    expect(run).toHaveBeenCalledTimes(6)
+    runner.suspend()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(run).toHaveBeenCalledTimes(6)
+    run.mockResolvedValue(undefined)
+    runner.request(false)
+    expect(run).toHaveBeenCalledTimes(7)
+    runner.dispose()
+  } finally { vi.useRealTimers() }
+})
+
+it('retains a forced reconnect deferred by profile readiness until the next lifecycle wake', async () => {
+  let ready = false
+  const run = vi.fn(async (_force: boolean) => ready ? undefined : 'paused' as const)
+  const runner = createSyncRecovery(run)
+  runner.request(true)
+  await vi.waitFor(() => expect(runner.waiting()).toBe(true))
+  ready = true
+  runner.request(false)
+  await vi.waitFor(() => expect(runner.running()).toBe(false))
+  expect(run.mock.calls.map(([force]) => force)).toEqual([true, true])
+  runner.dispose()
+})

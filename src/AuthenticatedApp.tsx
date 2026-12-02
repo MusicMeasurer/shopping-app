@@ -45,7 +45,7 @@ import { createAuthController } from './data/auth-controller'
 import { createSyncRecovery, shouldRecoverSync } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
-import { checkVerifiedAccountId, verifiedAccountId, verifySessionIdentity } from './data/verified-account'
+import { checkVerifiedAccountId, readCloudSession, verifiedAccountId, verifySessionIdentity } from './data/verified-account'
 import type { AuthView } from './data/auth-view'
 import type { SessionCandidate } from './data/auth-scope'
 
@@ -68,6 +68,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [accountDialogOpen, setAccountDialogOpen] = useState(false)
+  const [sessionInvalid, setSessionInvalid] = useState(false)
   const [verifiedEmail, setVerifiedEmail] = useState('')
   const [localBrowsing, setLocalBrowsing] = useState(() => {
     try { return sessionStorage.getItem(localWorkspaceKey) === 'yes' } catch { return false }
@@ -75,6 +76,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const localReturnProfile = useRef<string | undefined>(undefined)
   const offerTransfer = useRef(false)
   function selectLocalBrowsing(value: boolean) {
+    if (value) activeAccount.current = null
     setLocalBrowsing(value)
     try { sessionStorage.setItem(localWorkspaceKey, value ? 'yes' : 'no') } catch { /* storage unavailable */ }
   }
@@ -111,7 +113,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const pullRunningFor = useRef<string | null>(null)
   const deferredCloudRefresh = useRef<string | null>(null)
   const requestRecovery = useRef<((force: boolean) => void) | undefined>(undefined)
-  const [recoveryState, setRecoveryState] = useState<{ account: string; status: 'syncing' | 'done' | 'error' }>()
+  const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
+  const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
   const lastCloudCheck = useRef<{ accountId: string; at: number } | undefined>(undefined)
   const [cloudRefreshStatus, setCloudRefreshStatus] = useState('')
   const [syncError, setSyncError] = useState('')
@@ -120,6 +123,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const [syncOnline, setSyncOnline] = useState(() => navigator.onLine)
   const [pushState, setPushState] = useState<{ account: string; status: 'syncing' | 'done' | 'error' }>()
   const [pullState, setPullState] = useState<{ account: string; status: 'syncing' | 'done' | 'error' }>()
+  const pendingRecoveryWork = useRef<{ account: string; runnable: boolean } | undefined>(undefined)
   const [pendingSync, setPendingSync] = useState<{ account: string; pending: boolean }>()
   const [syncQueueRevision, setSyncQueueRevision] = useState(0)
   const [dismissedSyncError, setDismissedSyncError] = useState(false)
@@ -168,14 +172,18 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     if (!workspaceAccount) return
     const account = workspaceAccount
     let active = true
-    void storage.hasAccountSyncWork(account).then(pending => {
-      if (active) { markSync('profile-pending', 'ok', { pending }); setPendingSync({ account, pending }) }
+    void Promise.all([storage.hasAccountSyncWork(account), storage.readListSyncWork(account)]).then(([pending, work]) => {
+      if (!active) return
+      pendingRecoveryWork.current = { account, runnable: work.some(row => row.phase !== 'error' &&
+        row.kind !== 'feed' && !row.legacyReview) }
+      markSync('profile-pending', 'ok', { pending })
+      setPendingSync({ account, pending })
     }).catch(() => {
       if (active) { markSync('profile-pending', 'error'); setPendingSync(undefined) }
     })
     return () => { active = false }
   }, [storage, workspaceAccount, workspaceRevision, pushState, pullState, listOperations, accountDialogOpen, syncQueueRevision])
-  useEffect(() => { setSyncError(''); setRecoveryState(undefined) }, [currentAccount])
+  useEffect(() => { setSyncError(''); setRecoveryState(undefined) }, [workspaceAccount, localBrowsing])
 
   useEffect(() => {
     if (currentAccount) { setAccountDialogOpen(false); setPassword('') }
@@ -184,7 +192,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     accountId: string; bindings: Record<string, string>;
     lists: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[]
   } | null>(null)
-  const [readyAccount, setReadyAccount] = useState<string | null>(null)
+  const [readyCloudAccount, setReadyAccount] = useState<string | null>(null)
+  const [readyOfflineAccount, setReadyOfflineAccount] = useState<string | null>(null)
+  const readyAccount = offlineAccount ? readyOfflineAccount : readyCloudAccount
   const [profileError, setProfileError] = useState('')
   const [authDiagnosticsCopied, setAuthDiagnosticsCopied] = useState(false)
   function copyAuthDiagnostics() {
@@ -193,7 +203,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       .catch(() => setAuthDiagnosticsCopied(false))
   }
   const [profileAttempt, setProfileAttempt] = useState(0)
-  const installationFailures = useRef(new Map<string, number>())
+  const retryProfilePreparation = useRef<string | null>(null)
   const [transferError, setTransferError] = useState('')
   const [transferPrompt, setTransferPrompt] = useState<{ phase: 'consent' | 'collision'; name: string; existing: boolean; collisions: string[] } | null>(null)
   const [rememberDecline, setRememberDecline] = useState(false)
@@ -209,6 +219,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   // account-scoped UI unmounted until its local profile exists durably.
   useEffect(() => {
     setTransferError('')
+    setReadyOfflineAccount(null)
     if (!workspaceAccount || !client) { setReadyAccount(null); setProfileError(''); return }
     if (offlineAccount) {
       let cancelled = false
@@ -224,7 +235,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             .sort((a, b) => a.metadata!.position - b.metadata!.position)
             .map(row => ({ id: row.localListId, name: row.metadata!.name, kind: row.metadata!.kind, symbol: row.metadata!.symbol })),
         })
-        setReadyAccount(offlineAccount)
+        setReadyOfflineAccount(offlineAccount)
       }).catch(() => { if (!cancelled) setProfileError('Локальный профиль не подтверждён. Доступ заблокирован.') })
       return () => { cancelled = true }
     }
@@ -232,7 +243,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     let cancelled = false
     setReadyAccount(null)
     setProfileError('')
-    let installationRetry: ReturnType<typeof setTimeout> | undefined
+    retryProfilePreparation.current = null
     markAuthStage('profile_open_start')
     const verifyAccount = async () => {
       if (await checkVerifiedAccountId(client) !== currentAccount) throw new Error('Account verification changed')
@@ -253,11 +264,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           const device = await storage.readInstallationIdentity()
           if (cancelled) return
           await deletionApi.register(currentAccount, device)
-          installationFailures.current.delete(currentAccount)
         } catch {
           if (cancelled) return
-          const failures = installationFailures.current.get(currentAccount) ?? 0
-          installationFailures.current.set(currentAccount, Math.min(failures + 1, 4))
           throw new Error('Could not register installation')
         }
         if (cancelled) return
@@ -352,22 +360,13 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       }
     })().catch((cause: unknown) => {
       markAuthStage('profile_open_failed', cause)
-      const failures = installationFailures.current.get(currentAccount)
-      if (!cancelled && failures) {
-        installationRetry = setTimeout(() => {
-          if (!cancelled && navigator.onLine) setProfileAttempt(value => value + 1)
-        }, Math.min(5000 * 2 ** (failures - 1), 60_000))
+      if (!cancelled) {
+        if (!(cause instanceof LocalProfileLimitError)) retryProfilePreparation.current = currentAccount
+        setProfileError(cause instanceof LocalProfileLimitError ? cause.message : 'Не удалось безопасно открыть локальный профиль аккаунта. Покупки сохранены; повторите открытие.')
       }
-      if (!cancelled) setProfileError(cause instanceof LocalProfileLimitError ? cause.message : 'Не удалось безопасно открыть локальный профиль аккаунта. Покупки сохранены; повторите открытие.')
     })
-    const retryInstallation = () => {
-      if (installationFailures.current.has(currentAccount)) setProfileAttempt(value => value + 1)
-    }
-    window.addEventListener('online', retryInstallation)
     return () => {
       cancelled = true
-      clearTimeout(installationRetry)
-      window.removeEventListener('online', retryInstallation)
       transferAnswer.current?.('skip')
       transferAnswer.current = null
       setTransferPrompt(null)
@@ -377,9 +376,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   // A verified session is not enough: the account workspace must have a
   // durable local profile before any background sync or refresh may run.
   activeAccount.current = readyAccount === currentAccount ? currentAccount : null
-  const automaticFlushRunning = useRef(new Map<string, Promise<void>>())
+  const automaticFlushRunning = useRef(new Map<string, Promise<'done' | 'retry' | 'error' | 'cancelled'>>())
   const flushRequested = useRef(new Set<string>())
-  const onQueued = useCallback((): Promise<void> | undefined => {
+  const onQueued = useCallback((): Promise<'done' | 'retry' | 'error' | 'cancelled'> | undefined => {
     storage.listSyncLedger.changed()
     setSyncQueueRevision(revision => revision + 1)
     if (!client || !currentAccount || readyAccount !== currentAccount || !navigator.onLine) return
@@ -389,10 +388,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       flushRequested.current.add(accountId)
       return running
     }
+    flushRequested.current.delete(accountId)
     setPushState({ account: accountId, status: 'syncing' })
     setDismissedSyncError(false)
     const finishPush = beginSync('push')
     let pushOutcome: 'ok' | 'error' | 'cancelled' = 'cancelled'
+    let retryable = false
     const task = (async () => {
       try {
         if (activeAccount.current !== accountId) return
@@ -420,7 +421,6 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         }
         if (await verifiedAccountId(client) !== accountId) throw new Error('Account could not be verified')
         do {
-          flushRequested.current.delete(accountId)
           if (await storage.readAccountFeedPosition(accountId) !== undefined) {
             await flushAccountBatch(storage, client, accountId, () => activeAccount.current === accountId,
               () => setWorkspaceRevision(value => value + 1),undefined,undefined,listIntentCandidateEnabled)
@@ -443,35 +443,32 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             v2Removal:listIntentCandidateEnabled,
           }).flush()
           }
-        } while (flushRequested.current.has(accountId) && activeAccount.current === accountId)
+        } while (flushRequested.current.delete(accountId) && activeAccount.current === accountId)
         if (activeAccount.current === accountId) {
           pushOutcome = 'ok'
           setCloudMappingRevision(value => value + 1)
           setSyncError('')
           setPushState({ account: accountId, status: 'done' })
         }
-      } catch {
+      } catch (cause) {
+        const { code, status } = (cause ?? {}) as { code?: string; status?: number }
+        retryable = !code || code === '57014' || code.startsWith('08') || (status ?? 0) >= 500
         pushOutcome = 'error'
         if (activeAccount.current === accountId) {
           setSyncError('Не удалось отправить изменения. Повторите синхронизацию.')
           setPushState({ account: accountId, status: 'error' })
         }
       } finally { finishPush(pushOutcome) }
-    })().finally((): void | Promise<void> => {
+    })().then(async (): Promise<'done' | 'retry' | 'error' | 'cancelled'> => {
       automaticFlushRunning.current.delete(accountId)
       const requested = flushRequested.current.delete(accountId)
-      if (requested && activeAccount.current === accountId) return onQueued()
+      if (requested && activeAccount.current === accountId) return await onQueued() ?? 'cancelled'
+      if (retryable && activeAccount.current === accountId) scheduleRecoveryRetry.current?.()
+      return pushOutcome === 'ok' ? 'done' : retryable ? 'retry' : pushOutcome
     })
     automaticFlushRunning.current.set(accountId, task)
     return task
   }, [client, currentAccount, readyAccount, storage])
-
-  // A browser restart can leave durable operations queued without a new edit.
-  // Resume only after the account becomes active; onQueued verifies the server
-  // identity before accessing account-scoped mappings and pending operations.
-  useEffect(() => {
-    if (currentAccount && readyAccount === currentAccount && client) onQueued()
-  }, [currentAccount, readyAccount, client, onQueued])
 
   // Subscriptions are effects, not render-time side effects. React StrictMode
   // may mount, dispose and mount again during development.
@@ -486,7 +483,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     if (guard.isPending()) setSignOutError('Предыдущий выход не завершён. Повторите выход из аккаунта.')
     const next = createAuthController({
       getSession: async () => {
-        const result = await client.auth.getSession()
+        const result = await readCloudSession(client.auth)
         return { data: { session: result.data.session as SessionCandidate | null }, error: result.error }
       },
       onAuthStateChange: callback => client.auth.onAuthStateChange((event, session) => callback(event, session as SessionCandidate | null)),
@@ -495,6 +492,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     }, nextView => {
       setView(nextView)
       if (nextView.status === 'guest') setSignOutError('')
+      if (nextView.status === 'account') setSessionInvalid(false)
     }, guard, async session => {
       const id = session.user?.id?.toLowerCase()
       if (id && await traceSync('deletion-check', () => checkDeletedAccount(id), {}, deleted => !deleted)) return null
@@ -505,7 +503,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       if (id && await storage.isDeletedAccount(id)) return null
       const registry = await storage.readLocalProfiles()
       return registry?.profiles.some(profile => profile.cloudAccountId === id) ? id : null
-    })
+    }, () => setSessionInvalid(true))
     setController(next)
     void next.initialize()
     return () => {
@@ -1661,11 +1659,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     const task = (async () => {
     try {
       // Verify the active identity; never show snapshots from an old account.
-      const { data: { user }, error: identityError } = await client.auth.getUser()
-      if (identityError || user?.id !== currentAccount) throw new Error('Аккаунт не подтверждён')
+      if (await verifiedAccountId(client) !== currentAccount) throw new Error('Аккаунт не подтверждён')
       const snapshots = await fetchCloudArchive(client)
-      const { data: { user: stillCurrent }, error: recheckError } = await client.auth.getUser()
-      if (recheckError || stillCurrent?.id !== currentAccount) throw new Error('Аккаунт изменился')
+      if (await verifiedAccountId(client) !== currentAccount) throw new Error('Аккаунт изменился')
       if (activeAccount.current !== currentAccount) return
       const cached = await storage.cacheAccountArchive(currentAccount, snapshots)
       if (cached && activeAccount.current === currentAccount) {
@@ -1714,123 +1710,177 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentAccount, readyAccount])
 
-  // One recovery owner for resume, reconnect and explicit retry. Existing
-  // workers keep their own account-scoped serialization and durable receipts.
-  // Use the latest render's callbacks/state without reinstalling listeners
-  // or abandoning an in-flight recovery on every status update.
+  // Resume, reconnect and explicit retry all wake the same account-scoped owner.
   const recoveryContext = {
-    currentAccount, readyAccount, sessionAccount, workspaceAccount, busy,
-    pendingSync, pushState, pullState, recoveryState, cloudArchiveError, cloudArchiveBusy,
+    currentAccount, offlineAccount, readyAccount, workspaceAccount, busy, signOutError,
+    booting: deletion.booting, pushState, pullState, recoveryState, cloudArchiveError, cloudArchiveBusy,
     cloudArchives, completionError, listOperations,
     onQueued, processListOperations, loadCloudArchive,
   }
   const latestRecovery = useRef(recoveryContext)
   latestRecovery.current = recoveryContext
   useEffect(() => {
-    if (!controller) return
-    const account = currentAccount
-    let disposed = false
-    const stillCurrent = () => !disposed && !!account && activeAccount.current === account &&
-      latestRecovery.current.currentAccount === account && latestRecovery.current.readyAccount === account &&
-      !latestRecovery.current.busy
+    if (!controller || localBrowsing) return
+    const account = workspaceAccount
+    const stillCurrent = () => latestRecovery.current.workspaceAccount === account &&
+      !latestRecovery.current.busy && !latestRecovery.current.signOutError && !latestRecovery.current.booting
     const runner = createSyncRecovery(async (force, isCurrent) => {
-      if (!account || !stillCurrent() || !navigator.onLine || document.visibilityState !== 'visible') { markSync('recovery', 'skipped'); return }
-      const valid = () => isCurrent() && stillCurrent()
-      const finishRecovery = beginSync('recovery')
-      let recoveryOutcome: 'ok' | 'error' | 'cancelled' | 'deferred' = 'cancelled'
-      setRecoveryState({ account, status: 'syncing' })
-      setDismissedSyncError(false)
-      try {
-        if (!await controller.recheckSession(account, valid)) {
-          recoveryOutcome = 'error'
-          if (valid()) setRecoveryState({ account, status: 'error' })
-          return
-        }
-        if (!valid()) return
-        if (!navigator.onLine || document.visibilityState !== 'visible') {
-          deferredCloudRefresh.current = account
-          recoveryOutcome = 'deferred'
-          setRecoveryState({ account, status: 'done' })
-          return
-        }
-        await latestRecovery.current.onQueued()
-        if (!valid()) return
-        await traceSync('list-work', async () => latestRecovery.current.processListOperations(account))
-        if (!valid()) return
-        // A list-operation worker can create additional pending item writes.
-        const push = automaticFlushRunning.current.get(account)
-        if (push) await push
-        if (!valid()) return
-        if (!navigator.onLine || document.visibilityState !== 'visible') {
-          deferredCloudRefresh.current = account
-          recoveryOutcome = 'deferred'
-          setRecoveryState({ account, status: 'done' })
-          return
-        }
-        await requestCloudRefresh.current?.()
-        if (!valid()) return
-        const state = latestRecovery.current
-        if (force || state.cloudArchiveError || state.cloudArchiveBusy || state.cloudArchives === null)
-          await state.loadCloudArchive(true)
-        if (valid()) {
-          recoveryOutcome = 'ok'
-          setRecoveryState({ account, status: 'done' })
-        }
-      } catch {
-        recoveryOutcome = 'error'
-        if (valid()) setRecoveryState({ account, status: 'error' })
-      } finally { finishRecovery(recoveryOutcome) }
-    })
-    const request = (force: boolean) => {
-      if (disposed || !navigator.onLine || document.visibilityState !== 'visible') { markSync('request', 'skipped'); return }
-      if (latestRecovery.current.busy) { markSync('request', 'skipped'); return }
-      if (!account || !stillCurrent()) {
-        markSync('request', 'deferred')
-        // Restore an offline/locally browsed session through the existing
-        // controller; a new ready cloud workspace starts its usual workers.
-        if (!account) void controller.initialize()
+      const state = latestRecovery.current
+      const status = controller.status()
+      if (state.workspaceAccount !== account || state.signOutError ||
+          (!account && status !== 'checking' && status !== 'unavailable')) {
+        markSync('request', 'skipped', { reason: 'inactive' })
         return
       }
+      if (!stillCurrent()) {
+        markSync('request', 'deferred', { reason: 'busy' })
+        return 'paused'
+      }
+      if (!navigator.onLine || document.visibilityState !== 'visible') {
+        markSync('request', 'deferred', { reason: navigator.onLine ? 'hidden' : 'offline' })
+        return 'paused'
+      }
+      const checkingSavedSession = !account || !!state.offlineAccount
+      const preparingProfile = !!account && !checkingSavedSession && activeAccount.current !== account
+      if (preparingProfile && retryProfilePreparation.current !== account) {
+        markSync('request', 'deferred', { reason: 'profile-not-ready' })
+        return 'paused'
+      }
+      const valid = () => isCurrent() && stillCurrent()
+      const finish = beginSync('recovery')
+      setRecoveryState({ account, status: 'checking' })
+      setDismissedSyncError(false)
+      try {
+        const confirmed = checkingSavedSession
+          ? (await controller.initialize(), controller.status() === 'account')
+          : await controller.recheckSession(account, valid)
+        if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
+        if (!confirmed) {
+          if (!navigator.onLine || document.visibilityState !== 'visible') {
+            setRecoveryState(undefined)
+            finish('deferred', { reason: navigator.onLine ? 'hidden' : 'offline' })
+            return 'paused'
+          }
+          if (controller.status() === 'guest') {
+            finish('rejected', { reason: 'session-invalid' })
+            return
+          }
+          setRecoveryState({ account, status: 'unavailable' })
+          finish('deferred', { reason: 'temporary-session' })
+          return 'retry'
+        }
+        // The ready-workspace effect wakes the runner once the confirmed
+        // account's durable binds and startup snapshot have been prepared.
+        if (checkingSavedSession || !account || activeAccount.current !== account) {
+          if (preparingProfile) {
+            retryProfilePreparation.current = null
+            setProfileAttempt(value => value + 1)
+          }
+          finish('deferred', { reason: 'profile-not-ready' })
+          return 'paused'
+        }
+        const canSync = () => valid() && activeAccount.current === account &&
+          navigator.onLine && document.visibilityState === 'visible'
+        setRecoveryState({ account, status: 'syncing' })
+        let sent = canSync() ? await latestRecovery.current.onQueued() : undefined
+        if (canSync()) await traceSync('list-work', async () => latestRecovery.current.processListOperations(account))
+        const push = automaticFlushRunning.current.get(account)
+        if (canSync() && push) {
+          const trailing = await push
+          if (sent !== 'retry' && sent !== 'error') sent = trailing
+        }
+        if (canSync()) await requestCloudRefresh.current?.()
+        if (canSync()) {
+          const latest = latestRecovery.current
+          if (force || latest.cloudArchiveError || latest.cloudArchiveBusy || latest.cloudArchives === null)
+            await latest.loadCloudArchive(true)
+        }
+        if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
+        if (!canSync()) {
+          deferredCloudRefresh.current = account
+          setRecoveryState(undefined)
+          finish('deferred', { reason: navigator.onLine ? 'hidden' : 'offline' })
+          return 'paused'
+        }
+        if (sent === 'retry' || sent === 'error') {
+          setRecoveryState({ account, status: 'error' })
+          finish('error', { reason: 'write-failed' })
+          return sent === 'retry' ? 'retry' : undefined
+        }
+        setRecoveryState({ account, status: 'done' })
+        finish('ok')
+      } catch {
+        if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
+        setRecoveryState({ account, status: 'error' })
+        finish('error')
+        return 'retry'
+      }
+    }, delayMs => markSync('recovery', 'waiting', { reason: 'retry-delay', delayMs }))
+    const request = (force: boolean) => {
       const state = latestRecovery.current
       const last = lastCloudCheck.current
-      const pending = state.pendingSync?.account !== account || state.pendingSync.pending !== false
-      const unhealthy = state.pushState?.account !== account || state.pushState.status !== 'done' ||
+      const unhealthy = !account || state.pushState?.account !== account || state.pushState.status !== 'done' ||
         state.pullState?.account !== account || state.pullState.status !== 'done' ||
         (state.recoveryState?.account === account && state.recoveryState.status !== 'done') ||
-        !!state.cloudArchiveError || !!state.completionError ||
-        state.listOperations.some(row => row.accountId === account && (row.phase !== 'error' || !!row.retry))
+        !!state.cloudArchiveError || !!state.completionError
       if (shouldRecoverSync({
-        force, unhealthy, pending,
-        working: runner.running() || automaticFlushRunning.current.has(account) || completionWorkers.current.has(account) ||
-          pullRunningFor.current === account || archiveWorkers.current.has(account),
-        deferred: deferredCloudRefresh.current === account,
+        force, unhealthy,
+        pending: pendingRecoveryWork.current?.account === account && !!pendingRecoveryWork.current?.runnable,
+        working: runner.running() || (!!account && (automaticFlushRunning.current.has(account) ||
+          completionWorkers.current.has(account) || pullRunningFor.current === account || archiveWorkers.current.has(account))),
+        deferred: runner.waiting() || (!!account && deferredCloudRefresh.current === account),
         lastSuccess: last?.accountId === account ? last.at : undefined,
         now: Date.now(),
       })) {
-        markSync('request', runner.running() ? 'queued' : 'start', { pending })
+        markSync('request', runner.running() ? 'queued' : 'start')
         runner.request(force)
-      } else markSync('request', 'skipped', { pending })
+      } else markSync('request', 'skipped', { reason: 'healthy-idle' })
     }
     requestRecovery.current = request
-    const onVisible = () => { markSync(document.visibilityState === 'visible' ? 'visible' : 'hidden', 'ok'); request(false) }
+    scheduleRecoveryRetry.current = () => {
+      if (navigator.onLine && document.visibilityState === 'visible') runner.retry()
+    }
+    const suspend = () => runner.suspend()
+    const onVisible = () => {
+      const visible = document.visibilityState === 'visible'
+      markSync(visible ? 'visible' : 'hidden', 'ok')
+      if (visible) request(false)
+      else suspend()
+    }
     const onOnline = () => request(true)
     const onPageShow = (event: PageTransitionEvent) => { if (event.persisted) { markSync('pageshow', 'ok'); request(false) } }
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('online', onOnline)
+    window.addEventListener('offline', suspend)
     window.addEventListener('pageshow', onPageShow)
     return () => {
-      disposed = true
       runner.dispose()
-      if (requestRecovery.current === request) requestRecovery.current = undefined
+      if (requestRecovery.current === request) {
+        requestRecovery.current = undefined
+        scheduleRecoveryRetry.current = undefined
+      }
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', suspend)
       window.removeEventListener('pageshow', onPageShow)
     }
-  }, [controller, currentAccount, readyAccount, sessionAccount])
+  }, [controller, localBrowsing, workspaceAccount])
+  useEffect(() => {
+    if (busy || deletion.booting || signOutError || localBrowsing) return
+    if (workspaceAccount || view.status === 'checking' || view.status === 'unavailable') requestRecovery.current?.(false)
+    // Only scope/lifecycle changes wake here. Outcomes use the retry timer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [controller, busy, deletion.booting, localBrowsing, readyAccount, currentAccount, workspaceAccount, signOutError])
+
+  useEffect(() => {
+    if (profileError && currentAccount && retryProfilePreparation.current === currentAccount)
+      scheduleRecoveryRetry.current?.()
+  }, [profileError, currentAccount, controller])
 
   async function signOut() {
     if (!controller || busy) return
     setBusy(true)
+    setSessionInvalid(false)
     setSignOutError('')
     const deletedAccount = deletedSignOutAccount.current
     try {
@@ -1930,10 +1980,16 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       {signOutError && <p role="alert">{signOutError}</p>}
     </>}
   </main>
+  const authStatus = recoveryState?.account === workspaceAccount ? recoveryState.status : undefined
+  const authMessage = !syncOnline ? 'Нет интернет-соединения.'
+    : authStatus === 'checking' || view.status === 'checking' ? 'Проверяем облачный аккаунт…'
+    : 'Временно не удалось подтвердить облачный аккаунт.'
   if (view.status === 'checking') return <main>
     <p role="status">{signOutError ? 'Аккаунт заблокирован до завершения выхода.'
       : deletedSignOutAccount.current ? 'Завершаем выход после удаления аккаунта…'
-      : busy ? 'Выходим из аккаунта…' : 'Проверяем аккаунт…'}</p>
+      : busy ? 'Выходим из аккаунта…' : authMessage}</p>
+    {!signOutError && !busy && !deletedSignOutAccount.current && !localBrowsing &&
+      <button type="button" disabled={!controller || !syncOnline} onClick={retrySync}>Повторить проверку аккаунта</button>}
     {signOutError && <><p role="alert">{signOutError}</p><button disabled={busy || !controller} onClick={() => void signOut()}>Повторить выход</button>
       <button type="button" onClick={copyAuthDiagnostics}>Скопировать диагностику входа</button>
       {authDiagnosticsCopied && <p role="status">Диагностика скопирована без личных данных.</p>}</>}
@@ -1946,7 +2002,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const activeOperations = listOperations.filter(row => row.accountId === workspaceAccount)
   const listSyncFailed = !!completionError || activeOperations.some(row => row.phase === 'error' && row.retry)
   const syncState: ProfileSyncState | undefined = !workspaceAccount ? undefined
-    : !syncOnline || !!offlineAccount ? (pendingWork || activeOperations.some(row => row.phase !== 'error' || row.retry) ? 'waiting' : 'offline')
+    : !syncOnline ? 'offline'
+    : authStatus === 'checking' ? 'checking'
+    : offlineAccount || authStatus === 'unavailable' ? 'unavailable'
     : ownRecovery === 'syncing' || ownPush === 'syncing' || ownPull === 'syncing' || activeOperations.some(row => row.phase === 'running') ? 'syncing'
     : syncFailed || listSyncFailed ? 'error'
     : pendingWork || activeOperations.some(row => row.phase !== 'error' || row.retry) ? 'waiting'
@@ -2025,7 +2083,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         setAccountEmailNotice(message)
         setAccountDialogOpen(true)
       }} />}
-    {client && offlineAccount && <p role="status">Локальный профиль: нет сети. Облако недоступно до повторной проверки аккаунта.</p>}
+    {client && !localBrowsing && (offlineAccount || view.status === 'unavailable') && <div>
+      <p role="status">{authMessage}</p>
+      <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>Повторить проверку аккаунта</button>
+    </div>}
+    {client && sessionInvalid && view.status === 'guest' && <p role="status">Войдите в облачный аккаунт повторно.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={!!offlineAccount} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
       onReviewDraftCreation={client&&currentAccount&&readyAccount===currentAccount?async id=>{
         const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
@@ -2057,7 +2119,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
           return listIntentIntegration(currentAccount,client,stillActive).actions.reviewLegacy?.(key)
         }}:undefined}
-      onRetryAccountSync={currentAccount && readyAccount === currentAccount ? retrySync : undefined}
+      onRetryAccountSync={workspaceAccount && readyAccount === workspaceAccount ? retrySync : undefined}
       onRetryListSync={currentAccount && readyAccount === currentAccount ? (id, kinds, itemId) => void retryListSync(id, kinds, itemId) : undefined}
       onResolveItemName={client && currentAccount && readyAccount === currentAccount && syncOnline ? async decision => {
         const listId = decision.change.listId
@@ -2136,13 +2198,18 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         } : undefined,
         content: profile => <>
         {workspaceAccount ? (view.status === 'account' ? <>
-          {(syncFailed || listSyncFailed) && <button type="button" onClick={retrySync}>Повторить синхронизацию</button>}
+          {syncState !== 'synced' && <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>
+            {authStatus === 'checking' || authStatus === 'unavailable' ? 'Повторить проверку аккаунта' : 'Повторить синхронизацию'}
+          </button>}
           <div className="account-exit-actions">
             <button type="button" disabled={busy} onClick={() => void signOut()}>Выйти</button>
             {deletionApi && currentAccount && <button type="button" className="danger" disabled={busy || !syncOnline}
               onClick={() => setDeleteDialogAccount(currentAccount)}>Удалить аккаунт</button>}
           </div>
-        </> : <p role="status">Локальный профиль доступен без сети. Для проверки аккаунта и выхода подключитесь к интернету.</p>) : <>
+        </> : <div className="account-exit-actions">
+          <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>Повторить проверку аккаунта</button>
+          <button type="button" disabled={busy} onClick={() => void signOut()}>Выйти</button>
+        </div>) : <>
           {(!profile?.cloudAccountId || profile.cloudAccountId !== sessionAccount) &&
           <form className="profile-login" onSubmit={event => void signIn(event, profile)}>
             {profile?.cloudAccountId ?

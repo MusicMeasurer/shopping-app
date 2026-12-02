@@ -1077,3 +1077,61 @@ test('SYNC-UI: new durable work interrupts confirmed success and remains accessi
     await dialog.getByRole('button',{name:'Закрыть синхронизацию',exact:true}).click()
   } finally { release() }
 })
+
+test('SYNC-RECOVERY retries the saved session and sends its persisted queue after restart', async ({page}) => {
+  await openItemSyncFixture(page)
+  const profile = page.locator('.profile-menu-trigger')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
+  await fixtureOnline(page,false)
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','offline')
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Покупка из сохранённой очереди')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toBeVisible()
+
+  let authAvailable = false
+  let rejected = false
+  let writeAvailable = false
+  const attempts: Record<string, unknown>[][] = []
+  await page.route(`**${fixturePath}/auth/v1/user**`, async route => {
+    if (rejected) await route.fulfill({status:401,json:{code:'session_not_found',msg:'Session revoked'}})
+    else if (!authAvailable) await route.abort('failed')
+    else await route.fallback()
+  })
+  await page.route(`**${fixturePath}/rest/v1/rpc/push_e4_account_changes**`, async route => {
+    const operations = route.request().postDataJSON().p_operations as Record<string,unknown>[]
+    attempts.push(operations)
+    if (!writeAvailable) return route.abort('failed')
+    await route.fulfill({json:operations.map(op => ({
+      receipt:{operation_id:op.operation_id,item_version:1,list_revision:3},
+    }))})
+  })
+  await page.reload()
+  const unavailable = page.getByRole('status').getByText('Временно не удалось подтвердить облачный аккаунт.',{exact:true})
+  await expect(unavailable).toBeVisible()
+  expect(attempts).toHaveLength(0)
+  await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toBeVisible()
+
+  // Recover the session using only the scheduled retry. Fail the first write.
+  authAvailable = true
+  await expect.poll(() => attempts.length,{timeout:15000}).toBeGreaterThan(0)
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','error')
+  writeAvailable = true
+  // Reconnect and manual retry share one owner. The retry must carry exactly
+  // the same operation ID, item ID and payload as the ambiguous write.
+  const before = attempts[0]
+  await profile.click()
+  await page.getByRole('button',{name:'Повторить синхронизацию',exact:true}).click()
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced',{timeout:15000})
+  expect(attempts.length).toBeGreaterThanOrEqual(2)
+  expect(attempts.slice(1).every(batch => JSON.stringify(batch) === JSON.stringify(before))).toBe(true)
+
+  rejected = true
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})))
+  // A freshly synced account has a 30 s healthy-idle throttle. A reconnect
+  // forces the check even inside that window.
+  await fixtureOnline(page,false)
+  await fixtureOnline(page,true)
+  await expect(page.getByText('Войдите в облачный аккаунт повторно.',{exact:true})).toBeVisible()
+  await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toHaveCount(0)
+})

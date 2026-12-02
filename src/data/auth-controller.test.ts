@@ -136,8 +136,7 @@ describe('auth controller', () => {
     const views: AuthView[] = []
     const controller = createAuthController(fake.client, view => views.push(view), undefined, verify)
     const pending = controller.initialize()
-    await Promise.resolve()
-    expect(views.at(-1)).toEqual({ status: 'checking' })
+    await vi.waitFor(() => expect(views.at(-1)).toEqual({ status: 'checking' }))
     resolve(id)
     await pending
     expect(views.at(-1)).toEqual({ status: 'account', accountId: id })
@@ -150,7 +149,7 @@ describe('auth controller', () => {
     const views: AuthView[] = []
     const controller = createAuthController(fake.client, view => views.push(view), undefined, verify)
     const pending = controller.initialize()
-    await Promise.resolve()
+    await vi.waitFor(() => expect(resolve).toBeTypeOf('function'))
     await controller.signOut()
     resolve(id)
     await pending
@@ -315,7 +314,7 @@ it('clears a deleted-account marker after a timed-out local logout eventually su
 
     // A later account must use the normal global logout, not stale local scope.
     savedSession = { user: { id: secondId }, access_token: 'second-token' }
-    await controller.initialize()
+    await controller.confirmSession(secondId)
     expect(views.at(-1)).toEqual({ status: 'account', accountId: secondId })
     await controller.signOut(deletedSignOutAccount ? 'local' : undefined)
     expect(fake.client.signOut).toHaveBeenCalledTimes(2)
@@ -475,7 +474,7 @@ describe('active session recovery', () => {
       await controller.initialize()
       verify.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
       const stalled = controller.recheckSession(id)
-      await vi.advanceTimersByTimeAsync(20_000)
+      await vi.advanceTimersByTimeAsync(15_000)
       expect(await stalled).toBe(false)
       expect(await controller.recheckSession(id)).toBe(true)
       finish(null)
@@ -533,16 +532,13 @@ it('joins overlapping verification only within one generation and never caches a
   const verify = vi.fn((_candidate: SessionCandidate) => new Promise<string | null>(resolve => { finish = resolve }))
   const controller = createAuthController(fake.client, () => {}, undefined, verify)
   const first = controller.initialize()
-  await Promise.resolve()
   const second = controller.confirmSession(id)
-  await Promise.resolve()
-  expect(verify).toHaveBeenCalledTimes(1)
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1))
   finish(id)
   await first
   await expect(second).resolves.toBe(id)
   const third = controller.confirmSession(id)
-  await Promise.resolve()
-  expect(verify).toHaveBeenCalledTimes(2)
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2))
   finish(id)
   await expect(third).resolves.toBe(id)
   controller.dispose()
@@ -555,7 +551,7 @@ it('does not reuse a pending verification after an auth event or reopen on its l
   const views: AuthView[] = []
   const controller = createAuthController(fake.client, view => views.push(view), undefined, verify)
   const first = controller.initialize()
-  await Promise.resolve()
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce())
   fake.notify('TOKEN_REFRESHED', session)
   await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2))
   fake.notify('SIGNED_OUT', null)
@@ -564,5 +560,52 @@ it('does not reuse a pending verification after an auth event or reopen on its l
   await first
   await Promise.resolve()
   expect(views.at(-1)).toEqual({ status: 'guest' })
+  controller.dispose()
+})
+
+it('bounds concurrent startup checks and ignores a late session after recovery', async () => {
+  vi.useFakeTimers()
+  try {
+    const fake = fakeClient(session)
+    let finish!: (value: Awaited<ReturnType<AuthClient['getSession']>>) => void
+    const read = vi.fn<AuthClient['getSession']>()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue({ data: { session }, error: null })
+    fake.client.getSession = read
+    const views: AuthView[] = []
+    const controller = createAuthController(fake.client, view => views.push(view), undefined, async () => id)
+    const first = controller.initialize()
+    const joined = controller.initialize()
+    expect(read).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(15_000)
+    await Promise.all([first, joined])
+    expect(views.at(-1)?.status).toBe('unavailable')
+    await controller.initialize()
+    finish({ data: { session: null }, error: null })
+    await Promise.resolve()
+    expect(views.at(-1)).toEqual({ status: 'account', accountId: id })
+    controller.dispose()
+  } finally { vi.useRealTimers() }
+})
+
+it('rejects a revoked refresh session and ignores stale SDK notifications after intentional logout', async () => {
+  const fake = fakeClient(session)
+  const views: AuthView[] = []
+  const invalid = vi.fn()
+  const controller = createAuthController(fake.client, view => views.push(view), undefined, async () => id, undefined, invalid)
+  await controller.initialize()
+  vi.mocked(fake.client.getSession).mockResolvedValueOnce({
+    data: { session: null }, error: { code: 'refresh_token_not_found', message: 'Revoked' },
+  })
+  expect(await controller.recheckSession(id)).toBe(false)
+  expect(invalid).toHaveBeenCalledOnce()
+  expect(controller.status()).toBe('guest')
+  await controller.signOut()
+  fake.notify('TOKEN_REFRESHED', session)
+  await controller.initialize()
+  expect(controller.status()).toBe('guest')
+  expect(invalid).toHaveBeenCalledOnce()
+  await controller.confirmSession(id)
+  expect(controller.status()).toBe('account')
   controller.dispose()
 })

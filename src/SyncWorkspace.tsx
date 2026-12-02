@@ -6,9 +6,9 @@ import './SyncWorkspace.css'
 
 // One full-screen view of a single account's inventory. The caller mounts it
 // with an account key, supplies confirmed readiness and owns all mutations.
-export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy = false, actionError }: {
+export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy = false, actionError, accountRecovery }: {
   rows: readonly SyncRow[]; readiness: SyncReadiness; entry?: SyncEntry; onClose: () => void
-  onAction: (rowId: string, actionId: string, input?:string) => Promise<void>; busy?: boolean; actionError?: string
+  onAction: (rowId: string, actionId: string, input?:string) => Promise<void>; busy?: boolean; actionError?: string; accountRecovery?: { label: string; status?: string; run: () => void }
 }) {
   const ordered = orderedSyncRows(rows)
   const [expanded, setExpanded] = useState<string>()
@@ -54,9 +54,12 @@ export function SyncWorkspace({ rows, readiness, entry, onClose, onAction, busy 
       <button type="button" onClick={onClose} aria-label="Закрыть синхронизацию">×</button>
     </header>
     {(actionError || localError) && <p role="alert">{actionError || 'Не удалось выполнить действие. Проверьте состояние операции.'}</p>}
-    {readiness === 'offline' && <p role="status">Нет связи. Доступны сохранённые операции.</p>}
+    {accountRecovery?.status ? <p role="status">{accountRecovery.status}</p>
+      : readiness === 'offline' && <p role="status">Нет связи. Доступны сохранённые операции.</p>}
+    {accountRecovery && !emptySuccess &&
+      <button type="button" onClick={accountRecovery.run}>{accountRecovery.label}</button>}
     {emptySuccess ? <div className="sync-workspace-empty" role="status"><SyncIndicatorIcon state="success"/><strong>Все данные синхронизированы</strong></div>
-      : rows.length === 0 ? <p role="status">{readiness === 'loading' ? 'Загрузка операций…' : readiness === 'offline' ? 'Нет связи с сервером.' : 'Проверяем актуальность данных…'}</p> :
+      : rows.length === 0 ? !accountRecovery?.status && <p role="status">{readiness === 'loading' ? 'Загрузка операций…' : readiness === 'offline' ? 'Нет связи с сервером.' : 'Проверяем актуальность данных…'}</p> :
       syncGroups.map(group => {
         const members = ordered.filter(row => (group.states as readonly string[]).includes(row.state))
         if (!members.length) return null

@@ -1051,7 +1051,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       workspaceRows.set(work.id,{...row,actions:[...(row.actions??[]),{id:'cancel-list',label:'Отменить операцию'}]})
   }
   if (completionError||cloudListError||shopping.readError||semanticError||(profileSyncState==='error' && ![...workspaceRows.values()].some(row=>row.state==='error')))
-    workspaceRows.set('account-error',{id:'account-error',listIds:[],state:'error',counted:false,title:'Ошибка обмена',description:completionError||cloudListError||shopping.readError||semanticError||'Не удалось подтвердить синхронизацию профиля.',actions:onRetryAccountSync?[{id:'retry-account',label:'Повторить синхронизацию',disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[]})
+    workspaceRows.set('account-error',{id:'account-error',listIds:[],state:'error',counted:false,title:'Ошибка обмена',description:completionError||cloudListError||shopping.readError||semanticError||'Не удалось подтвердить синхронизацию профиля.',actions:[]})
   function visibleSyncItem(id:string) {
     const item=visibleItems.find(value=>value.id===id) ?? (showPendingElements ?
       syncView.inventory.find(work=>work.itemChange?.deletion&&work.itemChange.after.id===id)?.itemChange?.after ??
@@ -1117,7 +1117,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       setIntentReview(view?{operationId:rowId,view}:undefined)
       return
     }
-    if(actionId==='retry-account') { onRetryAccountSync?.(); return }
     if(actionId==='retry' && work && onRetryListSync && work.listIds[0]) { onRetryListSync(work.listIds[0],[work.kind],work.itemIds?.length===1?work.itemIds[0]:undefined); return }
     if(actionId==='keep-item'||actionId==='delete-item') {
       if(!accountId||!onResolveItemDeletion||!itemSyncOnline||cloudStatus!=='connected') throw new Error('Cloud unavailable')
@@ -1549,7 +1548,17 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       </div>
       <div className="header-copy"><h1>Надо купить</h1><p>Версия {version}</p></div>
     </header>
-    {accountId && syncEntry && <SyncWorkspace rows={syncRows} readiness={syncReadiness} entry={syncEntry} onClose={()=>{setSyncEntry(undefined);setIntentReview(undefined);setLateReview(undefined)}} onAction={workspaceAction}/>}
+    {accountId && syncEntry && <SyncWorkspace rows={syncRows} readiness={syncReadiness} entry={syncEntry}
+      accountRecovery={onRetryAccountSync && itemSyncOnline && (
+        profileSyncState === 'checking' || profileSyncState === 'unavailable' ||
+        !syncRows.some(row => row.actions?.some(action => action.label === 'Повторить синхронизацию'))
+      ) ? {
+        label: profileSyncState === 'checking' || profileSyncState === 'unavailable' ? 'Повторить проверку аккаунта' : 'Повторить синхронизацию',
+        status: profileSyncState === 'checking' ? 'Проверяем облачный аккаунт…' :
+          profileSyncState === 'unavailable' ? 'Временно не удалось подтвердить облачный аккаунт.' :
+          profileSyncState === 'syncing' ? 'Синхронизация…' : undefined,
+        run: onRetryAccountSync,
+      } : undefined} onClose={()=>{setSyncEntry(undefined);setIntentReview(undefined);setLateReview(undefined)}} onAction={workspaceAction}/>}
     {settingsOpen && <WorkspaceDialog
       className={settingsKeyboardFocus ? 'settings-panel keyboard-focus' : 'settings-panel'}
       label="Настройки приложения" onDismiss={() => setSettingsOpen(false)}

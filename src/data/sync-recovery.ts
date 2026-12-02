@@ -16,13 +16,35 @@ export function shouldRecoverSync(state: ResumeConditions): boolean {
   return elapsed < 0 || elapsed >= 30_000
 }
 
-/** One active recovery and at most one coalesced trailing request. */
-export function createSyncRecovery(run: (force: boolean, isCurrent: () => boolean) => Promise<void>) {
+const retryDelays = [5_000, 15_000, 30_000, 60_000]
+type RecoveryResult = 'retry' | 'paused' | void
+
+/** One active recovery, one coalesced request, and one foreground retry timer. */
+export function createSyncRecovery(
+  run: (force: boolean, isCurrent: () => boolean) => Promise<RecoveryResult>,
+  onRetryScheduled: (delayMs: number) => void = () => {},
+) {
   let disposed = false
   let running = false
   let queued: boolean | undefined
+  let paused: boolean | undefined
+  let failures = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let scheduledForce = false
+  function scheduleRetry(force: boolean) {
+    if (disposed) return
+    if (timer !== undefined) { scheduledForce ||= force; return }
+    scheduledForce = force
+    const delay = retryDelays[Math.min(failures++, retryDelays.length - 1)]
+    onRetryScheduled(delay)
+    timer = setTimeout(() => request(scheduledForce), delay)
+  }
   function request(force: boolean) {
     if (disposed) return
+    force = force || paused === true || (timer !== undefined && scheduledForce)
+    clearTimeout(timer)
+    timer = undefined
+    paused = undefined
     if (running) {
       queued = force || queued === true
       return
@@ -33,7 +55,22 @@ export function createSyncRecovery(run: (force: boolean, isCurrent: () => boolea
       try {
         while (!disposed && next !== undefined) {
           queued = undefined
-          try { await run(next, () => !disposed) } catch { /* caller owns the visible error state */ }
+          let result: RecoveryResult
+          try { result = await run(next, () => !disposed) } catch { result = 'retry' }
+          if (disposed) break
+          if (result === 'paused' && queued !== undefined) {
+            next = next || queued
+            continue
+          }
+          if (result === 'paused') {
+            paused = next || queued === true
+            break
+          }
+          if (result === 'retry') {
+            scheduleRetry(next || queued === true)
+            break
+          }
+          failures = 0
           next = queued
         }
       } finally {
@@ -43,7 +80,19 @@ export function createSyncRecovery(run: (force: boolean, isCurrent: () => boolea
   }
   return {
     request,
+    retry() { if (!running) scheduleRetry(false) },
     running: () => running,
-    dispose() { disposed = true; queued = undefined },
+    waiting: () => paused !== undefined || timer !== undefined,
+    suspend() {
+      if (timer !== undefined) paused = scheduledForce || paused === true
+      clearTimeout(timer)
+      timer = undefined
+    },
+    dispose() {
+      disposed = true
+      clearTimeout(timer)
+      queued = undefined
+      paused = undefined
+    },
   }
 }
