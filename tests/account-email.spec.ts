@@ -719,12 +719,22 @@ test('recovers archive identity failure through common retry and resume without 
   expect(calls.slice(start).some(call => call.path === '/rest/v1/e4_archive_completions')).toBe(true)
   await expect(load).toBeVisible()
   // Reproduce another temporary error within the healthy 30s interval;
-  // visibility alone must trigger the same recovery, without online/reload.
+  // The reconnect may arrive in the background. Only returning to the
+  // foreground may consume it and resume the same recovery.
   fail = true
   await load.click()
   await expect(page.getByRole('region', { name: 'Архив покупок' }).getByText('Аккаунт не подтверждён', { exact: true })).toBeVisible()
   fail = false
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'error')
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, 'visibilityState')
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
   await expect(page.getByRole('region', { name: 'Архив покупок' }).getByText('Аккаунт не подтверждён', { exact: true })).toHaveCount(0)
   await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'synced')
   await expect(load).toBeVisible()
@@ -1133,5 +1143,13 @@ test('SYNC-RECOVERY retries the saved session and sends its persisted queue afte
   await fixtureOnline(page,false)
   await fixtureOnline(page,true)
   await expect(page.getByText('Войдите в облачный аккаунт повторно.',{exact:true})).toBeVisible()
+  await expect(profile).not.toHaveAttribute('data-profile-mode','cloud')
+  await expect(page.getByText('Войдите для синхронизации',{exact:true})).toBeVisible()
+  await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toBeVisible()
+  const exchanges = attempts.length
+  if (!(await page.locator('#profile-menu').isVisible())) await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
   await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toHaveCount(0)
+  expect(attempts).toHaveLength(exchanges)
 })
