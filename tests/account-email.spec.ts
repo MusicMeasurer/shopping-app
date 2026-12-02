@@ -1178,3 +1178,39 @@ test('SYNC-RECOVERY keeps the chosen local profile when cloud verification finis
     await expect(profile).toHaveAttribute('data-profile-mode','local')
   } finally { release() }
 })
+
+test('SYNC-UI 5.2 shares the active archive read during recovery without extending profile sync', async ({page}) => {
+  await openItemSyncFixture(page)
+  const profile = page.locator('.profile-menu-trigger')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
+  const started = Date.now()
+  const counts = new Map<string, number>()
+  let reads = 0
+  let archiveFinished = 0
+  const gate = new Promise<void>(resolve => setTimeout(resolve, 1400))
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname
+    if (!path.includes(fixturePath)) return
+    const name = path.slice(fixturePath.length)
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+  })
+  await page.route(`**${fixturePath}/rest/v1/e4_archive_completions**`, async route => {
+    reads++
+    await gate
+    await route.fulfill({json:[]})
+    archiveFinished = Date.now() - started
+  })
+  await page.reload()
+  await expect.poll(() => reads).toBeGreaterThan(0)
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
+  const synced = Date.now() - started
+  const profileSettledBeforeArchive = archiveFinished === 0
+  await gate
+  await expect.poll(() => archiveFinished).toBeGreaterThan(0)
+  console.log('5.2 archive overlap', {synced, archiveFinished, reads, requests:Object.fromEntries(counts)})
+  if (process.env.BENCH_52_BASELINE !== '1') {
+    expect(reads).toBe(1)
+    expect(profileSettledBeforeArchive).toBe(true)
+  }
+})

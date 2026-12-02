@@ -659,6 +659,7 @@ if(process.env.SYNC_UI_FEATURES==='1'){
         await picker.getByRole('button',{name:'Яблоко',exact:true}).click()
         await picker.getByRole('button',{name:'Сохранить',exact:true}).click()
         await expect(picker).toHaveCount(0)
+        await expect(page.getByRole('button',{name:'Исходный список',exact:true}).locator('.list-symbol')).toHaveText('🍎')
         await page.getByLabel('Сортировка товаров').selectOption('quantity-desc')
         await expect(page.getByLabel('Сортировка товаров')).toHaveValue('quantity-desc')
         expect(sql(`SELECT symbol,sort_mode FROM public.shopping_lists WHERE id='${f.listId}';`)).toBe('🛒|recent')
