@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** [реструктуризация](archive/2026-W49/SYNC_RESTRUCTURE.md): без ручных конфликтов, client UTC LWW, terminal guard. Аудит → план.
+**SYNC-CORE:** [инвентаризация](archive/2026-W49/SYNC_RESTRUCTURE_INVENTORY.md): 100 TS/TSX, 73 SQL; далее сверка каталога и компактный план. Без ручных конфликтов.
 
 ## Открытые задачи и ограничения
 
