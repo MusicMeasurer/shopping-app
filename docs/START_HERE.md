@@ -34,7 +34,7 @@
 
 ## Рабочие документы
 
-- [Принципы](00_DEVELOPMENT_PRINCIPLES.md) · [Рабочие инструкции](04_WORK_INSTRUCTIONS.md) · [Инструкция 6 — журнал и архив](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала)
+- [Принципы 2.1](00_DEVELOPMENT_PRINCIPLES.md) · [Рабочие инструкции](04_WORK_INSTRUCTIONS.md) · [Инструкция 6 — журнал и архив](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала)
 - [Требования](01_REQUIREMENTS.md) · [Архитектура](02_ARCHITECTURE.md) · [Дорожная карта](03_ROADMAP.md) · [Физическая приёмка](08_IPHONE_ACCEPTANCE.md)
 - [Основной журнал](05_DEV_LOG.md) · [Оглавление недельного архива](archive/INDEX.md) · [Сохранённые ветки](BRANCH_ARCHIVE.md)
 
