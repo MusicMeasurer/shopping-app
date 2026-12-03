@@ -1203,6 +1203,16 @@ test('SYNC-UI 5.2 shares the active archive read during recovery without extendi
   await openItemSyncFixture(page)
   const sync = page.locator('.profile-menu-trigger [data-sync]')
   await expect(sync).toHaveAttribute('data-sync','synced')
+  // Settle the initial archive worker before measuring the next document.
+  // Opening the archive joins an existing read or starts a new one.
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === fixturePath + '/rest/v1/e4_archive_completions' && response.ok(), { timeout: REMOTE_UPDATE_TIMEOUT }),
+    page.getByRole('button', { name: /^Архив,/ }).click(),
+  ])
+  const initialArchive = page.getByRole('region', { name: 'Архив покупок' })
+  await expect(initialArchive.getByText('В облачном архиве пока нет покупок.', { exact: true })).toBeVisible({ timeout: REMOTE_UPDATE_TIMEOUT })
+  await expect(initialArchive.getByRole('button', { name: 'Показать завершённые покупки', exact: true })).toBeEnabled()
+  await expect(sync).toHaveAttribute('data-sync','synced')
   let reads = 0
   let archiveFinished = false
   let forcedPulls = 0
