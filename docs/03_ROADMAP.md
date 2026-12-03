@@ -425,3 +425,5 @@
 
 
 **03.12 · SC-1 начат по разрешению пользователя.** Отмена после отправки исключена. Кандидат b81ff36, кодовые изменения и адаптация тестов внесены, integration success (unit/build/WebKit/account-email), isolated PostgreSQL открыт. [Контрольная точка](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#0312--sc-1--контрольная-точка-реализации). SC-2 до приёмки SC-1 не начинать. Публикация и managed DDL отдельно.
+
+**03.12 · SC-1 принят, SC-2 реализован в кандидате 6c634ee/062.** Integration unit/build и статические проверки success; обязательные WebKit и isolated recovery 47110246345 открыты. [Контракт/критерии](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-candidate-20261203). SC-3 не начат; lab 061, GC disabled, публикация отдельно.

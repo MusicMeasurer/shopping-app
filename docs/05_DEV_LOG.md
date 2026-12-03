@@ -585,3 +585,6 @@
 <a name="2026-11-28--задача-1--реализация-открытого-списка-и-основной-ci-задача-2-начата-отдельно"></a>
 
 [Запись 315-h1](archive/2026-W48/TEST_RESULTS.md#log-315-h1)
+
+
+**03.12 · SC-1 принят:** b81ff36, integration/recovery success. **SC-2:** кандидат 6c634ee/062, код+целевой тест+CI; unit/build/static и disposable lab success, recovery 47110246345 и WebKit ещё выполняются. [Контракт и критерии](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-candidate-20261203). Managed DDL/GC/публикация без изменений; SC-3 не начат.
