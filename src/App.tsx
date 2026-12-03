@@ -1011,7 +1011,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const editable = (storage.scOrdinary || allowPendingEdit) && (state === 'waiting' || state === 'running' || storage.scOrdinary&&state==='error') &&
       syncView.work.some(row => row.itemIds?.includes(item.id) && row.itemChange?.editable)
     return (state !== undefined && state !== 'success' && !editable) ||
-      (accountId !== null && !!cloudBoundLists[item.listId] && !syncView.ready)
+      (accountId !== null && !!cloudBoundLists[item.listId] && !syncView.ready && !(storage.scOrdinary&&editable))
   }
   function openItemSync(itemId: string) { setSyncEntry({listId:active,itemId}) }
   const formatSyncItem = (item: typeof shopping.items[number]) =>
@@ -1502,7 +1502,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         if (savingSymbol && !remoteId) throw new Error('Локальная копия списка ещё не готова.')
         if (name !== renameList.name && !await changeList('rename', renameList.id, name)) return
         if (savingSymbol) {
-          if (cloudListSymbolsEnabled()) {
+          if (cloudListSymbolsEnabled() || storage.scOrdinary) {
             if (!await changeList('symbol', renameList.id, editListSymbol))
               throw new Error('Пиктограмма не сохранена. Проверьте подключение и повторите.')
           } else await storage.setAccountListSymbol(accountId, renameList.id, remoteId, editListSymbol)

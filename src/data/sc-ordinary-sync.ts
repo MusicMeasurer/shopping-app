@@ -48,8 +48,7 @@ export function flushScOrdinary(storage:Storage,client:Pick<SupabaseClient,'rpc'
             await storage.failScClaims(accountId,[claim],false,isActive)
             failed.add(result.operationId);failure??=Object.assign(new Error('SC operation failed'),{code:result.code})
           }else{
-            await storage.commitScReceipt(accountId,claim,result,requiresLive(claim,result)?live:undefined,isActive)
-            onReconciled()
+            if(await storage.commitScReceipt(accountId,claim,result,requiresLive(claim,result)?live:undefined,isActive))onReconciled()
           }
           pending.delete(result.operationId)
         }

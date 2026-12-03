@@ -36,7 +36,7 @@ import { inspectCloudCompletion } from './data/cloud-completion-preflight'
 import { createCloudCompletionCoordinator } from './data/cloud-completion-coordinator'
 import type { CompletionMode } from './data/cloud-completion-rpc'
 import { bindVerifiedOwnedList } from './data/verified-list-binding'
-import { createAccountSync } from './data/account-sync'
+import { createAccountSync, serializeAccountItemFlush } from './data/account-sync'
 import { ListIntentPreparationBlocked, type CloudCompletionRequest, type Storage } from './data/storage'
 import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
@@ -329,7 +329,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           if (selected) await storage.recordAccountSyncContext(currentAccount, selected)
         } catch { /* optional context capture; existing data synchronization remains authoritative */ }
       }
-      const feed = await pullAccountFeed(client, storage, currentAccount, () => !cancelled)
+      const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullAccountFeed(client,storage,currentAccount,()=>!cancelled)):pullAccountFeed(client, storage, currentAccount, () => !cancelled))
+      if(storage.scOrdinary&&!feed)throw new ScUpdateRequired()
       if (cancelled) return
       const rows = feed ? await storage.readAccountFeedLists(currentAccount)
         : await fetchCloudListMetadata(client, currentAccount)
@@ -389,11 +390,15 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const automaticFlushRunning = useRef(new Map<string, Promise<'done' | 'retry' | 'error' | 'cancelled'>>())
   const flushRequested = useRef(new Set<string>())
   async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string){
-    if(!stillActive()||await verifiedAccountId(connection)!==accountId||!stillActive())return
+    if(!stillActive())return false
+    if(await verifiedAccountId(connection)!==accountId)throw new Error('Account changed')
+    if(!stillActive())return false
+    let reconciled=false
     try{
-      await flushScOrdinary(storage,connection,accountId,stillActive,()=>setWorkspaceRevision(v=>v+1),onlyListId,onlyItemId)
+      await flushScOrdinary(storage,connection,accountId,stillActive,()=>{reconciled=true},onlyListId,onlyItemId)
+      return reconciled
     }finally{
-      if(stillActive()){
+      if(stillActive()&&reconciled){
         const [mappings,rows]=await Promise.all([storage.readAccountListMappings(accountId),storage.readAccountFeedLists(accountId)])
         if(stillActive()){
           setCloudBindings(Object.fromEntries(mappings.map(r=>[r.localListId,r.remoteListId])))
@@ -426,12 +431,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       try {
         if (activeAccount.current !== accountId) return
         if(storage.scOrdinary){
-          await flushScWorkspace(accountId,client,()=>activeAccount.current===accountId)
+          const changed=await flushScWorkspace(accountId,client,()=>activeAccount.current===accountId)
           if(activeAccount.current===accountId){
             pushOutcome='ok'
             setSyncError('')
             setPushState({account:accountId,status:'done'})
-            setCloudMappingRevision(v=>v+1)
+            if(changed)setCloudMappingRevision(v=>v+1)
           }
           return
         }
@@ -617,8 +622,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         const stillActive = () => !disposed && activeAccount.current === accountId
         stage = 'account-feed'
         const beforeFeed=await storage.readAccountFeedPosition(accountId)
-        if (beforeFeed !== undefined) {
-          await pullAccountFeed(client, storage, accountId, stillActive, () => requests++)
+        if (beforeFeed !== undefined || storage.scOrdinary) {
+          const pulled=await (storage.scOrdinary?serializeAccountItemFlush(storage,accountId,()=>pullAccountFeed(client,storage,accountId,stillActive,()=>requests++)):pullAccountFeed(client, storage, accountId, stillActive, () => requests++))
+          if(storage.scOrdinary&&!pulled)throw new ScUpdateRequired()
           if (!stillActive()) return
           const [rows, mappings] = await Promise.all([
             storage.readAccountFeedLists(accountId), storage.readAccountListMappings(accountId),
@@ -2161,7 +2167,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     try {
       if (!stillActive() || await verifiedAccountId(client) !== account || !stillActive()) return
       if(storage.scOrdinary){
-        if(kinds.includes('lists')||kinds.includes('items'))await flushScWorkspace(account,client,stillActive,listId,itemId)
+        if(kinds.includes('lists')||kinds.includes('items')){
+          if(await flushScWorkspace(account,client,stillActive,listId,itemId))setCloudMappingRevision(v=>v+1)
+        }
         if(stillActive()&&kinds.includes('feed'))await requestCloudRefresh.current?.()
         return
       }
@@ -2188,9 +2196,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         if (stillActive() && lastCloudCheck.current?.accountId === account && lastCloudCheck.current.at >= started)
           storage.listSyncLedger.clearFeedErrors(account, listId)
       }
-    } catch {
+    } catch (cause) {
       // Operation-level error remains in the ledger and durable queue.
-      if (stillActive()) setSyncError('Не удалось отправить изменения. Повторите синхронизацию.')
+      if (stillActive()) setSyncError(cause instanceof ScUpdateRequired?cause.message:'Не удалось отправить изменения. Повторите синхронизацию.')
     } finally {
       cardRetries.current.delete(key)
       if (stillActive()) { storage.listSyncLedger.changed(); setWorkspaceRevision(value => value + 1) }
@@ -2263,7 +2271,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         }}:undefined}
       onRetryAccountSync={workspaceAccount && readyAccount === workspaceAccount ? retrySync : undefined}
       onRetryListSync={currentAccount && readyAccount === currentAccount ? (id, kinds, itemId) => void retryListSync(id, kinds, itemId) : undefined}
-      onResolveItemName={client && currentAccount && readyAccount === currentAccount && syncOnline ? async decision => {
+      onResolveItemName={!storage.scOrdinary && client && currentAccount && readyAccount === currentAccount && syncOnline ? async decision => {
         const listId = decision.change.listId
         const remoteListId = cloudBindings[listId]
         if (!remoteListId || activeAccount.current !== currentAccount || await verifiedAccountId(client) !== currentAccount)
@@ -2278,7 +2286,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           setWorkspaceRevision(value => value + 1)
         }
       } : undefined}
-      onResolveItemDeletion={client && currentAccount && readyAccount === currentAccount ? async (conflict, keepItem) => {
+      onResolveItemDeletion={!storage.scOrdinary && client && currentAccount && readyAccount === currentAccount ? async (conflict, keepItem) => {
         if (activeAccount.current !== currentAccount || await verifiedAccountId(client) !== currentAccount) throw new Error('Account changed')
         try {
           await createAccountSync(storage, client, {

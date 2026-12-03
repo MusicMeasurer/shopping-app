@@ -67,6 +67,30 @@ describe('SC-3 ordinary outbox',()=>{
       expect(await f.db.readAccountItems(f.account)).toMatchObject([f.base])
     }finally{await f.db.close()}
   })
+  it('keeps independent work moving after an operation error, and restores active rows for stale deletes',async()=>{
+    const f=await setup()
+    try{
+      const other={...f.base,id:uuid(),name:'Хлеб'}
+      await f.db.saveScItemChanges(f.account,[f.base,other])
+      const rpc=vi.fn(async(_method:string,args:Record<string,unknown>)=>{
+        const cmds=args.p_operations as ScCommand[]
+        return {data:{status:'ok',results:cmds.map(cmd=>cmd.item_id===f.item?
+          {operation_id:cmd.operation_id,outcome:'error',code:'XX000'}:
+          receipt(cmd,{...row(f),id:other.id,name:other.name}))},error:null}
+      })
+      await expect(flushScOrdinary(f.db,{rpc} as never,f.account,()=>true)).rejects.toThrow('SC operation failed')
+      expect(await f.db.readScQueue(f.account)).toHaveLength(1)
+      expect((await f.db.readScQueue(f.account))[0].state.wire.item_id).toBe(f.item)
+      await f.db.saveScItemChanges(f.account,[other],false,true)
+      const noop=vi.fn(async(_method:string,args:Record<string,unknown>)=>{
+        const [cmd]=args.p_operations as ScCommand[]
+        return {data:{status:'ok',results:[receipt(cmd,{...row(f,2,true,4),id:other.id,name:other.name},'noop','not_newer')]},error:null}
+      })
+      await flushScOrdinary(f.db,{rpc:noop} as never,f.account,()=>true,()=>{},f.list,other.id)
+      expect((await f.db.readAccountItems(f.account)).find(i=>i.id===other.id)).toMatchObject({purchased:true,quantity:4})
+      expect(await f.db.readScQueue(f.account)).toHaveLength(1)
+    }finally{await f.db.close()}
+  })
   it('cancels only unsent operations and preserves account boundaries',async()=>{
     const f=await setup()
     try{

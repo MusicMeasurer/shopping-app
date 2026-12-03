@@ -3388,7 +3388,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const drafts=await tx.objectStore('accountDraftLists').index('byAccount').getAll(accountId)
         const mapping=mappings.find(m=>m.localListId===listId),draft=drafts.find(d=>d.id===listId)
         const queue=tx.objectStore('accountOperations'),pending=await queue.index('byAccount').getAll(accountId)
-        scWork(drafts,mappings,pending)
+        if(scWork(drafts,mappings,pending).some(w=>w.state.rejected))throw new ScUpdateRequired()
         if((!mapping?.metadata&&!draft)||mapping?.scTerminal||draft?.sc?.rejected)throw new ItemSaveError('Список недоступен.')
         const remoteListId=mapping?.remoteListId??listId
         if(mappings.some(m=>mergeTouches(m.pendingMerge,listId))||
@@ -3536,7 +3536,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           const next:ScopedListMapping={...rest,pendingMetadata:rest.pendingMetadata?.filter(p=>p.operationId!==wire.operation_id),
             cloudRevision:Math.max(base.cloudRevision??0,receipt.revision??0,metadata?.revision??0),
             ...(terminal?{metadata:undefined,scTerminal:true as const}:metadata?{metadata:{name:metadata.name,kind:metadata.kind,
-              position:metadata.position,symbol:metadata.symbol,updatedAt:metadata.updatedAt,sortMode:metadata.sortMode,sortRevision:metadata.sortRevision}}:{})}
+              position:metadata.position,symbol:metadata.symbol,updatedAt:metadata.updatedAt,...mergeListSort(base.metadata,metadata)}}:{})}
           await maps.put(next)
           if(draft){
             for(const row of await queue.index('byAccount').getAll(accountId)){
@@ -3606,6 +3606,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             version:Math.max(known?.version??0,remote?.version??0,receipt.revision??0),...(terminal?{scTerminal:true as const}:{})})
           const {origin:_origin,originSteps:_steps,...rest}=oldMap
           await maps.put(rest)
+          if(wire.kind==='item.delete'){
+            const states=tx.objectStore('accountSyncEvents')
+            await states.put(rememberOwnOperation(await states.get(accountId)??newSemanticState(accountId),wire.operation_id))
+          }
           consumed=c=>c.entity==='item'&&c.listId===receipt.listId&&c.itemId===canonicalId
         }
         if(currentFeed)await feed.put({...currentFeed,deferred:deferred.filter(c=>!consumed(c))})
@@ -3894,7 +3898,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           const other=(await queue.index('byAccount').getAll(accountId)).some(r=>r.key!==key&&r.sc?.wire.item_id===itemId&&r.sc.sequence>row.sc!.sequence)
           const items=tx.objectStore('accountItems'),current=(await items.get(itemKey))?.item
           const mapping=await tx.objectStore('accountListMappings').get(accountKey(accountId,op.localListId))
-          if(other||mapping?.scTerminal||await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,op.remoteListId))||
+          if(other||mapping?.scTerminal||(await tx.objectStore('accountItemVersions').get(itemKey))?.scTerminal||await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,op.remoteListId))||
             (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(r=>r.intent.remoteListId===op.remoteListId)||
             (op.kind==='cloud-delete'?!!current:!current||!sameItemSnapshot(current,op.item))){await done;return 'changed'}
           if(op.kind==='cloud-add')await items.delete(itemKey)
