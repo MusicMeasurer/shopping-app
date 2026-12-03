@@ -257,6 +257,10 @@ jobs:
         run: |
           psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/061_e4_list_intent_recheck.sql
           psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_e4_list_intent_recheck.sql
+      - name: Rehearse 062 unified ordinary synchronization on isolated 061
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/062_sc_ordinary_changes.sql
+          python tests/recovery/test_sc_ordinary_changes.py
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
