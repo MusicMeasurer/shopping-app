@@ -473,3 +473,5 @@ IndexedDB v20 сохраняет текущие stores и данные, доба
 ## 04.12 · SC-3 candidate
 
 Единый logical outbox: `sc-ordinary-contract.ts`, `sc-ordinary-sync.ts`, транзакции storage; физические stores accountOperations/accountDraftLists/pendingMetadata сохраняются. VITE_SC_ORDINARY_SYNC off по умолчанию, IDB26 только в candidate on; без reset и downgrade. UTC patches, immutable claimed wire, canonical rebinding только unclaimed зависимостей, receipt+projection atomic, terminal/rollback/no-op без ручной сверки. Serialize incoming feed и ordinary sender per account/workspace. SC-4/5/6/7 остаются отдельными этапами; новый режим пока не для публикации. [Кандидат/проверки](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-candidate-20261204).
+
+**SC-3 принят в изолированном объёме:** exact e33211d, integration 3/3 и recovery step 70/71 success. [Итог и границы](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-accepted-20261204). Далее SC-4.

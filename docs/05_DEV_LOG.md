@@ -587,4 +587,4 @@
 [Запись 315-h1](archive/2026-W48/TEST_RESULTS.md#log-315-h1)
 
 
-**04.12 · SC-1/2 приняты; SC-3 кандидат:** e33211d. Первый isolated 47185999192 step 71 и integration 47185999283 success; повтор exact 47187269021/47187269050 открыт. [Детали](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-candidate-20261204). [До SC-3](archive/2026-W49/DOCS_BEFORE_SC3_20261204/05_DEV_LOG.md), blob 4d4e220c8cfecad5c40e096d8e6756bbb213090b. Lab/GC/публикация без изменений.
+**04.12 · SC-1–3 приняты:** e33211d; exact integration 47187269050 3/3, recovery 47187269021 step 70/71 success. [Итог](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-accepted-20261204). [Журнал до приёмки](archive/2026-W49/DOCS_BEFORE_SC3_ACCEPTANCE_20261204/05_DEV_LOG.md), blob eb2f3ba65a2b05364db079b3ffb967cd4c1cca99. Lab/GC/публикация без изменений; далее SC-4.
