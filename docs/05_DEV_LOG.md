@@ -587,5 +587,4 @@
 [Запись 315-h1](archive/2026-W48/TEST_RESULTS.md#log-315-h1)
 
 
-**04.12 · SC-1–3 приняты:** [e33211d, доказательства](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-accepted-20261204).
-**SC-4:** [SC-4 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-accepted-20261204) 95d0854; exact integration 3/3, recovery 72/73 success. Далее SC-5. Lab 061. [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC4_CHECKPOINT_20261204/05_DEV_LOG.md), ref 9f525566, blob 4c977671d136910a2531afcf17c135fd3afead25.
+**04.12 · [SC-1–4 приняты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-accepted-20261204).** [Монетизация](01_REQUIREMENTS.md#monetization-model-20261204): три уровня. [Тест архива](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#archive-retry-flake-20261204) перед SC-5. [Сохранённый журнал](archive/2026-W49/DOCS_BEFORE_ARCHIVE_TEST_FIX_20261204/05_DEV_LOG.md), ref 1aa01fa, blob 6b03664bca07f9519eff1dc1fb2410516f662aa2.
