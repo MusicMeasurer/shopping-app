@@ -1,5 +1,4 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { ListIntentReceipt } from './list-intent-origin'
 
 /** Immutable purchased-item snapshots; never infer a purchase from an active checkbox. */
 export interface CloudArchiveCompletion {
@@ -89,9 +88,15 @@ const archiveQty=(v:unknown):number|null=>{
   const n=Number(v);if(!Number.isFinite(n)||n<=0)throw invalidArchive();return n
 }
 const archiveUnit=(v:unknown):string|null=>{if(v===null)return null;if(typeof v!=='string'||v.length>32)throw invalidArchive();return v}
-const archivedResults=(receipt:ListIntentReceipt)=>receipt.state==='unknown'?[]:receipt.objects.filter(r=>r.outcome==='archived')
+export interface ArchiveReceiptExpectation {
+  state:string
+  objects?:readonly Readonly<Record<string,unknown>>[]
+  /** SC receipts certify the complete archive for one immutable operation. */
+  exactOperationId?:string
+}
+const archivedResults=(receipt:ArchiveReceiptExpectation)=>receipt.state==='unknown'?[]:(receipt.objects??[]).filter(r=>r.outcome==='archived')
 
-export function verifyReceiptArchives(receipt:ListIntentReceipt,ownerId:string,proof:readonly ReceiptArchiveProof[]):CloudArchiveCompletion[]{
+export function verifyReceiptArchives(receipt:ArchiveReceiptExpectation,ownerId:string,proof:readonly ReceiptArchiveProof[]):CloudArchiveCompletion[]{
   const results=archivedResults(receipt), ids=new Set(results.map(r=>archiveId(r.archive_id)))
   if(proof.length!==ids.size||new Set(proof.map(p=>p.snapshot.id)).size!==proof.length)throw invalidArchive()
   const snapshots=proof.map(p=>{
@@ -99,6 +104,7 @@ export function verifyReceiptArchives(receipt:ListIntentReceipt,ownerId:string,p
     if(p.ownerId!==ownerId||!ids.has(archiveId(row.id))||row.pending||!row.operationId||
       !Number.isFinite(Date.parse(row.completedAt)))throw invalidArchive()
     archiveId(row.operationId);archiveId(row.sourceListId);archiveName(row.sourceListName)
+    if(receipt.exactOperationId&&(row.operationId!==receipt.exactOperationId||row.items.length!==results.filter(r=>r.archive_id===row.id).length))throw invalidArchive()
     if(row.items.length!==p.sources.length||new Set(row.items.map(i=>i.ordinal)).size!==row.items.length||
       new Set(p.sources.map(i=>i.ordinal)).size!==p.sources.length)throw invalidArchive()
     for(const i of row.items){ordinalOf(i.ordinal);archiveName(i.name);archiveQty(i.quantity);archiveUnit(i.unit)}
@@ -119,7 +125,7 @@ export function verifyReceiptArchives(receipt:ListIntentReceipt,ownerId:string,p
   return snapshots
 }
 
-export async function fetchReceiptArchives(client:Pick<SupabaseClient,'from'>,receipt:ListIntentReceipt,
+export async function fetchReceiptArchives(client:Pick<SupabaseClient,'from'>,receipt:ArchiveReceiptExpectation,
   ownerId:string,isActive:()=>boolean):Promise<ReceiptArchiveProof[]>{
   const ids=[...new Set(archivedResults(receipt).map(r=>archiveId(r.archive_id)))].sort()
   if(!ids.length)return []

@@ -399,11 +399,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       return reconciled
     }finally{
       if(stillActive()&&reconciled){
-        const [mappings,rows]=await Promise.all([storage.readAccountListMappings(accountId),storage.readAccountFeedLists(accountId)])
+        const [mappings,rows,archive]=await Promise.all([storage.readAccountListMappings(accountId),storage.readAccountFeedLists(accountId),storage.readAccountArchive(accountId)])
         if(stillActive()){
           setCloudBindings(Object.fromEntries(mappings.map(r=>[r.localListId,r.remoteListId])))
           setCloudMetadata(rows)
           setCloudLists(rows.map(r=>({id:r.id,name:r.name})))
+          if(archive)setLoadedArchive({accountId,snapshots:archive})
           setWorkspaceRevision(v=>v+1)
           setSyncQueueRevision(v=>v+1)
         }
@@ -1763,7 +1764,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     }
     setCompletionError('')
     try {
-      if(listIntentCandidateEnabled){
+      if(storage.scOrdinary){
+        if(!candidateItems||await verifiedAccountId(client)!==accountId||activeAccount.current!==accountId)throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
+        await storage.queueScComposition({...request,localKind:row.kind},false,candidateItems)
+      }else if(listIntentCandidateEnabled){
         const stillActive=()=>activeAccount.current===accountId&&navigator.onLine
         if(!candidateItems||await verifiedAccountId(client)!==accountId||!stillActive())
           throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
@@ -1771,7 +1775,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       }else await storage.queueAccountCompletion(request)
       storage.listSyncLedger.changed()
       if (activeAccount.current !== accountId) return
-      if(!listIntentCandidateEnabled)setListOperation({ ...request, phase: 'queued' })
+      if(!listIntentCandidateEnabled&&!storage.scOrdinary)setListOperation({ ...request, phase: 'queued' })
       void processListOperations(accountId)
     } catch (error) {
       if (activeAccount.current === accountId) setCompletionError(error instanceof Error && error.message.startsWith('Список изменился.')
@@ -2340,7 +2344,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         {cloudArchiveError ? <p role="alert">{cloudArchiveError}</p>
           : cloudArchives === null && <p>Сохранённый архив недоступен. Подключитесь к интернету, чтобы загрузить его.</p>}
       </PurchaseHistory> : undefined}
-      accountCloudLists={currentAccount ? (cloudMetadata ?? []).map(row => ({ ...row, id: Object.keys(cloudBindings).find(localId => cloudBindings[localId] === row.id) ?? row.id })) : offlineLists?.accountId === offlineAccount ? (offlineLists?.lists ?? []) : []} listOperations={activeOperations} completionNotice={completionNotice?.accountId === workspaceAccount ? completionNotice : undefined} completionError={completionError} onCompleteCloudList={currentAccount && !storage.scOrdinary ? (listId,mode,confirmedMarked,confirmedItemIds,candidateItems)=>{void completeCloudList(listId,mode,confirmedMarked,confirmedItemIds,candidateItems)} : undefined}
+      accountCloudLists={currentAccount ? (cloudMetadata ?? []).map(row => ({ ...row, id: Object.keys(cloudBindings).find(localId => cloudBindings[localId] === row.id) ?? row.id })) : offlineLists?.accountId === offlineAccount ? (offlineLists?.lists ?? []) : []} listOperations={activeOperations} completionNotice={completionNotice?.accountId === workspaceAccount ? completionNotice : undefined} completionError={completionError} onCompleteCloudList={currentAccount ? (listId,mode,confirmedMarked,confirmedItemIds,candidateItems)=>{void completeCloudList(listId,mode,confirmedMarked,confirmedItemIds,candidateItems)} : undefined}
       accountMenu={client ? {
         open: accountDialogOpen,
         setOpen: open => { setAccountDialogOpen(open); setError(''); if (!open) setPassword('') },

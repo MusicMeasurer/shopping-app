@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { fetchReceiptArchives, verifyReceiptArchives } from './cloud-archive'
 import type { Storage } from './storage'
 import { serializeAccountItemFlush } from './account-sync'
 import { parseAccountFeedSnapshot, type AccountFeedChange } from './account-feed'
@@ -7,7 +8,7 @@ import { parseScBatch, ScUpdateRequired, type ScClaim, type ScReceipt } from './
 /** One ordinary sender for list creation, metadata and purchases. The
  * IndexedDB claim freezes the exact command before transport. No legacy
  * reconciliation or cancellation RPC is used in this mode. */
-export function flushScOrdinary(storage:Storage,client:Pick<SupabaseClient,'rpc'>,accountId:string,
+export function flushScOrdinary(storage:Storage,client:Pick<SupabaseClient,'rpc'>&Partial<Pick<SupabaseClient,'from'>>,accountId:string,
   isActive:()=>boolean,onReconciled:()=>void=()=>{},onlyListId?:string,onlyItemId?:string){
   return serializeAccountItemFlush(storage,accountId,async()=>{
     const failed=new Set<string>()
@@ -33,7 +34,7 @@ export function flushScOrdinary(storage:Storage,client:Pick<SupabaseClient,'rpc'
         // since its frozen receipt. Read the current account snapshot only
         // in that exceptional case; no full snapshot per normal batch.
         const requiresLive=(claim:ScClaim,result:ScReceipt)=>claim.replay||
-          result.listId!==claim.state.wire.list_id||result.itemId!==claim.state.wire.item_id
+          !!result.composition||result.listId!==claim.state.wire.list_id||result.itemId!==claim.state.wire.item_id
         let live:AccountFeedChange[]|undefined
         if(batch.results.some((r,i)=>r.outcome!=='error'&&requiresLive(claims[i],r))){
           const response=await client.rpc('snapshot_e4_account_changes',{p_account:accountId})
@@ -48,7 +49,16 @@ export function flushScOrdinary(storage:Storage,client:Pick<SupabaseClient,'rpc'
             await storage.failScClaims(accountId,[claim],false,isActive)
             failed.add(result.operationId);failure??=Object.assign(new Error('SC operation failed'),{code:result.code})
           }else{
-            if(await storage.commitScReceipt(accountId,claim,result,requiresLive(claim,result)?live:undefined,isActive))onReconciled()
+            let archive
+            if(result.composition){
+              const expected=result.composition.archive
+              if(expected.objects?.length){
+                if(!client.from)throw new Error('Archive proof transport unavailable')
+                const proof=await fetchReceiptArchives({from:client.from.bind(client)},expected,accountId,isActive)
+                archive=verifyReceiptArchives(expected,accountId,proof)
+              }else archive=[]
+            }
+            if(await storage.commitScReceipt(accountId,claim,result,requiresLive(claim,result)?live:undefined,isActive,archive))onReconciled()
           }
           pending.delete(result.operationId)
         }

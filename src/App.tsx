@@ -635,12 +635,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   async function queueLocalCompletion(id: ListId, mode: CompletionMode, confirmedItemIds?: readonly string[], confirmedMarked?: boolean) {
     const row = visibleLists.find(list => list.id === id)
     if (!accountId || !row || creatingList) return
-    if(storage.scOrdinary){setListError('Завершение списков подключается на следующем этапе.');return}
     setCreatingList(true)
     try {
       const request={accountId,localListId:id,remoteListId:cloudBoundLists[id]??id,name:row.name,
         operationId:crypto.randomUUID(),createdAt:Date.now(),mode,confirmedItemIds,confirmedMarked}
-      if(listIntentCandidateEnabled)await enqueueCandidateCompletion(storage,{...request,localKind:row.kind},true,itemsForList(visibleItems,id))
+      if(storage.scOrdinary)await storage.queueScComposition({...request,localKind:row.kind},true,itemsForList(visibleItems,id))
+      else if(listIntentCandidateEnabled)await enqueueCandidateCompletion(storage,{...request,localKind:row.kind},true,itemsForList(visibleItems,id))
       else await storage.queueAccountCompletion(request,true)
       setListError(null)
       refreshDrafts()
@@ -1287,7 +1287,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       (!!cloudBoundLists[id] && (localCopy || !!onCompleteCloudList)))
   }
   function canDelete(id: ListId) {
-    return canComplete(id) && (accountId === null || localCopy || (!!cloudBoundLists[id] && !!onCompleteCloudList))
+    return canComplete(id) && (accountId === null || localCopy || storage.scOrdinary&&isDraft(id) || (!!cloudBoundLists[id] && !!onCompleteCloudList))
   }
   async function moveCard(id: ListId, direction: -1 | 1, previousLeft: number) {
     const index = visibleLists.findIndex(row => row.id === id)
@@ -1851,7 +1851,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
               <button type="button" className="danger" disabled={shopping.loading || shopping.busy} onClick={() => {
                 setDeleteListId(null)
                 if (accountId === null) void deleteLocalList(true, deleteListId)
-                else if (localCopy) void queueLocalCompletion(deleteListId, 'delete_list', undefined, hasMarkedItems)
+                else if (localCopy || storage.scOrdinary&&isDraft(deleteListId)) void queueLocalCompletion(deleteListId, 'delete_list', undefined, hasMarkedItems)
                 else onCompleteCloudList?.(deleteListId,'delete_list',hasMarkedItems,undefined,itemsForList(visibleItems,deleteListId))
               }}>Удалить</button>
             </div>

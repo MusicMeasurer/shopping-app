@@ -64,6 +64,7 @@ export interface CloudCompletionIntent {
   itemIds: string[]; createdAt: number
 }
 export interface CloudCompletionRequest {
+  sc?:ScStored
   operationId: string
   accountId: string
   localListId: string
@@ -734,15 +735,16 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     return true
   }
 
-  function scWork(drafts:ScopedDraftList[],mappings:ScopedListMapping[],operations:ScopedOperation[]):ScWork[]{
+  function scWork(drafts:ScopedDraftList[],mappings:ScopedListMapping[],operations:ScopedOperation[],requests:ScopedCompletionRequest[]=[],legacyCompletions:ScopedCompletionIntent[]=[]):ScWork[]{
     // Never infer a new wire command from a prior protocol's queue.
-    if(drafts.some(row=>!row.sc)||operations.some(row=>!row.sc)||
+    if(legacyCompletions.length||requests.some(row=>!row.sc)||drafts.some(row=>!row.sc)||operations.some(row=>!row.sc)||
       mappings.some(row=>row.pendingSort?.length||row.pendingMerge||row.pendingMetadata?.some(op=>!op.sc)))
       throw new ScUpdateRequired()
     return [
       ...drafts.map(row=>({source:'draft' as const,localListId:row.id,state:row.sc!})),
       ...mappings.flatMap(row=>(row.pendingMetadata??[]).map(op=>({source:'metadata' as const,localListId:row.localListId,state:op.sc!}))),
       ...operations.map(row=>({source:'item' as const,localListId:(row.operation as CloudPendingOperation).localListId,state:row.sc!})),
+      ...requests.map(row=>({source:'composition' as const,localListId:row.localListId,state:row.sc!})),
     ]
   }
   function sameScWire(current:ScStored|undefined,claim:ScWork){
@@ -853,7 +855,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       }
       const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
       for (const row of requests) {
-        add(row.operationId, [row.localListId], 'lists', !!row.reviewOnly, undefined, undefined, completionAction(row.mode))
+        add(row.operationId, [row.localListId], 'lists', !!row.reviewOnly||!!row.sc?.error||!!row.sc?.rejected, undefined, undefined, completionAction(row.mode))
         const work = rows.get(row.operationId)
         if (work) {
           work.completionItems = (JSON.parse(row.items) as CompletionItems)
@@ -862,7 +864,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
               ((row.mode==='marked_only'||row.mode==='archive_purchased')&&purchased) }))
           projectListIntent(work,{accountId,operationId:row.operationId,localListId:row.localListId,
             remoteListId:row.remoteListId,kind:'completion'},row.v2,!!row.reviewOnly)
-          work.canCancelList = !work.listIntent && !completions.some(({intent})=>intent.operationId===row.operationId)
+          work.canCancelList = !row.sc?.claimed && !row.sc?.rejected && !work.listIntent && !completions.some(({intent})=>intent.operationId===row.operationId)
         }
       }
       for (const { intent } of completions) {
@@ -2384,7 +2386,58 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         !intents.some(row => row.intent.operationId === request.operationId))
       return { operations, unsent, snapshots: archive || pending.length || transfers.length ? snapshots : null }
     },
+    /** A composition uses the same durable command format and sender. The
+     * request store is only its local projection, not a second protocol. */
+    async queueScComposition(request:CloudCompletionRequest,local=false,confirmed?:readonly Item[]):Promise<void>{
+      if(!scMode||request.sc||request.v2||request.reviewOnly)throw new ScUpdateRequired()
+      const {accountId,localListId,remoteListId,operationId,mode,createdAt}=request
+      const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountCompletions','accountDraftLists',
+        'accountListMappings','accountItems','accountOperations','localProfileRegistry'],'readwrite')
+      const done=tx.done;void done.catch(()=>{})
+      try{
+        if(await tx.objectStore('accountDeletions').get(accountId))throw new Error('Account data was deleted')
+        const requests=tx.objectStore('accountCompletionRequests'),draftStore=tx.objectStore('accountDraftLists'),
+          queue=tx.objectStore('accountOperations'),items=tx.objectStore('accountItems')
+        const [ds,ms,ops,rs,legacy]=await Promise.all([draftStore.index('byAccount').getAll(accountId),
+          tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId),
+          requests.index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
+        if(scWork(ds,ms,ops,rs,legacy).some(w=>w.state.rejected))throw new ScUpdateRequired()
+        if(rs.some(r=>r.localListId===localListId))throw new Error('Завершение списка ожидает синхронизации.')
+        const map=ms.find(m=>m.localListId===localListId),draft=ds.find(d=>d.id===localListId)
+        const meta=map?projectListMetadata(ms).get(localListId):draft
+        if(!meta||map?.scTerminal||(map?map.remoteListId!==remoteListId:!draft||remoteListId!==localListId)||
+          meta.name!==request.name||request.localKind!==undefined&&meta.kind!==request.localKind)throw new Error('Список изменился. Подтвердите действие заново.')
+        const rows=(await items.index('byAccount').getAll(accountId)).filter(r=>r.item.listId===localListId)
+        const current=rows.map(r=>r.item)
+        if(confirmed&&completionItemSnapshot(current)!==completionItemSnapshot([...confirmed]))throw new Error('Список изменился. Подтвердите действие заново.')
+        if(mode!=='delete_list'&&!current.length)throw new Error('Список пуст.')
+        if(mode==='delete_list'&&current.some(i=>i.purchased)!==request.confirmedMarked)throw new Error('Список изменился. Подтвердите удаление заново.')
+        if(mode==='archive_purchased')checkConfirmedPurchases(current,request.confirmedItemIds)
+        if(mode==='delete_list'&&draft&&!map){
+          // An unsent draft is not a cloud identity; never delete an adopted
+          // same-name cloud list merely to discard a local draft.
+          const children=ops.filter(r=>r.sc?.wire.list_id===localListId)
+          if(draft.sc?.claimed||children.some(r=>r.sc?.claimed))throw new Error('Дождитесь подтверждения создания списка.')
+          for(const row of children)await queue.delete(row.key)
+          for(const row of rows)await items.delete(row.key)
+          await draftStore.delete(draft.key)
+        }else{
+          const members=current.filter(i=>mode!=='archive_purchased'||i.purchased)
+          const ids=members.map(i=>i.id).sort()
+          const selected=members.filter(i=>mode==='all_purchased'||(mode==='marked_only'||mode==='archive_purchased')&&i.purchased).map(i=>i.id).sort()
+          const sc=scStored(mode==='delete_list'?'list.delete':'list.complete',operationId,remoteListId,
+            mode==='delete_list'?{}:{mode,item_ids:ids,archive_ids:selected},createdAt,createdAt)
+          if(new TextEncoder().encode(JSON.stringify(sc.wire)).length+2>131000)throw new Error('Слишком большой состав списка для одной операции.')
+          await requests.add({...request,sc,key:accountKey(accountId,operationId),items:completionItemSnapshot(current),
+            ...(local?{fromLocalCopy:true as const,localKind:meta.kind}:{})})
+        }
+        await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+        await done
+        listSyncLedger.changed()
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
     async queueAccountCompletion(request: CloudCompletionRequest, local = false, saved?:SavedListIntent|'review',confirmed?:readonly Item[]): Promise<void> {
+      if(scMode){if(saved)throw new ScUpdateRequired();return this.queueScComposition(request,local,confirmed)}
       const { accountId, localListId, remoteListId } = request
       if(request.v2||request.reviewOnly||request.draftSourceId)throw new Error('Already prepared list intent')
       const reviewOnly=saved==='review'
@@ -2488,10 +2541,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     async cancelUnsentAccountCompletion(request: CloudCompletionRequest): Promise<boolean> {
       const tx = (await database).transaction(['accountCompletionRequests', 'accountCompletions'], 'readwrite')
       const requests = tx.objectStore('accountCompletionRequests')
-      const key = accountKey(request.accountId, request.remoteListId)
+      const key = accountKey(request.accountId, request.sc?request.operationId:request.remoteListId)
       const saved = await requests.get(key)
       const intent = await tx.objectStore('accountCompletions').get(accountKey(request.accountId, request.operationId))
-      const cancelled = !intent && saved?.operationId === request.operationId && !isCandidateListIntent(saved)
+      const cancelled = !intent && saved?.operationId === request.operationId && (saved.sc?!saved.sc.claimed&&!saved.sc.rejected:!scMode&&!isCandidateListIntent(saved))
       if (cancelled) await requests.delete(key)
       await tx.done
       return cancelled
@@ -3392,7 +3445,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         if((!mapping?.metadata&&!draft)||mapping?.scTerminal||draft?.sc?.rejected)throw new ItemSaveError('Список недоступен.')
         const remoteListId=mapping?.remoteListId??listId
         if(mappings.some(m=>mergeTouches(m.pendingMerge,listId))||
-          await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId))||
+          (await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)).some(r=>r.remoteListId===remoteListId)||
           (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(r=>r.intent.remoteListId===remoteListId))
           throw new ItemSaveError('Завершение списка ожидает синхронизации.')
         const items=tx.objectStore('accountItems'),versions=tx.objectStore('accountItemVersions')
@@ -3434,23 +3487,24 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },
     async readScQueue(accountId:string):Promise<ScWork[]>{
-      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations'])
-      const [deleted,drafts,mappings,operations]=await Promise.all([
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations','accountCompletionRequests','accountCompletions'])
+      const [deleted,drafts,mappings,operations,requests,legacy]=await Promise.all([
         tx.objectStore('accountDeletions').get(accountId),tx.objectStore('accountDraftLists').index('byAccount').getAll(accountId),
-        tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),tx.objectStore('accountOperations').index('byAccount').getAll(accountId)])
+        tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),tx.objectStore('accountOperations').index('byAccount').getAll(accountId),tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
       await tx.done
-      return deleted?[]:scWork(drafts,mappings,operations)
+      return deleted?[]:scWork(drafts,mappings,operations,requests,legacy)
     },
     async claimScBatch(accountId:string,blocked:ReadonlySet<string>,onlyListId:string|undefined,onlyItemId:string|undefined,
       isActive:()=>boolean):Promise<ScClaim[]>{
       if(!scMode)throw new Error('SC ordinary sync is disabled')
-      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations'],'readwrite')
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations','accountCompletionRequests','accountCompletions'],'readwrite')
       const done=tx.done;void done.catch(()=>{})
       try{
         if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return []}
         const drafts=tx.objectStore('accountDraftLists'),maps=tx.objectStore('accountListMappings'),queue=tx.objectStore('accountOperations')
-        const [ds,ms,ops]=await Promise.all([drafts.index('byAccount').getAll(accountId),maps.index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId)])
-        const work=scWork(ds,ms,ops)
+        const requests=tx.objectStore('accountCompletionRequests')
+        const [ds,ms,ops,rs,legacy]=await Promise.all([drafts.index('byAccount').getAll(accountId),maps.index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId),requests.index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
+        const work=scWork(ds,ms,ops,rs,legacy)
         if(work.some(w=>w.state.rejected))throw new ScUpdateRequired()
         const chosen=chooseScBatch(work,blocked,onlyListId,onlyItemId),claims:ScClaim[]=[]
         for(const w of chosen){
@@ -3461,6 +3515,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           }else if(w.source==='metadata'){
             const row=ms.find(m=>m.localListId===w.localListId)!
             await maps.put({...row,pendingMetadata:row.pendingMetadata!.map(p=>p.operationId===state.wire.operation_id?{...p,sc:state}:p)})
+          }else if(w.source==='composition'){
+            const row=rs.find(r=>r.operationId===state.wire.operation_id)!
+            if(!ms.some(m=>m.localListId===w.localListId&&m.remoteListId===state.wire.list_id))throw new Error('SC composition list mapping missing')
+            await requests.put({...row,sc:state})
           }else{
             const row=ops.find(o=>o.operation.operationId===state.wire.operation_id)!
             if(!ms.some(m=>m.localListId===w.localListId&&m.remoteListId===state.wire.list_id))throw new Error('SC list mapping missing')
@@ -3474,7 +3532,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },
     async failScClaims(accountId:string,claims:readonly ScClaim[],rejected:boolean,isActive:()=>boolean):Promise<void>{
-      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations'],'readwrite')
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations','accountCompletionRequests','accountCompletions'],'readwrite')
       const done=tx.done;void done.catch(()=>{})
       try{
         if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return}
@@ -3487,6 +3545,9 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           }else if(c.source==='metadata'){
             const row=await maps.get(accountKey(accountId,c.localListId))
             if(row)await maps.put({...row,pendingMetadata:row.pendingMetadata?.map(p=>p.sc&&sameScWire(p.sc,c)?{...p,sc:fail(p.sc)}:p)})
+          }else if(c.source==='composition'){
+            const requests=tx.objectStore('accountCompletionRequests'),row=await requests.get(accountKey(accountId,c.state.wire.operation_id))
+            if(row?.sc&&sameScWire(row.sc,c))await requests.put({...row,sc:fail(row.sc)})
           }else{
             const row=await queue.get(accountKey(accountId,c.state.wire.operation_id))
             if(row?.sc&&sameScWire(row.sc,c))await queue.put({...row,sc:fail(row.sc),syncError:true})
@@ -3496,9 +3557,9 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         for(const c of claims)listSyncLedger.fail(accountId,c.state.wire.operation_id)
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },
-    async commitScReceipt(accountId:string,claim:ScClaim,receipt:ScReceipt,live:readonly AccountFeedChange[]|undefined,isActive:()=>boolean):Promise<boolean>{
+    async commitScReceipt(accountId:string,claim:ScClaim,receipt:ScReceipt,live:readonly AccountFeedChange[]|undefined,isActive:()=>boolean,archiveSnapshots?:CloudArchiveCompletion[]):Promise<boolean>{
       const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations',
-        'accountItems','accountItemVersions','accountFeed','accountSyncEvents','localProfileRegistry'],'readwrite')
+        'accountItems','accountItemVersions','accountFeed','accountSyncEvents','localProfileRegistry','accountCompletionRequests','accountArchiveCache'],'readwrite')
       const done=tx.done;void done.catch(()=>{})
       try{
         if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return false}
@@ -3512,7 +3573,62 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const localKey=accountKey(accountId,localListId)
         const oldMap=allMaps.find(m=>m.localListId===localListId)
         let consumed:(c:AccountFeedChange)=>boolean
-        if(claim.source!=='item'){
+        const requests=tx.objectStore('accountCompletionRequests')
+        if(claim.source==='composition'){
+          const key=accountKey(accountId,wire.operation_id),row=await requests.get(key),effect=receipt.composition
+          if(!row){await done;return false}
+          if(!row.sc?.claimed||row.sc.rejected||!sameScWire(row.sc,claim)||!oldMap||oldMap.remoteListId!==receipt.listId||
+            !effect||!live||!archiveSnapshots||receipt.revision===undefined)throw new Error('SC composition evidence missing')
+          if((await queue.index('byAccount').getAll(accountId)).some(r=>r.sc?.wire.list_id===receipt.listId)||
+            oldMap.pendingMetadata?.length)throw new Error('SC composition dependencies changed')
+          const list=live.find(c=>c.entity==='list'&&c.listId===receipt.listId)
+          const meta=list?.entity==='list'?list.metadata:undefined
+          const terminal=receipt.terminal||!!oldMap.scTerminal||!meta
+          if(meta&&(terminal||meta.revision<(oldMap.cloudRevision??0)||meta.revision<receipt.revision))throw new Error('SC composition snapshot regressed')
+          const {origin:_origin,originSteps:_steps,...rest}=oldMap
+          await maps.put({...rest,cloudRevision:Math.max(oldMap.cloudRevision??0,receipt.revision,meta?.revision??0),
+            ...(terminal?{metadata:undefined,scTerminal:true as const}:meta?{metadata:{name:meta.name,kind:meta.kind,position:meta.position,
+              symbol:meta.symbol,updatedAt:meta.updatedAt,...mergeListSort(oldMap.metadata,meta)}}:{})})
+          const removed=new Map(effect.effects.map(e=>[e.itemId,e.version]))
+          const active=live.flatMap(c=>c.entity==='item'&&c.listId===receipt.listId&&c.item?[c.item]:[])
+          const ids=new Set(active.map(i=>i.id))
+          if(active.some(i=>removed.has(i.id))||terminal&&active.length)throw new Error('SC terminal composition contradicted')
+          for(const known of await versions.index('byAccount').getAll(accountId)){
+            if(known.remoteListId!==receipt.listId)continue
+            if(ids.has(known.itemId))continue
+            await versions.put({...known,version:Math.max(known.version,removed.get(known.itemId)??0),scTerminal:true})
+          }
+          for(const e of effect.effects){
+            const itemKey=accountKey(accountId,e.itemId),known=await versions.get(itemKey)
+            if(known&&known.remoteListId!==receipt.listId)throw new Error('SC composition item mapping changed')
+            await versions.put({key:itemKey,accountId,itemId:e.itemId,remoteListId:receipt.listId,
+              version:Math.max(known?.version??0,e.version),scTerminal:true})
+          }
+          for(const r of await items.index('byAccount').getAll(accountId))
+            if(r.item.listId===localListId&&!ids.has(r.item.id))await items.delete(r.key)
+          for(const i of active){
+            const itemKey=accountKey(accountId,i.id),known=await versions.get(itemKey)
+            if(known&&(known.remoteListId!==receipt.listId||known.scTerminal||known.version>i.version))throw new Error('SC item snapshot regressed')
+            await items.put({key:itemKey,accountId,item:{id:i.id,listId:localListId,name:i.name,purchased:i.purchased,
+              createdAt:Date.parse(i.createdAt),quantity:i.quantity,unit:i.unit}})
+            await versions.put({key:itemKey,accountId,itemId:i.id,remoteListId:receipt.listId,version:i.version})
+          }
+          if(archiveSnapshots.length){
+            const cache=tx.objectStore('accountArchiveCache'),old=await cache.get(accountId)
+            const rows=new Map(old?.snapshots.map(r=>[r.id,r])??[]),verified=new Set(old?.verifiedReceiptIds??[])
+            for(const r of archiveSnapshots){
+              const previous=rows.get(r.id)
+              rows.set(r.id,previous&&verified.has(r.id)?mergeVerifiedArchive(previous,r):r)
+              verified.add(r.id)
+            }
+            await cache.put({accountId,snapshots:[...rows.values()].sort((a,b)=>Date.parse(b.completedAt)-Date.parse(a.completedAt)),
+              awaitingRefresh:old?.awaitingRefresh?.filter(id=>!verified.has(id)),verifiedReceiptIds:[...verified]})
+          }
+          const states=tx.objectStore('accountSyncEvents')
+          await states.put(rememberOwnOperation(await states.get(accountId)??newSemanticState(accountId),wire.operation_id))
+          await requests.delete(key)
+          consumed=c=>c.listId===receipt.listId
+        }else if(claim.source!=='item'){
           const draft=claim.source==='draft'?await drafts.get(localKey):undefined
           const edit=claim.source==='metadata'?oldMap?.pendingMetadata?.find(p=>p.operationId===wire.operation_id):undefined
           const state=draft?.sc??edit?.sc
@@ -3550,6 +3666,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             }
             for(const row of await items.index('byAccount').getAll(accountId))if(row.item.listId===claim.localListId)
               await items.put({...row,item:{...row.item,listId:localListId}})
+            for(const row of await requests.index('byAccount').getAll(accountId))if(row.sc&&row.localListId===claim.localListId){
+              if(row.sc.claimed)throw new Error('Claimed composition cannot be rebound')
+              await requests.put({...row,localListId,remoteListId:receipt.listId,sc:{...row.sc,wire:{...row.sc.wire,list_id:receipt.listId}}})
+            }
             await drafts.delete(localKey)
           }
           if(terminal){
@@ -3574,6 +3694,16 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
               const translated={...p,itemId:canonicalId,...('item'in p?{item:{...p.item,id:canonicalId}}:{}),
                 ...('base'in p&&p.base?{base:{...p.base,id:canonicalId}}:{})} as CloudPendingOperation
               await queue.put({...successor,operation:translated,sc:{...successor.sc,wire:{...successor.sc.wire,item_id:canonicalId}}})
+            }
+            for(const request of await requests.index('byAccount').getAll(accountId)){
+              const state=request.sc,patch=state?.wire.patch
+              if(!state||!patch?.item_ids?.includes(oldId))continue
+              if(state.claimed)throw new Error('Claimed composition cannot be rebound')
+              const rebind=(ids:string[])=>[...new Set(ids.map(id=>id===oldId?canonicalId:id))].sort()
+              const snapshots=new Map((JSON.parse(request.items) as CompletionItems).map(tuple=>[tuple[0]===oldId?canonicalId:tuple[0],
+                [tuple[0]===oldId?canonicalId:tuple[0],...tuple.slice(1)]]))
+              await requests.put({...request,items:JSON.stringify([...snapshots.values()]),sc:{...state,wire:{...state.wire,
+                patch:{...patch,item_ids:rebind(patch.item_ids),archive_ids:rebind(patch.archive_ids??[])}}}})
             }
             await items.delete(oldKey)
           }
@@ -3898,7 +4028,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           const other=(await queue.index('byAccount').getAll(accountId)).some(r=>r.key!==key&&r.sc?.wire.item_id===itemId&&r.sc.sequence>row.sc!.sequence)
           const items=tx.objectStore('accountItems'),current=(await items.get(itemKey))?.item
           const mapping=await tx.objectStore('accountListMappings').get(accountKey(accountId,op.localListId))
-          if(other||mapping?.scTerminal||(await tx.objectStore('accountItemVersions').get(itemKey))?.scTerminal||await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,op.remoteListId))||
+          if(other||mapping?.scTerminal||(await tx.objectStore('accountItemVersions').get(itemKey))?.scTerminal||(await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)).some(r=>r.remoteListId===op.remoteListId)||
             (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(r=>r.intent.remoteListId===op.remoteListId)||
             (op.kind==='cloud-delete'?!!current:!current||!sameItemSnapshot(current,op.item))){await done;return 'changed'}
           if(op.kind==='cloud-add')await items.delete(itemKey)
