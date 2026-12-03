@@ -13,6 +13,10 @@ begin
 end;
 $$;
 
+-- Index only historical receipts, not every ordinary mutation.
+create unique index sc_archive_import_source_uq on shoppingapp_sync.sc_receipt
+  (owner_id,(payload->'snapshot'->>'source_key')) where payload->>'kind'='archive.import';
+
 create function public.import_sc_archive_v3(p_account uuid,p_protocol integer,p_operation uuid,p_snapshot jsonb)
 returns jsonb language plpgsql security definer set search_path='' as $$
 declare

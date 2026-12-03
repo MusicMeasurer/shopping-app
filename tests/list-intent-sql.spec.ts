@@ -33,6 +33,7 @@ const allowed:Record<string,readonly string[]>={
   resolve_e4_list_conflict_v2:['p_marker','p_operation','p_nonce','p_conflict','p_revision','p_decision_nonce','p_choice','p_details'],
   push_e4_account_changes:['p_account','p_operations'],
   push_e4_account_changes_v3:['p_account','p_protocol','p_operations'],
+  import_sc_archive_v3:['p_account','p_protocol','p_operation','p_snapshot'],
   snapshot_e4_account_changes:['p_account'],
   pull_e4_account_changes_v2:['p_account','p_after','p_limit','p_through'],
   apply_e4_item_change:['p_operation','p_list','p_action','p_item','p_name','p_purchased','p_expected_version','p_quantity','p_unit'],
@@ -43,8 +44,9 @@ const allowed:Record<string,readonly string[]>={
 function rpc(owner:string,method:string,args:Record<string,unknown>){
   if(!Object.hasOwn(allowed,method)||Object.keys(args).some(k=>!allowed[method].includes(k)))throw new Error('Unexpected RPC '+method)
   if((method==='push_e4_account_changes'||method==='push_e4_account_changes_v3')&&(args.p_account!==owner||!Array.isArray(args.p_operations)||args.p_operations.length<1||args.p_operations.length>50))throw new Error('Invalid batch scope')
+  if(method==='import_sc_archive_v3'&&args.p_account!==owner)throw new Error('Invalid archive scope')
   const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+
-    (k==='p_payload'||k==='p_details'||k==='p_expected'||k==='p_operations'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
+    (k==='p_payload'||k==='p_details'||k==='p_expected'||k==='p_operations'||k==='p_snapshot'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
   return JSON.parse(asActor(owner,`SELECT public.${method}(${params.join(',')})`))
 }
 function archive(owner:string,table:string,ids:string[],start:number,end:number){
@@ -986,4 +988,130 @@ test('SC-4: WebKit composition, canonical dependencies, lost reply and verified 
     sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${accountId}'); SELECT shoppingapp_deletion.finish_one();`)
     expect(sql(`SELECT count(*) FROM auth.users WHERE id='${accountId}';`)).toBe('0')
   }
+})
+
+
+test.describe('SC-5 isolated transfer',()=>{
+  test.use({serviceWorkers:'block'})
+  test('SC-5: consent, exact active and historical replay, paginated proof and source cleanup',async({page})=>{
+    test.skip(process.env.SYNC_SC_IMPORT!=='1','Requires isolated 064')
+    const accountId=uid(),otherId=uid(),listId=uid(),milk=uid(),future=uid(),independent=uid(),dbName='sc5-'+uid()
+    sql(`INSERT INTO auth.users(id) VALUES ('${accountId}'),('${otherId}');`)
+    try{
+      const seed=(kind:string,patch:Record<string,unknown>,item?:string,stamp='2025-01-01T00:00:00.000Z')=>({
+        operation_id:uid(),kind,list_id:listId,...(item?{item_id:item}:{}),changed_at:stamp,patch})
+      const add=(name:string,quantity:number)=>({name,quantity,unit:'л',purchased:false})
+      const seeded=rpc(accountId,'push_e4_account_changes_v3',{p_account:accountId,p_protocol:3,p_operations:[
+        seed('list.create',{name:'SC5 общий',symbol:'🛒'}),
+        seed('item.add',add('Молоко',1),milk),seed('item.add',add('Новая правка',9),future,'2099-01-01T00:00:00.000Z'),
+        seed('item.add',add('Независимая',4),independent)]})
+      expect(seeded.results.map((r:{outcome:string})=>r.outcome)).toEqual(['applied','applied','applied','applied'])
+      let loseActive=true,loseHistory=true,shortPage=true
+      const activeAttempts:unknown[]=[],historyAttempts:unknown[]=[]
+      const pages:number[]=[]
+      await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+        const data=rpc(accountId,method,args)
+        if(method==='push_e4_account_changes_v3'){
+          activeAttempts.push(args.p_operations)
+          if(loseActive){loseActive=false;return {data:null,error:'Lost committed active response'}}
+        }
+        if(method==='import_sc_archive_v3'){
+          historyAttempts.push(args)
+          if(loseHistory){loseHistory=false;return {data:null,error:'Lost committed history response'}}
+        }
+        return {data,error:null}
+      })
+      await page.exposeFunction('recoveryArchive',(table:string,ids:string[],start:number,end:number)=>{
+        if(table==='e4_archive_items'){
+          pages.push(start)
+          if(start===500&&shortPage){shortPage=false;return {data:[],error:null}}
+        }
+        return {data:archive(accountId,table,ids,start,end),error:null}
+      })
+      await page.goto('/shopping-app/')
+      const script=await buildRecoveryHarness()
+      await page.addScriptTag({content:script})
+      const fixture={accountId,otherId,dbName}
+      const first=await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName,true)
+        try{
+          const source=await db.migrateLegacyGuestToProfile();await db.markGuestCutoverReady()
+          await db.renameProfileList(source,'groceries','SC5 общий')
+          const old=Date.parse('2025-01-01T00:00:00Z')
+          const item=(name:string,quantity=1)=>({id:crypto.randomUUID(),listId:'groceries',name,quantity,unit:'л',purchased:true,createdAt:old})
+          await db.saveProfileItems(source,Array.from({length:507},(_,i)=>item('История '+i)))
+          await db.completeProfileList(source,'groceries',crypto.randomUUID(),old,'all_purchased')
+          await db.saveProfileItems(source,[item('История 0')])
+          await db.completeProfileList(source,'groceries',crypto.randomUUID(),old+1000,'all_purchased')
+          await db.saveProfileItems(source,[item('Молоко',2),item('Новая правка',2),item('Локальная покупка',3)])
+          await db.ensureVerifiedAccountProfile(f.accountId,{sourceProfileId:source,scConsent:true})
+          const verify=async()=>true
+          let failed=false
+          try{await r.syncScGuestImports(db,r.makeRecoverySqlClient(),f.accountId,()=>true,verify)}catch{failed=true}
+          const [batch]=await db.readGuestImports(f.accountId)
+          const queued=await db.readScQueue(f.accountId)
+          let locked=false,cross=false
+          try{await db.saveProfileItem(source,item('Запрещено'))}catch{locked=true}
+          await db.switchLocalProfile(source)
+          try{await db.ensureVerifiedAccountProfile(f.otherId,{sourceProfileId:source,scConsent:true})}catch{cross=true}
+          await db.ensureVerifiedAccountProfile(f.accountId)
+          return {source,failed,locked,cross,batch,queued,items:await db.readProfileItems(source),foreign:await db.readGuestImports(f.otherId)}
+        }finally{await db.close()}
+      },fixture)
+      expect(first.failed&&first.locked&&first.cross).toBe(true)
+      expect(first.foreign).toEqual([])
+      expect(first.items).toHaveLength(3)
+      expect(first.batch.sc?.pending.length).toBe(first.batch.lists.length+first.batch.items.length)
+      expect(first.queued.some(w=>w.state.claimed)).toBe(true)
+      expect(activeAttempts).toHaveLength(1)
+      const resume=async()=>{
+        await page.reload();await page.addScriptTag({content:script})
+        return page.evaluate(async f=>{
+          const r=window.recovery,db=r.createStorage(f.dbName,true)
+          try{
+            let failed=false
+            try{await r.syncScGuestImports(db,r.makeRecoverySqlClient(),f.accountId,()=>true,async()=>true)}catch{failed=true}
+            return {failed,source:await db.readProfileItems(f.source),registry:await db.readLocalProfiles(),
+              imports:await db.readGuestImports(f.accountId),queue:await db.readScQueue(f.accountId),
+              archive:await db.readAccountArchive(f.accountId),items:await db.readAccountItems(f.accountId)}
+          }finally{await db.close()}
+        },{...fixture,source:first.source})
+      }
+      const second=await resume()
+      expect(second.failed).toBe(true)
+      expect(activeAttempts[1]).toEqual(activeAttempts[0])
+      expect(second.queue).toEqual([])
+      expect(second.imports[0].sc?.pending).toEqual([])
+      expect(second.source).toHaveLength(3)
+      expect(historyAttempts).toHaveLength(1)
+      const third=await resume()
+      expect(third.failed).toBe(true)
+      expect(third.source).toHaveLength(3)
+      expect(third.imports).toHaveLength(1)
+      expect(pages).toContain(500)
+      const final=await resume()
+      expect(final.failed).toBe(false)
+      expect(historyAttempts[1]).toEqual(historyAttempts[0])
+      expect(historyAttempts[2]).toEqual(historyAttempts[0])
+      expect(final.source).toEqual([])
+      expect(final.registry?.profiles.map(p=>p.cloudAccountId)).toEqual([accountId])
+      expect(final.imports).toEqual([])
+      expect(final.queue).toEqual([])
+      expect(final.archive?.map(a=>a.items.length).sort((a,b)=>a-b)).toEqual([1,507])
+      expect(new Set(final.archive?.map(a=>a.sourceListId)).size).toBe(1)
+      expect(final.archive?.[0].sourceListId).not.toBe(listId)
+      expect(final.archive?.filter(a=>a.items.some(i=>i.name==='История 0'))).toHaveLength(2)
+      expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${accountId}' AND name='SC5 общий' AND deleted_at IS NULL;`)).toBe('1')
+      expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${listId}' AND deleted_at IS NULL;`)).toBe('4')
+      expect(sql(`SELECT quantity FROM public.shopping_items WHERE id='${milk}';`)).toBe('2.000')
+      expect(sql(`SELECT quantity FROM public.shopping_items WHERE id='${future}';`)).toBe('9.000')
+      expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}' AND i.source_item_id IS NULL;`)).toBe('508')
+      expect(sql(`SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='${otherId}';`)).toBe('0')
+    }finally{
+      for(const owner of [accountId,otherId]){
+        sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${owner}'); SELECT shoppingapp_deletion.finish_one();`)
+        expect(sql(`SELECT count(*) FROM auth.users WHERE id='${owner}';`)).toBe('0')
+      }
+    }
+  })
 })

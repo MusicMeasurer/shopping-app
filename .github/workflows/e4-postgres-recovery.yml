@@ -10,6 +10,7 @@ on:
       - 'src/data/list-intent.hosted.test.ts'
       - 'src/data/sc-ordinary-*.ts'
       - 'src/data/storage.ts'
+      - 'src/data/guest-import.ts'
       - 'src/data/cloud-archive.ts'
       - 'src/data/account-batch.ts'
       - 'src/data/cloud-aware-item-store.ts'
@@ -277,6 +278,13 @@ jobs:
           SYNC_UI_SQL: '1'
           SYNC_SC_COMPOSITION: '1'
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-4:'
+      - name: Rehearse 064 historical archive import on isolated 063
+        run: python tests/recovery/test_sc_archive_import.py
+      - name: SC-5 transfer WebKit against isolated 064
+        env:
+          SYNC_UI_SQL: '1'
+          SYNC_SC_IMPORT: '1'
+        run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-5:'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
