@@ -3371,6 +3371,250 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       return rows.flatMap(row => row.metadata ? [{ ...row.metadata, id: row.remoteListId, ownerId: accountId,
         revision: row.cloudRevision ?? 0 }] : []).sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
     },
+    /** One transaction owns optimistic data and its immutable wire command. */
+    async saveScItemChanges(accountId:string,entries:Item[],marksOnly=false,remove=false,editor?:AccountEditorDraft,requireExisting=false):Promise<void>{
+      if(!scMode)throw new Error('SC ordinary sync is disabled')
+      const listId=entries[0]?.listId
+      if(!listId||entries.some(i=>i.listId!==listId)||new Set(entries.map(i=>i.id)).size!==entries.length||
+        (editor&&entries.length!==1))throw new Error('Invalid item batch')
+      const tx=(await database).transaction(['accountDeletions','accountItems','accountOperations','accountListMappings',
+        'accountDraftLists','accountItemVersions','accountCompletionRequests','accountCompletions','localProfileRegistry','accountSyncEvents'],'readwrite')
+      const done=tx.done;void done.catch(()=>{})
+      const queued:CloudPendingOperation[]=[]
+      try{
+        if(await tx.objectStore('accountDeletions').get(accountId))throw new Error('Account data was deleted')
+        const mappings=await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)
+        const drafts=await tx.objectStore('accountDraftLists').index('byAccount').getAll(accountId)
+        const mapping=mappings.find(m=>m.localListId===listId),draft=drafts.find(d=>d.id===listId)
+        const queue=tx.objectStore('accountOperations'),pending=await queue.index('byAccount').getAll(accountId)
+        scWork(drafts,mappings,pending)
+        if((!mapping?.metadata&&!draft)||mapping?.scTerminal||draft?.sc?.rejected)throw new ItemSaveError('Список недоступен.')
+        const remoteListId=mapping?.remoteListId??listId
+        if(mappings.some(m=>mergeTouches(m.pendingMerge,listId))||
+          await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,remoteListId))||
+          (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(r=>r.intent.remoteListId===remoteListId))
+          throw new ItemSaveError('Завершение списка ожидает синхронизации.')
+        const items=tx.objectStore('accountItems'),versions=tx.objectStore('accountItemVersions')
+        const states=tx.objectStore('accountSyncEvents')
+        if(editor){
+          const state=await states.get(accountId)
+          if(!state||editor.localListId!==listId||editor.listId!==remoteListId||
+            stableIntentJson(state.editorDraft)!==stableIntentJson(editor)||
+            (editor.lost?(entries[0].id===editor.itemId||await items.get(accountKey(accountId,editor.itemId))):entries[0].id!==editor.itemId))
+            throw new ItemSaveError('Черновик изменился.')
+          const {editorDraft:_draft,...rest}=state
+          await states.put(rest)
+        }
+        let sequence=pending.reduce((n,r)=>Math.max(n,r.sc?.sequence??0),0)
+        const now=Date.now()
+        for(const entry of entries){
+          const key=accountKey(accountId,entry.id),previous=(await items.get(key))?.item,known=await versions.get(key)
+          if((previous&&previous.listId!==listId)||((marksOnly||remove||requireExisting)&&!previous)||
+            (known&&(known.remoteListId!==remoteListId||known.scTerminal)))throw new ItemSaveError('Товар недоступен.')
+          const item=marksOnly?{...previous!,purchased:entry.purchased}:entry
+          if(!remove)checkItemNames((await items.index('byAccount').getAll(accountId)).map(r=>r.item),[item])
+          const patch=remove?{}:itemPatch(previous,item)
+          if(!remove&&!Object.keys(patch).length)continue
+          const operationId=crypto.randomUUID()
+          const common={operationId,localListId:listId,remoteListId,itemId:item.id}
+          const operation:CloudPendingOperation=remove?
+            {...common,kind:'cloud-delete',base:previous!,expectedVersion:known?.version??0}:
+            previous?{...common,kind:'cloud-update',item,base:previous,expectedVersion:known?.version??0}:
+              {...common,kind:'cloud-add',item}
+          const sc=scStored(remove?'item.delete':previous?'item.update':'item.add',operationId,remoteListId,patch,now,++sequence,item.id)
+          if(remove)await items.delete(key)
+          else await items.put({key,accountId,item})
+          await queue.add({key:accountKey(accountId,operationId),accountId,operation,queuedAt:now,neverDispatched:true,sc})
+          queued.push(operation)
+        }
+        await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+        await done
+        for(const op of queued)listSyncLedger.queued(accountId,op.operationId,[listId],'items',[op.itemId])
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
+    async readScQueue(accountId:string):Promise<ScWork[]>{
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations'])
+      const [deleted,drafts,mappings,operations]=await Promise.all([
+        tx.objectStore('accountDeletions').get(accountId),tx.objectStore('accountDraftLists').index('byAccount').getAll(accountId),
+        tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),tx.objectStore('accountOperations').index('byAccount').getAll(accountId)])
+      await tx.done
+      return deleted?[]:scWork(drafts,mappings,operations)
+    },
+    async claimScBatch(accountId:string,blocked:ReadonlySet<string>,onlyListId:string|undefined,onlyItemId:string|undefined,
+      isActive:()=>boolean):Promise<ScClaim[]>{
+      if(!scMode)throw new Error('SC ordinary sync is disabled')
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations'],'readwrite')
+      const done=tx.done;void done.catch(()=>{})
+      try{
+        if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return []}
+        const drafts=tx.objectStore('accountDraftLists'),maps=tx.objectStore('accountListMappings'),queue=tx.objectStore('accountOperations')
+        const [ds,ms,ops]=await Promise.all([drafts.index('byAccount').getAll(accountId),maps.index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId)])
+        const work=scWork(ds,ms,ops)
+        if(work.some(w=>w.state.rejected))throw new ScUpdateRequired()
+        const chosen=chooseScBatch(work,blocked,onlyListId,onlyItemId),claims:ScClaim[]=[]
+        for(const w of chosen){
+          const replay=!!w.state.claimed,state:ScStored={...w.state,claimed:true,error:undefined}
+          if(w.source==='draft'){
+            const row=ds.find(d=>d.id===w.localListId)!
+            await drafts.put({...row,sc:state,neverDispatched:false})
+          }else if(w.source==='metadata'){
+            const row=ms.find(m=>m.localListId===w.localListId)!
+            await maps.put({...row,pendingMetadata:row.pendingMetadata!.map(p=>p.operationId===state.wire.operation_id?{...p,sc:state}:p)})
+          }else{
+            const row=ops.find(o=>o.operation.operationId===state.wire.operation_id)!
+            if(!ms.some(m=>m.localListId===w.localListId&&m.remoteListId===state.wire.list_id))throw new Error('SC list mapping missing')
+            await queue.put({...row,sc:state,neverDispatched:false,syncError:false})
+          }
+          claims.push({...w,state,replay})
+        }
+        if(!isActive())throw new Error('Account changed')
+        await done
+        return claims
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
+    async failScClaims(accountId:string,claims:readonly ScClaim[],rejected:boolean,isActive:()=>boolean):Promise<void>{
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations'],'readwrite')
+      const done=tx.done;void done.catch(()=>{})
+      try{
+        if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return}
+        const drafts=tx.objectStore('accountDraftLists'),maps=tx.objectStore('accountListMappings'),queue=tx.objectStore('accountOperations')
+        const fail=(state:ScStored):ScStored=>({...state,error:true,...(rejected?{rejected:true as const}:{})})
+        for(const c of claims){
+          if(c.source==='draft'){
+            const row=await drafts.get(accountKey(accountId,c.localListId))
+            if(row?.sc&&sameScWire(row.sc,c))await drafts.put({...row,sc:fail(row.sc)})
+          }else if(c.source==='metadata'){
+            const row=await maps.get(accountKey(accountId,c.localListId))
+            if(row)await maps.put({...row,pendingMetadata:row.pendingMetadata?.map(p=>p.sc&&sameScWire(p.sc,c)?{...p,sc:fail(p.sc)}:p)})
+          }else{
+            const row=await queue.get(accountKey(accountId,c.state.wire.operation_id))
+            if(row?.sc&&sameScWire(row.sc,c))await queue.put({...row,sc:fail(row.sc),syncError:true})
+          }
+        }
+        await done
+        listSyncLedger.changed()
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
+    async commitScReceipt(accountId:string,claim:ScClaim,receipt:ScReceipt,live:readonly AccountFeedChange[]|undefined,isActive:()=>boolean):Promise<boolean>{
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations',
+        'accountItems','accountItemVersions','accountFeed','accountSyncEvents','localProfileRegistry'],'readwrite')
+      const done=tx.done;void done.catch(()=>{})
+      try{
+        if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return false}
+        const wire=claim.state.wire
+        if(receipt.operationId!==wire.operation_id)throw new Error('SC receipt mismatch')
+        const drafts=tx.objectStore('accountDraftLists'),maps=tx.objectStore('accountListMappings'),queue=tx.objectStore('accountOperations')
+        const items=tx.objectStore('accountItems'),versions=tx.objectStore('accountItemVersions'),feed=tx.objectStore('accountFeed')
+        const currentFeed=await feed.get(accountId),deferred=currentFeed?.deferred??[]
+        const allMaps=await maps.index('byAccount').getAll(accountId)
+        let localListId=claim.localListId
+        const localKey=accountKey(accountId,localListId)
+        const oldMap=allMaps.find(m=>m.localListId===localListId)
+        let consumed:(c:AccountFeedChange)=>boolean
+        if(claim.source!=='item'){
+          const draft=claim.source==='draft'?await drafts.get(localKey):undefined
+          const edit=claim.source==='metadata'?oldMap?.pendingMetadata?.find(p=>p.operationId===wire.operation_id):undefined
+          const state=draft?.sc??edit?.sc
+          if(!state){await done;return false}
+          if(!state.claimed||state.rejected||!sameScWire(state,claim))throw new Error('SC list claim changed')
+          const canonical=allMaps.find(m=>m.remoteListId===receipt.listId)
+          if(oldMap&&oldMap.remoteListId!==receipt.listId)throw new Error('SC list identity changed')
+          localListId=canonical?.localListId??localListId
+          const base:ScopedListMapping=canonical??{key:accountKey(accountId,localListId),accountId,localListId,remoteListId:receipt.listId}
+          const current=live?.find(c=>c.entity==='list'&&c.remoteListId===receipt.listId)
+          const changes=deferred.filter(c=>c.entity==='list'&&c.remoteListId===receipt.listId)
+          let metadata=live?(current?.entity==='list'?current.metadata:undefined):receipt.metadata
+          let terminal=receipt.terminal||!!base.scTerminal||(!!live&&!metadata)
+          for(const c of changes)if(c.entity==='list'){
+            if(!c.metadata)terminal=true
+            else if(!metadata||c.metadata.revision>=metadata.revision)metadata=c.metadata
+          }
+          if(!terminal&&base.metadata&&(base.cloudRevision??0)>(metadata?.revision??-1))
+            metadata={...base.metadata,id:base.remoteListId,ownerId:accountId,revision:base.cloudRevision??0}
+          const {origin:_origin,originSteps:_steps,...rest}=base
+          const next:ScopedListMapping={...rest,pendingMetadata:rest.pendingMetadata?.filter(p=>p.operationId!==wire.operation_id),
+            cloudRevision:Math.max(base.cloudRevision??0,receipt.revision??0,metadata?.revision??0),
+            ...(terminal?{metadata:undefined,scTerminal:true as const}:metadata?{metadata:{name:metadata.name,kind:metadata.kind,
+              position:metadata.position,symbol:metadata.symbol,updatedAt:metadata.updatedAt,sortMode:metadata.sortMode,sortRevision:metadata.sortRevision}}:{})}
+          await maps.put(next)
+          if(draft){
+            for(const row of await queue.index('byAccount').getAll(accountId)){
+              const op=row.operation
+              if(!row.sc||!('localListId'in op)||op.localListId!==claim.localListId)continue
+              if(row.sc.claimed)throw new Error('Claimed child cannot be rebound')
+              const translated={...op,localListId,remoteListId:receipt.listId,
+                ...('item'in op?{item:{...op.item,listId:localListId}}:{}),
+                ...('base'in op&&op.base?{base:{...op.base,listId:localListId}}:{})} as CloudPendingOperation
+              await queue.put({...row,operation:translated,sc:{...row.sc,wire:{...row.sc.wire,list_id:receipt.listId}}})
+            }
+            for(const row of await items.index('byAccount').getAll(accountId))if(row.item.listId===claim.localListId)
+              await items.put({...row,item:{...row.item,listId:localListId}})
+            await drafts.delete(localKey)
+          }
+          if(terminal){
+            for(const row of await items.index('byAccount').getAll(accountId))if(row.item.listId===localListId)await items.delete(row.key)
+            for(const row of await versions.index('byAccount').getAll(accountId))if(row.remoteListId===receipt.listId)
+              await versions.put({...row,scTerminal:true})
+          }
+          consumed=c=>c.entity==='list'&&c.remoteListId===receipt.listId
+        }else{
+          const key=accountKey(accountId,wire.operation_id),row=await queue.get(key)
+          if(!row){await done;return false}
+          const op=row.operation
+          if(!row.sc?.claimed||row.sc.rejected||!sameScWire(row.sc,claim)||!('localListId'in op)||
+            !oldMap||oldMap.remoteListId!==receipt.listId||op.remoteListId!==receipt.listId||!receipt.itemId)throw new Error('SC item claim changed')
+          const canonicalId=receipt.itemId,oldId=op.itemId,itemKey=accountKey(accountId,canonicalId),oldKey=accountKey(accountId,oldId)
+          if(canonicalId!==oldId){
+            if(op.kind!=='cloud-add'||await versions.get(oldKey))throw new Error('Invalid SC item alias')
+            for(const successor of await queue.index('byAccount').getAll(accountId)){
+              if(successor.key===key||successor.sc?.wire.item_id!==oldId)continue
+              if(successor.sc.claimed)throw new Error('Claimed successor cannot be rebound')
+              const p=successor.operation
+              const translated={...p,itemId:canonicalId,...('item'in p?{item:{...p.item,id:canonicalId}}:{}),
+                ...('base'in p&&p.base?{base:{...p.base,id:canonicalId}}:{})} as CloudPendingOperation
+              await queue.put({...successor,operation:translated,sc:{...successor.sc,wire:{...successor.sc.wire,item_id:canonicalId}}})
+            }
+            await items.delete(oldKey)
+          }
+          const known=await versions.get(itemKey)
+          if(known&&known.remoteListId!==receipt.listId)throw new Error('SC item mapping changed')
+          const current=live?.find(c=>c.entity==='item'&&c.remoteListId===receipt.listId&&c.itemId===canonicalId)
+          let remote=live?(current?.entity==='item'?current.item:undefined):receipt.item
+          let terminal=receipt.terminal||!!oldMap.scTerminal||!!known?.scTerminal||(!!live&&!remote)
+          for(const c of deferred)if(c.entity==='item'&&c.remoteListId===receipt.listId&&c.itemId===canonicalId){
+            if(!c.item)terminal=true
+            else if(!remote||c.item.version>=remote.version)remote=c.item
+          }
+          let item:Item|undefined
+          if(!terminal){
+            if(known&&(known.version>(remote?.version??-1)))item=(await items.get(itemKey))?.item
+            else if(remote)item={id:canonicalId,listId:localListId,name:remote.name,purchased:remote.purchased,
+              createdAt:Date.parse(remote.createdAt),quantity:remote.quantity,unit:remote.unit}
+          }
+          await queue.delete(key)
+          const successors=(await queue.index('byAccount').getAll(accountId)).filter(r=>r.sc?.wire.item_id===canonicalId)
+            .sort((a,b)=>a.sc!.sequence-b.sc!.sequence)
+          for(const successor of successors){
+            if(!item||terminal)break
+            if(successor.sc!.wire.kind==='item.delete')item=undefined
+            else item=applyItemPatch(item,successor.sc!.wire.patch)
+          }
+          if(item)await items.put({key:itemKey,accountId,item})
+          else await items.delete(itemKey)
+          await versions.put({key:itemKey,accountId,itemId:canonicalId,remoteListId:receipt.listId,
+            version:Math.max(known?.version??0,remote?.version??0,receipt.revision??0),...(terminal?{scTerminal:true as const}:{})})
+          const {origin:_origin,originSteps:_steps,...rest}=oldMap
+          await maps.put(rest)
+          consumed=c=>c.entity==='item'&&c.remoteListId===receipt.listId&&c.itemId===canonicalId
+        }
+        if(currentFeed)await feed.put({...currentFeed,deferred:deferred.filter(c=>!consumed(c))})
+        await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+        if(!isActive())throw new Error('Account changed')
+        await done
+        listSyncLedger.changed()
+        return true
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
     async readAccountPending(accountId: string): Promise<PendingItemOperation[]> {
       accountKey(accountId, 'check')
       const records = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
@@ -3644,6 +3888,28 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             (op.kind !== 'cloud-delete' && (op.item.id !== itemId || op.item.listId !== op.localListId))) {
           await done; return 'changed'
         }
+        if(row.sc){
+          if(row.sc.claimed||row.sc.rejected||!row.neverDispatched){await done;return 'changed'}
+          const other=(await queue.index('byAccount').getAll(accountId)).some(r=>r.key!==key&&r.sc?.wire.item_id===itemId&&r.sc.sequence>row.sc!.sequence)
+          const items=tx.objectStore('accountItems'),current=(await items.get(itemKey))?.item
+          const mapping=await tx.objectStore('accountListMappings').get(accountKey(accountId,op.localListId))
+          if(other||mapping?.scTerminal||await tx.objectStore('accountCompletionRequests').get(accountKey(accountId,op.remoteListId))||
+            (await tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)).some(r=>r.intent.remoteListId===op.remoteListId)||
+            (op.kind==='cloud-delete'?!!current:!current||!sameItemSnapshot(current,op.item))){await done;return 'changed'}
+          if(op.kind==='cloud-add')await items.delete(itemKey)
+          else{
+            if(!op.base||hasItemName((await items.index('byAccount').getAll(accountId)).map(r=>r.item),op.localListId,op.base.name,op.base.id)){
+              await done;return 'changed'
+            }
+            await items.put({key:itemKey,accountId,item:op.base})
+          }
+          await queue.delete(key)
+          await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+          await done
+          listSyncLedger.discard(accountId,operationId,[itemId])
+          return 'cancelled'
+        }
+        if(scMode){await done;return 'changed'}
         if(row.lateReview){await done;return 'changed'}
         if (!row.neverDispatched || row.conflict || row.deferred || row.cancellationId) {
           await done; return 'requires-reconciliation'
