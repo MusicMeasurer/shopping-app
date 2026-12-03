@@ -908,3 +908,82 @@ test('SC-3: WebKit durable ordinary queue against isolated 062, lost reply and d
     expect(sql(`SELECT count(*) FROM auth.users WHERE id='${accountId}';`)).toBe('0')
   }
 })
+
+
+test('SC-4: WebKit composition, canonical dependencies, lost reply and verified archive',async({page})=>{
+  test.skip(process.env.SYNC_SC_COMPOSITION!=='1','Requires isolated 063')
+  const accountId=uid(),canonicalList=uid(),listId=uid(),itemId=uid(),canonicalItem=uid(),independent=uid(),dbName='sc4-'+uid()
+  const operationId=uid()
+  sql(`INSERT INTO auth.users(id) VALUES ('${accountId}');`)
+  try{
+    const stamp='2025-01-01T00:00:00.000Z'
+    const seed=(kind:string,patch:Record<string,unknown>,item?:string)=>({operation_id:uid(),kind,list_id:canonicalList,
+      ...(item?{item_id:item}:{}),changed_at:stamp,patch})
+    const seedResult=rpc(accountId,'push_e4_account_changes_v3',{p_account:accountId,p_protocol:3,p_operations:[
+      seed('list.create',{name:'SC4 список',symbol:'🛒'}),
+      seed('item.add',{name:'Молоко',purchased:false,quantity:1,unit:'л'},canonicalItem),
+      seed('item.add',{name:'Независимая покупка',purchased:false,quantity:null,unit:null},independent)]})
+    expect(seedResult.results.map((r:{outcome:string})=>r.outcome)).toEqual(['applied','applied','applied'])
+    const sent:unknown[]=[]
+    let lose=true
+    await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+      const data=rpc(accountId,method,args)
+      if(method==='push_e4_account_changes_v3'&&(args.p_operations as {kind:string}[]).some(o=>o.kind==='list.complete')){
+        sent.push(args.p_operations)
+        if(lose){lose=false;return {data:null,error:'Lost committed composition response'}}
+      }
+      return {data,error:null}
+    })
+    await page.exposeFunction('recoveryArchive',(table:string,ids:string[],start:number,end:number)=>({data:archive(accountId,table,ids,start,end),error:null}))
+    await page.goto('/shopping-app/')
+    const script=await buildRecoveryHarness()
+    await page.addScriptTag({content:script})
+    const fixture={accountId,listId,itemId,dbName,operationId}
+    const first=await page.evaluate(async f=>{
+      const r=window.recovery,db=r.createStorage(f.dbName,true)
+      try{
+        await db.migrateLegacyGuestToProfile();await db.markGuestCutoverReady()
+        await db.ensureVerifiedAccountProfile(f.accountId)
+        await db.saveAccountDraftList(f.accountId,{id:f.listId,name:'SC4 список',kind:'permanent',symbol:'🛒',createdAt:Date.now()})
+        const item={id:f.itemId,listId:f.listId,name:'Молоко',quantity:2,unit:'л',purchased:true,createdAt:Date.now()}
+        await db.saveScItemChanges(f.accountId,[item])
+        await new Promise(resolve=>setTimeout(resolve,10))
+        await db.queueScComposition({accountId:f.accountId,localListId:f.listId,remoteListId:f.listId,name:'SC4 список',
+          mode:'marked_only',operationId:f.operationId,createdAt:Date.now(),localKind:'permanent'},true,[item])
+        let failed=false
+        try{await r.flushScOrdinary(db,r.makeRecoverySqlClient(),f.accountId,()=>true)}catch{failed=true}
+        const request=(await db.readAccountCompletionRequests(f.accountId))[0]
+        return {failed,queue:await db.readScQueue(f.accountId),cancelled:await db.cancelUnsentAccountCompletion(request),
+          archive:await db.readAccountArchive(f.accountId)}
+      }finally{await db.close()}
+    },fixture)
+    expect(first.failed).toBe(true)
+    expect(first.cancelled).toBe(false)
+    expect(first.queue).toHaveLength(1)
+    expect(first.queue[0]).toMatchObject({source:'composition',state:{claimed:true,wire:{list_id:canonicalList,
+      patch:{item_ids:[canonicalItem],archive_ids:[canonicalItem]}}}})
+    expect(first.archive??[]).toEqual([])
+    expect(sent).toHaveLength(1)
+    expect(sql(`SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='${accountId}' AND operation_id='${operationId}';`)).toBe('1')
+    await page.reload();await page.addScriptTag({content:script})
+    const final=await page.evaluate(async f=>{
+      const r=window.recovery,db=r.createStorage(f.dbName,true)
+      try{
+        await r.flushScOrdinary(db,r.makeRecoverySqlClient(),f.accountId,()=>true)
+        return {queue:await db.readScQueue(f.accountId),items:await db.readAccountItems(f.accountId),
+          lists:await db.readLocalListMappings(f.accountId),archive:await db.readAccountArchive(f.accountId)}
+      }finally{await db.close()}
+    },fixture)
+    expect(sent[1]).toEqual(sent[0])
+    expect(final.queue).toEqual([])
+    expect(final.items).toMatchObject([{id:independent,listId,name:'Независимая покупка'}])
+    expect(final.items).toHaveLength(1)
+    expect(final.lists).toMatchObject([{localListId:listId,remoteListId:canonicalList,metadata:{name:'SC4 список'}}])
+    expect(final.archive).toMatchObject([{operationId,sourceListId:canonicalList,items:[{name:'Молоко',quantity:2,unit:'л'}]}])
+    expect(final.archive).toHaveLength(1)
+    expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}';`)).toBe('1')
+  }finally{
+    sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${accountId}'); SELECT shoppingapp_deletion.finish_one();`)
+    expect(sql(`SELECT count(*) FROM auth.users WHERE id='${accountId}';`)).toBe('0')
+  }
+})

@@ -10,6 +10,7 @@ on:
       - 'src/data/list-intent.hosted.test.ts'
       - 'src/data/sc-ordinary-*.ts'
       - 'src/data/storage.ts'
+      - 'src/data/cloud-archive.ts'
       - 'src/data/account-batch.ts'
       - 'src/data/cloud-aware-item-store.ts'
       - 'tests/support/recovery-harness.ts'
@@ -271,6 +272,11 @@ jobs:
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-3:'
       - name: Rehearse 063 composition and archive on isolated 062
         run: python tests/recovery/test_sc_composition.py
+      - name: SC-4 composition queue WebKit against isolated 063
+        env:
+          SYNC_UI_SQL: '1'
+          SYNC_SC_COMPOSITION: '1'
+        run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-4:'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

@@ -135,3 +135,39 @@ describe('SC-3 ordinary outbox',()=>{
     }finally{await f.db.close()}
   })
 })
+
+
+describe('SC-4 composition queue',()=>{
+  it('cancels only an unclaimed composition and never dispatches incompatible legacy requests',async()=>{
+    const f=await setup()
+    try{
+      await f.db.saveScItemChanges(f.account,[{...f.base,purchased:true}])
+      const request={accountId:f.account,localListId:f.list,remoteListId:f.list,name:'Список',mode:'marked_only' as const,
+        operationId:uuid(),createdAt:Date.now()}
+      await f.db.queueScComposition(request,true,[{...f.base,purchased:true}])
+      const claims=await f.db.claimScBatch(f.account,new Set(),undefined,undefined,()=>true)
+      expect(claims.map(c=>c.source)).toEqual(['item'])
+      expect((await f.db.readScQueue(f.account)).find(c=>c.source==='composition')?.state.claimed).toBeUndefined()
+      const [saved]=await f.db.readAccountCompletionRequests(f.account)
+      expect(await f.db.cancelUnsentAccountCompletion(saved)).toBe(true)
+      expect((await f.db.readScQueue(f.account)).map(c=>c.source)).toEqual(['item'])
+    }finally{await f.db.close()}
+    const account=uuid(),list=uuid(),item={id:uuid(),listId:list,name:'Старая покупка',purchased:true,createdAt:Date.now()}
+    const name='sc4-legacy-'+uuid()
+    const legacy=createStorage(name,false)
+    await legacy.bindAccountList(account,list,list)
+    await legacy.cacheAccountListMetadata(account,[{id:list,ownerId:account,name:'Список',kind:'permanent',position:0,revision:1,symbol:'🛒'}],{partial:true})
+    await legacy.saveAccountItem(account,item)
+    await legacy.queueAccountCompletion({accountId:account,localListId:list,remoteListId:list,name:'Список',mode:'all_purchased',
+      operationId:uuid(),createdAt:Date.now()},true)
+    await legacy.close()
+    const db=createStorage(name,true)
+    try{
+      const rpc=vi.fn()
+      await expect(flushScOrdinary(db,{rpc} as never,account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
+      expect(rpc).not.toHaveBeenCalled()
+      expect(await db.readAccountCompletionRequests(account)).toHaveLength(1)
+      expect(await db.readAccountItems(account)).toEqual([item])
+    }finally{await db.close()}
+  })
+})
