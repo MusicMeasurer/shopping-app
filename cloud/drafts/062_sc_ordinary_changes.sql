@@ -5,6 +5,9 @@ set local lock_timeout='5s';
 
 do $$
 begin
+  perform shoppingapp_sync.assert_gc_operator();
+  perform shoppingapp_sync.assert_v2_catalog(true);
+  perform shoppingapp_sync.assert_gc_collector();
   if not exists(select from shoppingapp_sync.protocol where singleton and phase='v2')
     or not exists(select from shoppingapp_sync.evidence_gc_control where singleton and not enabled)
     or to_regprocedure('public.recheck_e4_list_intent_v2(uuid,uuid,uuid,uuid,bigint)') is null
@@ -241,6 +244,9 @@ begin
     end if;
   end if;
   if not creating then
+    if exists(select from public.e4_archive_items ai join public.e4_archive_completions ac on ac.id=ai.completion_id
+      where ac.owner_id=actor and ai.source_item_id=i.id)
+    then return jsonb_build_object('list_id',l.id,'item_id',i.id,'outcome','noop','reason','item_terminal','snapshot',null); end if;
     if action='item.add' and public.e4_item_name_key(i.name)<>public.e4_item_name_key(new_name) then
       return jsonb_build_object('list_id',l.id,'item_id',i.id,'outcome','noop','reason','identity_exists','snapshot',to_jsonb(i));
     end if;
@@ -322,9 +328,12 @@ begin
   then raise exception 'Invalid batch size' using errcode='22023'; end if;
 
   for op in select value from jsonb_array_elements(p_operations) loop
+    if jsonb_typeof(op) is distinct from 'object'
+    then return jsonb_build_object('status','update_required','results','[]'::jsonb); end if;
     action:=op->>'kind'; patch:=op->'patch';
-    if jsonb_typeof(op) is distinct from 'object' or jsonb_typeof(patch) is distinct from 'object'
-      or not (op ?& array['operation_id','kind','list_id','changed_at','patch'])
+    if jsonb_typeof(patch) is distinct from 'object'
+    then return jsonb_build_object('status','update_required','results','[]'::jsonb); end if;
+    if not (op ?& array['operation_id','kind','list_id','changed_at','patch'])
       or op-array['operation_id','kind','list_id','item_id','changed_at','patch']<>'{}'::jsonb
       or action is null or action not in ('list.create','list.update','item.add','item.update','item.delete')
       or (action like 'item.%') is distinct from (op ? 'item_id')

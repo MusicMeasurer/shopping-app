@@ -2,6 +2,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 from test_e4_sync_intent_concurrency import sql, wait_for
@@ -56,8 +57,17 @@ def check(owner, op, expected, **fields):
 def main():
     if os.environ.get("PGHOST") not in {"localhost", "127.0.0.1"} or os.environ.get("PGDATABASE") != "shoppingapp_recovery_ci":
         raise RuntimeError("Only disposable recovery database is allowed")
-    a,b=uid(),uid()
-    l1,l2,i1,i2=uid(),uid(),uid(),uid()
+    a,b,legacy=uid(),uid(),uid()
+    l1,l2,i1,i2,old_list,old_item=uid(),uid(),uid(),uid(),uid(),uid()
+    # Establish actual legacy values before applying the forward migration.
+    sql(f"""INSERT INTO auth.users(id) VALUES ('{legacy}');
+      INSERT INTO public.shopping_lists(id,owner_id,name) VALUES ('{old_list}','{legacy}','Pre-SC');
+      INSERT INTO public.shopping_items(id,list_id,name) VALUES ('{old_item}','{old_list}','Pre-SC item');""")
+    old_l=sql(f"SELECT to_jsonb(l) FROM public.shopping_lists l WHERE id='{old_list}';")
+    old_i=sql(f"SELECT to_jsonb(i) FROM public.shopping_items i WHERE id='{old_item}';")
+    sql(Path("cloud/drafts/062_sc_ordinary_changes.sql").read_text())
+    assert json.loads(sql(f"SELECT to_jsonb(l)-'field_changed_at' FROM public.shopping_lists l WHERE id='{old_list}';"))==json.loads(old_l)
+    assert json.loads(sql(f"SELECT to_jsonb(i) FROM public.shopping_items i WHERE id='{old_item}';"))==json.loads(old_i)
     sig="public.push_e4_account_changes_v3(uuid,integer,jsonb)"
     assert sql(f"""SELECT has_function_privilege('authenticated','{sig}','execute')
       AND NOT has_function_privilege('anon','{sig}','execute')
@@ -74,11 +84,22 @@ def main():
     def add(lid,iid,name,t=10,purchased=False,quantity=None,unit=None):
         return operation("item.add",lid,t,{"name":name,"purchased":purchased,"quantity":quantity,"unit":unit},iid)
     try:
+        # The old stored timestamp is the lower bound, not an invented
+        # migration-time client clock. A later real UTC change is accepted.
+        old_edit=operation("list.update",old_list,10,{"name":"Too old"})
+        old_edit["changed_at"]="2000-01-01T00:00:00Z"
+        check(legacy,old_edit,"noop")
+        old_mark=operation("item.update",old_list,10,{"purchased":True},old_item)
+        old_mark["changed_at"]="2000-01-01T00:00:00Z"
+        check(legacy,old_mark,"noop")
+        check(legacy,operation("list.update",old_list,10,{"name":"New UTC"}),"applied")
+        check(legacy,operation("item.update",old_list,10,{"purchased":True},old_item),"applied")
         # Whole incompatible envelope has no effect, even when first entry valid.
         first=operation("list.create",l1,10,{"name":"SC milk","symbol":"🛒"})
         before=(cursor(),receipt_count())
         assert batch(a,first,version=2)["status"]=="update_required"
         assert batch(a,first,{"operation_id":uid(),"kind":"add"})["status"]=="update_required"
+        assert batch(a,first,42)["status"]=="update_required"
         assert (cursor(),receipt_count())==before
         assert sql(f"SELECT count(*) FROM public.shopping_lists WHERE id='{l1}';")=="0"
 
@@ -212,13 +233,25 @@ def main():
         assert result["outcome"]=="applied" and result["item_id"]==p1
         assert row("shopping_items",p1)["purchased"] is False
         assert sql(f"SELECT count(*) FROM public.shopping_items WHERE list_id='{r1}' AND deleted_at IS NULL;")=="1"
-        # Deletion guard is used even when calling the RPC directly under role.
-        # Use the existing tombstone schema/guard rather than change Auth data.
-        assert sql(f"SELECT count(*) FROM shoppingapp_sync.sc_receipt WHERE owner_id='{a}';")!="0"
+        # A blocked account cannot send new work OR replay a receipt.
+        sql(f"INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('{a}');")
+        before=(cursor(),receipt_count())
+        for op in (first,operation("list.update",l1,50,{"symbol":"🛒"})):
+            try:
+                authenticated(a,statement(a,[op]))
+            except AssertionError as e:
+                assert "Account unavailable" in str(e)
+            else:
+                raise AssertionError("Blocked account accepted")
+        assert (cursor(),receipt_count())==before
+        sql(f"SELECT shoppingapp_deletion.finish_one();")
+        assert sql(f"SELECT count(*) FROM auth.users WHERE id='{a}';")=="0"
+        assert receipt_count()=="0"
+        assert row("shopping_lists",foreign)==snapshot
         print("SC-2: UTC LWW, uniqueness, terminal identity, replay, rollback, feed, ACL and concurrent commits passed",flush=True)
     finally:
-        sql(f"DELETE FROM auth.users WHERE id IN ('{a}','{b}');")
-    assert sql(f"SELECT count(*) FROM shoppingapp_sync.sc_receipt WHERE owner_id IN ('{a}','{b}');")=="0"
+        sql(f"DELETE FROM auth.users WHERE id IN ('{a}','{b}','{legacy}');")
+    assert sql(f"SELECT count(*) FROM shoppingapp_sync.sc_receipt WHERE owner_id IN ('{a}','{b}','{legacy}');")=="0"
 
 
 if __name__=="__main__":
