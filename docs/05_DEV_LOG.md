@@ -588,4 +588,4 @@
 
 
 **04.12 · SC-1–3 приняты:** [e33211d, доказательства](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-accepted-20261204).
-**SC-4:** [SC-4 кандидат](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-candidate-20261204) 95d0854; SQL 063 принят на 2ec2a75, exact WebKit/повтор account-email открыты. Lab 061. [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC4_CHECKPOINT_20261204/05_DEV_LOG.md), ref 9f525566, blob 4c977671d136910a2531afcf17c135fd3afead25.
+**SC-4:** [SC-4 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-accepted-20261204) 95d0854; exact integration 3/3, recovery 72/73 success. Далее SC-5. Lab 061. [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC4_CHECKPOINT_20261204/05_DEV_LOG.md), ref 9f525566, blob 4c977671d136910a2531afcf17c135fd3afead25.

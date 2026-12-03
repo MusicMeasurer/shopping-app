@@ -479,3 +479,5 @@ IndexedDB v20 сохраняет текущие stores и данные, доба
 ## 04.12 · SC-4 candidate
 
 063 расширяет v3 batch и общий private receipt ledger составными list.complete/list.delete; фиксированный состав и выбранный архив, строго более свежие UTC clocks, постоянный список остаётся после завершения, атомарное удаление списка с guard всех активных покупок, архив не меняется задним числом. В клиенте accountCompletionRequests — физический носитель shared logical outbox, claim и sender общие; canonical rebind только до claim, exact replay, отдельная проверка архивной квитанции по operationId/идентификаторам/значениям; current snapshot + receipt/archive/project в локальной транзакции. Новый режим gated off; legacy writers до SC-7. [SC-4 кандидат](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-candidate-20261204). Managed lab 061, публикация отдельно.
+
+**SC-4 принят в согласованном изолированном объёме:** 95d0854, exact integration 3/3 (account-email повтор 25/25) и recovery 72/73 success. [SC-4 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-accepted-20261204). SC-5 далее; managed DDL/Hosted/publish отдельно.
