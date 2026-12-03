@@ -110,3 +110,23 @@ it('fences pre-consent v13 tabs before any profile can be transferred', async ()
   expect(await storage.readProfileItems(source)).toEqual([item])
   await storage.close()
 })
+
+
+it('SC-5 refuses a legacy pending profile transfer without reinterpreting its source',async()=>{
+  const name='sc5-legacy-'+crypto.randomUUID(),account=crypto.randomUUID()
+  const old=createStorage(name,false)
+  const source=await old.migrateLegacyGuestToProfile()
+  await old.markGuestCutoverReady()
+  const item=createItem('groceries','Preserve source')
+  await old.saveProfileItem(source,item)
+  await old.ensureVerifiedAccountProfile(account,{sourceProfileId:source,collisionMode:'separate'})
+  const [before]=await old.readGuestImports(account)
+  await old.close()
+  const storage=createStorage(name,true)
+  try{
+    await expect(storage.stageScGuestImports(account,()=>true)).rejects.toMatchObject({code:'SC_UPDATE_REQUIRED'})
+    await expect(storage.claimScBatch(account,new Set(),undefined,undefined,()=>true)).rejects.toMatchObject({code:'SC_UPDATE_REQUIRED'})
+    expect(await storage.readGuestImports(account)).toEqual([before])
+    expect(await storage.readProfileItems(source)).toEqual([item])
+  }finally{await storage.close()}
+})

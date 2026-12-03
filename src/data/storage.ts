@@ -1332,7 +1332,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId),
           tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
         if(scWork(ds,ms,ops,rs,legacy).some(w=>w.state.rejected))throw new ScUpdateRequired()
-        let sequence=Math.max(0,...scWork(ds,ms,ops,rs,legacy).map(w=>w.state.sequence))
+        let sequence=scWork(ds,ms,ops,rs,legacy).reduce((max,w)=>Math.max(max,w.state.sequence),0)
         for(const batch of batches){
           const state=batch.sc!
           if(state.staged)continue
@@ -1380,7 +1380,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     async confirmGuestImport(batch: GuestImport, mappings: readonly {
       id: string; name: string; kind: 'permanent' | 'oneoff'; position: number; symbol?: string
-    }[], items: readonly { item: Item; version: number }[], confirmedArchive?: CloudArchiveCompletion[]): Promise<void> {
+    }[], items: readonly { item: Item; version: number }[], confirmedArchive?: CloudArchiveCompletion[],isActive:()=>boolean=()=>true): Promise<void> {
       const tx = (await database).transaction(['accountDeletions', 'accountArchiveCache', 'guestImports', 'accountListMappings', 'accountItems', 'accountItemVersions', 'localProfileRegistry', 'profileCutover', 'profileLists', 'profileItems', 'profileArchives', 'profilePendingOperations'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(batch.accountId)) throw new Error('Account data was deleted')
       const done = tx.done
@@ -1391,7 +1391,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           throw new Error('Guest import ownership changed')
         if (!current.imported) {
           if(scMode){
-            if(!current.sc?.staged||current.sc.pending.length||!batch.sc||stableIntentJson(current.sc)!==stableIntentJson(batch.sc)||
+            if(!isActive()||!current.sc?.staged||current.sc.pending.length||!batch.sc||stableIntentJson(current.sc)!==stableIntentJson(batch.sc)||
               current.sc.receipts.length!==current.lists.length+current.items.length||mappings.length||items.length||
               !confirmedArchive||confirmedArchive.length!==current.archives.length)throw new Error('SC transfer is not fully confirmed')
             for(const [index,source] of current.archives.entries()){
@@ -1447,6 +1447,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             await tx.objectStore('localProfileRegistry').put({ key: 'device', registry })
             await markListsChanged(tx.objectStore('localProfileRegistry'), { accountId: batch.accountId })
           }
+          if(scMode&&!isActive())throw new Error('Transfer identity changed')
           await tx.objectStore('guestImports').put({ ...current, imported: true, lists: [], items: [], archives: [] })
         }
         await done
@@ -2470,11 +2471,14 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           return snapshot ? [{ ...snapshot, pending: true }] : []
         })
       const transfers = imports.filter(batch => batch.archiveOnly && !batch.imported && batch.accountId === accountId)
-        .flatMap(batch => batch.archives.map((row, index): CloudArchiveCompletion => ({
-          id: `${batch.operationId}:${index}`, pending: true, sourceListId: row.sourceListId,
+        .flatMap(batch => batch.archives.flatMap((row,index):CloudArchiveCompletion[]=>{
+          const history=batch.sc?.history[index]
+          if(history&&confirmedOperations.has(history.operationId))return []
+          return [{
+          id: `${batch.operationId}:${index}`, operationId:history?.operationId,pending:true,sourceListId:history?.sourceListId??row.sourceListId,
           sourceListName: row.name, completedAt: new Date(row.completedAt).toISOString(),
           items: row.items.map((item, ordinal) => ({ name: item.name, quantity: item.quantity ?? null, unit: item.unit ?? null, ordinal })),
-        })))
+        }]}))
       const snapshots = [...pending, ...transfers, ...confirmed]
         .sort((left, right) => Date.parse(right.completedAt) - Date.parse(left.completedAt))
       const unsent = requests.filter(request => request.fromLocalCopy && !isCandidateListIntent(request) &&

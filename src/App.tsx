@@ -1054,12 +1054,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const canEditList = accountId === null || !!onChangeCloudList
   const operations = localCopy ? [] : listOperations
   const isDraft = (id: ListId) => drafts.some(draft => draft.id === id)
-  const canEditMetadata = (id: ListId) => isDraft(id) ? (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict) : canEditList
+  const canEditMetadata = (id: ListId) => isDraft(id) ? (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict && !row.sc?.importId) : canEditList
   const canWriteItems = (id: ListId) => accountId === null || !!cloudBoundLists[id] || isDraft(id)
   const listActionsBusy = changingList || cloudListBusy
   const listMutationBusy = shopping.loading || shopping.busy || listActionsBusy || creatingList
   function listLocked(id: ListId) {
-    return mergedLists.has(id) || pendingCompletions.has(id) || operations.some(operation => operation.localListId === id && (operation.phase !== 'error' || !!operation.retry)) ||
+    return drafts.some(row=>row.id===id&&!!row.sc?.importId)||mergedLists.has(id) || pendingCompletions.has(id) || operations.some(operation => operation.localListId === id && (operation.phase !== 'error' || !!operation.retry)) ||
       syncView.inventory.some(row => row.listIds.includes(id) && (row.listAction === 'delete' || row.listAction === 'complete' || row.listAction === 'archive_purchased' || row.listAction === 'merge'))
   }
   const displayedOperations = operations.filter(operation => !operation.fromLocalCopy || operation.phase === 'error')

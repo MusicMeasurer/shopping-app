@@ -1040,9 +1040,9 @@ test.describe('SC-5 isolated transfer',()=>{
           const old=Date.parse('2025-01-01T00:00:00Z')
           const item=(name:string,quantity=1)=>({id:crypto.randomUUID(),listId:'groceries',name,quantity,unit:'л',purchased:true,createdAt:old})
           await db.saveProfileItems(source,Array.from({length:507},(_,i)=>item('История '+i)))
-          await db.completeProfileList(source,'groceries',crypto.randomUUID(),old,'all_purchased')
+          await db.completeProfileList(source,'groceries','46000000-0000-4000-8000-000000000501',old,'all_purchased')
           await db.saveProfileItems(source,[item('История 0')])
-          await db.completeProfileList(source,'groceries',crypto.randomUUID(),old+1000,'all_purchased')
+          await db.completeProfileList(source,'groceries','46000000-0000-4000-8000-000000000502',old+1000,'all_purchased')
           await db.saveProfileItems(source,[item('Молоко',2),item('Новая правка',2),item('Локальная покупка',3)])
           await db.ensureVerifiedAccountProfile(f.accountId,{sourceProfileId:source,scConsent:true})
           const verify=async()=>true
@@ -1107,6 +1107,31 @@ test.describe('SC-5 isolated transfer',()=>{
       expect(sql(`SELECT quantity FROM public.shopping_items WHERE id='${future}';`)).toBe('9.000')
       expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}' AND i.source_item_id IS NULL;`)).toBe('508')
       expect(sql(`SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='${otherId}';`)).toBe('0')
+
+      // The separate "preserve archive on profile deletion" path uses the
+      // same historical worker, but no ordinary active mutation.
+      const sentBefore=activeAttempts.length
+      const archiveOnly=await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName,true)
+        try{
+          const source=crypto.randomUUID()
+          const registry=await db.createLocalProfile(source,Date.now())
+          const target=registry.profiles.find(p=>p.cloudAccountId===f.accountId)!
+          const list=(await db.readProfileLists(source))[0]
+          const item={id:crypto.randomUUID(),listId:list.id,name:'История другого профиля',purchased:true,createdAt:Date.now()}
+          await db.saveProfileItem(source,item)
+          await db.completeProfileList(source,list.id,crypto.randomUUID(),Date.now())
+          await db.deleteLocalProfile(source,source,{archiveCount:1,hasMarked:false,target:{id:target.id,accountId:f.accountId}})
+          const [pending]=await db.readGuestImports(f.accountId)
+          await r.syncScGuestImports(db,r.makeRecoverySqlClient(),f.accountId,()=>true,async()=>true)
+          return {pending,imports:await db.readGuestImports(f.accountId),archive:await db.readAccountArchive(f.accountId)}
+        }finally{await db.close()}
+      },fixture)
+      expect(archiveOnly.pending.archiveOnly).toBe(true)
+      expect(archiveOnly.pending.sc?.version).toBe(3)
+      expect(archiveOnly.imports).toEqual([])
+      expect(archiveOnly.archive?.some(a=>a.items.some(i=>i.name==='История другого профиля'))).toBe(true)
+      expect(activeAttempts).toHaveLength(sentBefore)
     }finally{
       for(const owner of [accountId,otherId]){
         sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${owner}'); SELECT shoppingapp_deletion.finish_one();`)

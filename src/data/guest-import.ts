@@ -128,7 +128,7 @@ export async function syncScGuestImports(storage:Storage,client:Pick<SupabaseCli
       confirmed.push(archive)
     }
     await check()
-    await storage.confirmGuestImport(batch,[],[],confirmed)
+    await storage.confirmGuestImport(batch,[],[],confirmed,isActive)
     onReconciled()
   }
 }
