@@ -429,3 +429,5 @@
 **03.12 · SC-1 принят, SC-2 реализован в кандидате 6c634ee/062.** Integration unit/build и статические проверки success; обязательные WebKit и isolated recovery 47110246345 открыты. [Контракт/критерии](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-candidate-20261203). SC-3 не начат; lab 061, GC disabled, публикация отдельно.
 
 **03.12 · SC-2 повтор:** b0a08f7 исправляет несовместимость с 012 и fixture cleanup. Integration 47111208473 success 3/3; isolated recovery 47111208852 выполняется. SC-3 не начат.
+
+**03.12 · SC-2 закрыт в изолированном серверном объёме:** b0a08f7, recovery 47111208852 step 70 success; integration 47111208473 success 3/3, static/disposable/inventory success. [Итог](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-accepted-20261203). Далее SC-3, не начинался. Managed DDL, GC, публикация отдельно.
