@@ -46,14 +46,39 @@ describe('SC-3 ordinary outbox',()=>{
       expect(await reopened.readAccountItems(f.account)).toMatchObject([{id:f.item,purchased:true,quantity:3}])
     }finally{await reopened.close()}
   })
-  it('rejects incompatible local queues before transport, preserving all data',async()=>{
+  it('upgrades v25 data without translating or sending incompatible work',async()=>{
+    const name='sc3-upgrade-'+uuid(),account=uuid(),list=uuid(),item=uuid()
+    const old=createStorage(name,false)
+    const base={id:item,listId:list,name:'Сохранённая покупка',purchased:false,createdAt:Date.now()}
+    await old.bindAccountList(account,list,list)
+    await old.cacheAccountListMetadata(account,[{id:list,ownerId:account,name:'Список',kind:'permanent',position:0,revision:1,symbol:'🛒'}],{partial:true})
+    await old.saveAccountItem(account,base)
+    const legacy={kind:'upsert' as const,operationId:uuid(),item:base}
+    await old.enqueueAccountPending(account,legacy)
+    await old.close()
+    const db=createStorage(name,true)
+    try{
+      const rpc=vi.fn()
+      await expect(flushScOrdinary(db,{rpc} as never,account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
+      expect(rpc).not.toHaveBeenCalled()
+      expect(await db.readAccountPending(account)).toEqual([legacy])
+      expect(await db.readAccountItems(account)).toEqual([base])
+    }finally{await db.close()}
+  })
+  it('does not resurrect a purchase deleted while its earlier receipt was in flight',async()=>{
     const f=await setup()
     try{
-      await f.db.enqueueAccountPending(f.account,{kind:'upsert',operationId:uuid(),item:f.base})
-      const rpc=vi.fn()
-      await expect(flushScOrdinary(f.db,{rpc} as never,f.account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
-      expect(rpc).not.toHaveBeenCalled()
-      expect(await f.db.readAccountPending(f.account)).toHaveLength(1)
+      await f.db.importRemoteOnlyBatch(f.account,f.list,[{version:1,item:f.base}])
+      await f.db.saveScItemChanges(f.account,[{...f.base,purchased:true}],true)
+      const rpc=vi.fn(async(_method:string,args:Record<string,unknown>)=>{
+        const [cmd]=args.p_operations as ScCommand[]
+        await f.db.applyAccountFeed(f.account,undefined,'2',[{entity:'item',listId:f.list,itemId:f.item,item:null}],false,()=>true)
+        return {data:{status:'ok',results:[receipt(cmd,row(f,2,true))]},error:null}
+      })
+      await flushScOrdinary(f.db,{rpc} as never,f.account,()=>true)
+      expect(await f.db.readScQueue(f.account)).toEqual([])
+      expect(await f.db.readAccountItems(f.account)).toEqual([])
+      await expect(f.db.saveScItemChanges(f.account,[f.base])).rejects.toThrow('Товар недоступен')
     }finally{await f.db.close()}
   })
   it('makes server update-required durable and does not retry it',async()=>{
