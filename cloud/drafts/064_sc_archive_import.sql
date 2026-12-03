@@ -56,8 +56,8 @@ begin
     return prior.result;
   end if;
   -- Same source/import identity may not acquire a different operation ID.
-  if exists(select from shoppingapp_sync.sc_receipt where owner_id=actor and payload->>'kind'='archive.import'
-    and payload->'snapshot'->>'source_key'=p_snapshot->>'source_key')
+  if exists(select from shoppingapp_sync.sc_receipt r where r.owner_id=actor and r.payload->>'kind'='archive.import'
+    and r.payload->'snapshot'->>'source_key'=p_snapshot->>'source_key')
   then raise exception 'Historical source already imported' using errcode='22023'; end if;
   insert into public.e4_archive_completions(owner_id,source_list_id,source_list_name,operation_id,completed_at)
     values(actor,source_id,p_snapshot->>'name',p_operation,stamp) returning id into archive_id;
