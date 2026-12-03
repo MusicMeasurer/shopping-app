@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { cloudListSortEnabled, isItemSort, isSortRevision, type ListSortPreference } from '../domain/list-sort'
+import { isItemSort, isSortRevision, type ListSortPreference } from '../domain/list-sort'
 import { cloudListSymbolsEnabled, isListSymbol } from '../domain/list-symbols'
 
 /** E4 cloud metadata is read-only until a versioned server mutation protocol is verified. */
@@ -52,7 +52,7 @@ export async function fetchCloudListMetadata(
   const rows: unknown[] = []
   for (let from = 0; ; from += 500) {
     const { data, error } = await client.from('shopping_lists')
-      .select((cloudListSymbolsEnabled() ? 'id,owner_id,name,kind,position,revision,symbol' : 'id,owner_id,name,kind,position,revision') + (cloudListSortEnabled() ? ',sort_mode,sort_revision' : ''))
+      .select((cloudListSymbolsEnabled() ? 'id,owner_id,name,kind,position,revision,symbol' : 'id,owner_id,name,kind,position,revision'))
       .eq('owner_id', accountId)
       .is('deleted_at', null)
       .order('position', { ascending: true })
@@ -63,7 +63,6 @@ export async function fetchCloudListMetadata(
     if (!data || data.length < 500) {
       const parsed = parseCloudListMetadata(rows, accountId)
       if (cloudListSymbolsEnabled() && parsed.some(row => row.symbol === undefined)) throw new Error('Missing cloud list symbol')
-      if (cloudListSortEnabled() && parsed.some(row => row.sortMode === undefined)) throw new Error('Missing cloud list sort preference')
       return parsed
     }
   }

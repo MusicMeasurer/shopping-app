@@ -1,5 +1,3 @@
-import { cloudListSortEnabled } from './domain/list-sort'
-import { syncAccountListSorts } from './data/cloud-list-sort'
 import { createLateOperationActions, reconsiderLateItemDelete } from './data/late-operation-review'
 import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
@@ -1515,12 +1513,6 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             setCloudLists(rows => rows.some(row => row.id === remote.id) ? rows : [...rows, { id: remote.id, name: remote.name }])
           }
         }
-        if (cloudListSortEnabled() && (await storage.readPendingAccountListSorts(accountId)).some(op => !onlyListId || op.localListId === onlyListId)) {
-          if (await verifiedAccountId(client) !== accountId || !stillActive()) return
-          const sortResult = await syncAccountListSorts(storage,client,accountId,()=>stillActive()&&navigator.onLine,onlyListId,()=>setWorkspaceRevision(value=>value+1))
-          if (!stillActive()) return
-          if (sortResult.failed) setCompletionError('Не удалось синхронизировать сортировку. Повторите синхронизацию.')
-        }
         if (!await syncLocalListChanges(accountId, client, stillActive, onlyListId,()=>{retry=true})) return
         if (!await syncQueuedListMerges(accountId, client, stillActive, onlyListId)) return
         const draftIds = new Set((await storage.readAccountDraftLists(accountId)).map(draft => draft.id))
@@ -2252,9 +2244,9 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         }
       } : undefined}
       cloudBoundLists={currentAccount ? cloudBindings : offlineLists?.accountId === offlineAccount ? offlineLists?.bindings : {}}
-      cloudMerge={currentAccount && client ? cloudListMergeActions(currentAccount, client) : undefined}
       onCreateCloudList={currentAccount && readyAccount === currentAccount ? addCloudList : undefined}
       onChangeCloudList={currentAccount && readyAccount === currentAccount && cloudMetadata ? async (id, action, value) => {
+        if (action === 'kind' || action === 'reorder') return false
         const row = cloudMetadata.find(list => list.id === (cloudBindings[id] ?? id))
         if (!row) return false
         if(listIntentCandidateEnabled || action === 'symbol' && cloudListSymbolsEnabled()){
@@ -2266,11 +2258,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           return true
         }
         if (action === 'symbol') return false
-        if (action === 'reorder') {
-          const target = cloudMetadata.find(list => list.id === (cloudBindings[value] ?? value))
-          return target ? !!await changeCloudMetadata(row, { action, position: target.position }) : false
-        }
-        return !!await changeCloudMetadata(row, action === 'rename' ? { action, name: value.trim() } : { action, kind: value === 'oneoff' ? 'oneoff' : 'permanent' })
+        return !!await changeCloudMetadata(row, { action: 'rename', name: value.trim() })
       } : undefined}
       cloudListBusy={cloudMutationBusy || cloudLoading}
       cloudListError={cloudMetadataError}
@@ -2350,28 +2338,20 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     {showLabControls && client && currentAccount && <section aria-label="Облачные списки">
       <details><summary>Служебные операции облака</summary>
       <button type="button" disabled={cloudLoading || !currentAccount} onClick={() => void loadCloudMetadata()}>
-        Проверить типы и порядок облачных списков
+        Проверить метаданные облачных списков
       </button>
       {cloudMetadataError && <p role="alert">{cloudMetadataError}</p>}
       {cloudMetadata && <section aria-label="Проверенные метаданные облачных списков">
         <h3>Списки аккаунта</h3>
         <p>Изменения доступны только при установленном серверном контракте E4. При ошибке данные не перезаписываются; сначала проверьте состояние облака.</p>
         {cloudMetadata.length === 0 ? <p>Облачных списков пока нет.</p> :
-          <ul>{cloudMetadata.map((row, index) => <li key={row.id}>
-            {row.name} — {row.kind === 'oneoff' ? 'разовый' : 'постоянный'} · позиция {row.position} · версия {row.revision}
+          <ul>{cloudMetadata.map(row => <li key={row.id}>
+            {row.name} · версия {row.revision}
             <button type="button" disabled={cloudMutationBusy || cloudLoading} onClick={() => {
               const name = window.prompt('Новое название списка', row.name)
               if (name !== null && name.trim() && name.trim() !== row.name)
                 void changeCloudMetadata(row, { action: 'rename', name: name.trim() })
             }}>Переименовать облачный список</button>
-            <button type="button" disabled={cloudMutationBusy || cloudLoading}
-              onClick={() => void changeCloudMetadata(row, { action: 'kind', kind: row.kind === 'oneoff' ? 'permanent' : 'oneoff' })}>
-              Сделать {row.kind === 'oneoff' ? 'постоянным' : 'разовым'}
-            </button>
-            <button type="button" disabled={cloudMutationBusy || cloudLoading || index === 0}
-              onClick={() => void changeCloudMetadata(row, { action: 'reorder', position: cloudMetadata[index - 1].position })}>Выше</button>
-            <button type="button" disabled={cloudMutationBusy || cloudLoading || index === cloudMetadata.length - 1}
-              onClick={() => void changeCloudMetadata(row, { action: 'reorder', position: cloudMetadata[index + 1].position })}>Ниже</button>
           </li>)}</ul>}
       </section>}
       </details>

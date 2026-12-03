@@ -1,11 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { cloudListSortEnabled } from '../domain/list-sort'
-import { isListSymbol } from '../domain/list-symbols'
+import { cloudListSymbolsEnabled, isListSymbol } from '../domain/list-symbols'
 import { parseCloudListMetadata, type CloudListMetadata } from './e4-cloud-list-metadata'
 
-// 059 stays disabled until 057/058/059 and semantic v2 are verified.
+// Creation depends on symbols and verified v2, not on presentation sorting.
 export function cloudListEquivalenceEnabled():boolean {
-  return import.meta.env.VITE_CLOUD_LIST_EQUIVALENCE==='true' && cloudListSortEnabled() &&
+  return import.meta.env.VITE_CLOUD_LIST_EQUIVALENCE==='true' && cloudListSymbolsEnabled() &&
+    import.meta.env.VITE_LIST_INTENTS_V2==='true' &&
     (import.meta.env.VITE_SYNC_EVENTS==='true' ||
       import.meta.env.VITE_SUPABASE_URL==='https://gmrqeubhotjpmtwokfeq.supabase.co')
 }
@@ -117,13 +117,12 @@ export function parseListCreationReceipt(raw:unknown,intent:ListCreationIntent,d
     position:row.position,revision:row.revision,sort_mode:row.sort_mode,sort_revision:row.sort_revision
   }],intent.accountId)
   if (metadata.id!==candidate.id||metadata.revision!==candidate.revision||
-      metadata.name!==candidate.name||metadata.kind!==candidate.kind||metadata.symbol!==candidate.symbol||
-      metadata.sortMode===undefined||metadata.sortRevision===undefined)
+      metadata.name!==candidate.name||metadata.kind!==candidate.kind||metadata.symbol!==candidate.symbol)
     throw new Error('List creation candidate mismatch')
   const sameName=listEquivalenceNameKey(candidate.name)===listEquivalenceNameKey(intent.name)
   const same=sameListProperties(candidate,intent)
   const fresh=(name:string)=>outcome==='created'&&candidate.name===name&&candidate.kind===intent.kind&&
-    candidate.symbol===intent.symbol&&candidate.revision===0&&metadata.sortMode==='recent'&&metadata.sortRevision===0
+    candidate.symbol===intent.symbol&&candidate.revision===0
   if (!decision) {
     if (!(fresh(intent.name)||outcome==='equivalent'&&same||outcome==='conflict'&&sameName&&!same))
       throw new Error('Unconfirmed list creation outcome')
@@ -202,13 +201,13 @@ export async function readListCreationTarget(client:Pick<SupabaseClient,'from'>,
   assertIntent(intent)
   if(receipt.metadata.ownerId!==intent.accountId||receipt.outcome==='conflict')throw new Error('Invalid list creation target')
   const {data,error}=await client.from('shopping_lists')
-    .select('id,owner_id,name,kind,symbol,position,revision,sort_mode,sort_revision,updated_at')
+    .select('id,owner_id,name,kind,symbol,position,revision,updated_at')
     .eq('id',receipt.metadata.id).eq('owner_id',intent.accountId).is('deleted_at',null).maybeSingle()
   if(error)throw error
   if(!data)throw new Error('Список-получатель больше недоступен. Требуется сверка.')
   const [metadata]=parseCloudListMetadata([data],intent.accountId)
   if(metadata.id!==receipt.metadata.id||metadata.revision<receipt.metadata.revision||
-    metadata.symbol===undefined||metadata.sortMode===undefined||metadata.sortRevision===undefined)
+    metadata.symbol===undefined)
     throw new Error('List creation target changed')
   return metadata
 }

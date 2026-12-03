@@ -1765,7 +1765,7 @@ export function createStorage(name = 'shopping-app') {
         for (const row of rows) {
           if (mode !== 'archive_purchased' || row.record.purchased) await tx.objectStore('profileItems').delete(row.key)
         }
-        if (mode !== 'archive_purchased' && list.record.kind === 'oneoff') await tx.objectStore('profileLists').delete(key)
+        if (list.record.kind === 'oneoff') await tx.objectStore('profileLists').put({ ...list, record: { ...list.record, kind: 'permanent' } })
         await markListsChanged(tx.objectStore('localProfileRegistry'), { profileId })
         await done
       } catch (error) {
@@ -1879,7 +1879,7 @@ export function createStorage(name = 'shopping-app') {
         for (const item of items) {
           if (mode !== 'archive_purchased' || item.purchased) await tx.objectStore('items').delete(item.id)
         }
-        if (mode !== 'archive_purchased' && list.kind === 'oneoff') await tx.objectStore('lists').delete(list.id)
+        if (list.kind === 'oneoff') await tx.objectStore('lists').put({ ...list, kind: 'permanent' })
       })
     },
     async read(): Promise<Item[]> { return (await database).getAll('items') },

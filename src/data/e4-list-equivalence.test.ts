@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createEquivalentCloudList, firstFreeListConflictName, inspectCloudListCreation, parseListCreationReceipt,
+import { cloudListEquivalenceEnabled, createEquivalentCloudList, firstFreeListConflictName, inspectCloudListCreation, parseListCreationReceipt,
   resolveCloudListCreation, sameListProperties, type ListCreationDecision, type ListCreationIntent } from './e4-list-equivalence'
 
 const accountId='90000000-0000-4000-8000-000000000001'
@@ -88,4 +88,16 @@ it('validates a durable rejected decision instead of treating it as a new choice
   })
   for(const bad of [{...rejected,operation_id:alternate},{...rejected,owner_id:alternate},{...rejected,reason:'changed'}])
     await expect(resolveCloudListCreation(client(bad).client,intent,decision)).rejects.toThrow('Invalid list decision rejection')
+})
+
+
+it('keeps verified list creation independent of cloud sorting', () => {
+  vi.stubEnv('VITE_CLOUD_LIST_EQUIVALENCE','true')
+  vi.stubEnv('VITE_CLOUD_LIST_SYMBOLS','true')
+  vi.stubEnv('VITE_LIST_INTENTS_V2','true')
+  vi.stubEnv('VITE_SYNC_EVENTS','true')
+  vi.stubEnv('VITE_CLOUD_LIST_SORT','false')
+  try { expect(cloudListEquivalenceEnabled()).toBe(true) } finally { vi.unstubAllEnvs() }
+  const {sort_mode:_mode,sort_revision:_revision,...receipt}=wire('created',{...incoming,id:target,revision:0})
+  expect(parseListCreationReceipt(receipt,intent).metadata.id).toBe(target)
 })
