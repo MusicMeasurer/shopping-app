@@ -435,3 +435,5 @@
 **04.12 · SC-3:** e33211d, новая клиентская очередь 062, первый isolated WebKit и integration success; повтор exact 47187269021/47187269050 открыт. [Контрольная точка](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-candidate-20261204). Lab 061. SC-4 не начат.
 
 **04.12 · SC-3 закрыт в согласованном изолированном объёме:** e33211d, integration 47187269050 3/3, recovery 47187269021 steps 63–71 success. [Итог](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-accepted-20261204). SC-4 не начат; lab 061, GC и публикация без изменений.
+
+**04.12 · SC-4 реализован в кандидате 95d0854/063, приёмка открыта.** Серверная изолированная проверка 2ec2a75 успешна, итоговый integration 47193350747 (unit/build и e4-acceptance success, account-email повтор) и isolated recovery 47193350579 ещё не закрыты. [SC-4 кандидат](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc4-candidate-20261204). SC-5 не начинать до приёмки SC-4. Lab 061, GC и публикация без изменений.
