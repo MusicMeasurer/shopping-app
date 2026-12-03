@@ -174,10 +174,11 @@ begin
             lower(regexp_replace(new_name,'^[[:space:]]+|[[:space:]]+$','','g'))
       for update;
     if l.id is null then
-      insert into public.shopping_lists(id,owner_id,name,kind,position,symbol,created_at,field_changed_at)
+      -- 012 protects initial server-owned timestamps; priority is only in field_changed_at.
+      insert into public.shopping_lists(id,owner_id,name,kind,position,symbol,field_changed_at)
         values(list_key,actor,new_name,'permanent',
           (select coalesce(max(position),-1)+1 from public.shopping_lists where owner_id=actor and deleted_at is null),
-          new_symbol,stamp,jsonb_build_object('name',stamp,'symbol',stamp))
+          new_symbol,jsonb_build_object('name',stamp,'symbol',stamp))
         returning * into l;
       return jsonb_build_object('list_id',l.id,'outcome','applied','snapshot',to_jsonb(l));
     end if;

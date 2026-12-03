@@ -48,6 +48,13 @@ def one(owner, op):
 
 def check(owner, op, expected, **fields):
     result = one(owner, op)
+    if result["outcome"] == "error" and expected != "error":
+        # Reproduce unexpected domain rejection under the private writer in
+        # a rolled-back disposable fixture, without exposing SQLERRM to API.
+        sql(f"""BEGIN;
+          DO $ BEGIN PERFORM set_config('request.jwt.claim.sub','{owner}',true); END $;
+          SELECT shoppingapp_sync.apply_sc_change('{owner}',{literal(op)});
+          ROLLBACK;""")
     assert result["outcome"] == expected, result
     for key, value in fields.items():
         assert result.get(key) == value, result
@@ -250,7 +257,12 @@ def main():
         assert row("shopping_lists",foreign)==snapshot
         print("SC-2: UTC LWW, uniqueness, terminal identity, replay, rollback, feed, ACL and concurrent commits passed",flush=True)
     finally:
-        sql(f"DELETE FROM auth.users WHERE id IN ('{a}','{b}','{legacy}');")
+        for owner in (a,b,legacy):
+            if sql(f"SELECT count(*) FROM auth.users WHERE id='{owner}';")!="0":
+                sql(f"""INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('{owner}')
+                  ON CONFLICT (account_id) DO NOTHING;
+                  SELECT shoppingapp_deletion.finish_one();""")
+                assert sql(f"SELECT count(*) FROM auth.users WHERE id='{owner}';")=="0"
     assert sql(f"SELECT count(*) FROM shoppingapp_sync.sc_receipt WHERE owner_id IN ('{a}','{b}','{legacy}');")=="0"
 
 
