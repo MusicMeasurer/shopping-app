@@ -1,5 +1,5 @@
 import { createNamedList } from './quick-create-list'
-import { AUTH_TIMEOUT, UI_TIMEOUT } from './test-timeouts'
+import { AUTH_TIMEOUT, UI_TIMEOUT, REMOTE_UPDATE_TIMEOUT, INITIAL_SYNC_TIMEOUT } from './test-timeouts'
 import { expect, test, type Page } from '@playwright/test'
 
 const project = 'account-email-test.supabase.co'
@@ -669,56 +669,92 @@ for (const failLogout of [false, true]) test(`removing the authorized local copy
 
 test('recovers archive identity failure through common retry and resume without reload', async ({ page }) => {
   const calls = await mockCloud(page)
+  // Distinct server snapshots prove that each recovery actually read and
+  // applied the archive. A cleared error or a green profile is not proof.
+  const completionIds = ['46000000-0000-4000-8000-000000000311', '46000000-0000-4000-8000-000000000312']
+  const recoveredNames = ['Архив после ручного повтора', 'Архив после возврата']
+  let phase = 0
+  const archiveReads: number[] = []
+  await page.route(`**${fixturePath}/rest/v1/e4_archive_completions**`, async route => {
+    const requestedPhase = phase
+    archiveReads.push(requestedPhase)
+    await route.fulfill({ json: requestedPhase === 0 ? [] : [{
+      id: completionIds[requestedPhase - 1], source_list_id: '46000000-0000-4000-8000-000000000310',
+      source_list_name: 'Проверка восстановления архива', completed_at: '2026-11-27T03:00:00Z',
+    }] })
+  })
+  await page.route(`**${fixturePath}/rest/v1/e4_archive_items**`, async route => {
+    const filter = new URL(route.request().url()).searchParams.get('completion_id') ?? ''
+    await route.fulfill({ json: completionIds.flatMap((completion_id, i) => filter.includes(completion_id)
+      ? [{ completion_id, ordinal: 0, name: recoveredNames[i], quantity: null, unit: null }] : []) })
+  })
   await page.goto('/shopping-app/')
   const profile = page.locator('.profile-menu-trigger')
+  const sync = profile.locator('[data-sync]')
   await profile.click()
   await page.getByLabel('Email', { exact: true }).fill(email)
   await page.getByLabel('Пароль', { exact: true }).fill(password)
   await page.getByRole('button', { name: 'Войти', exact: true }).click()
   await page.getByRole('button', { name: 'Не синхронизировать', exact: true }).click()
   await expect(profile).toHaveAttribute('data-profile-mode', 'cloud')
-  const archive = page.getByRole('button', { name: /^Архив,/ })
-  await archive.click()
-  const load = page.getByRole('button', { name: 'Показать завершённые покупки', exact: true })
+  await page.getByRole('button', { name: /^Архив,/ }).click()
+  const archive = page.getByRole('region', { name: 'Архив покупок' })
+  const load = archive.getByRole('button', { name: 'Показать завершённые покупки', exact: true })
+  const error = archive.getByText('Аккаунт не подтверждён', { exact: true })
+  await expect(archive.getByText('В облачном архиве пока нет покупок.', { exact: true })).toBeVisible()
   await expect(load).toBeEnabled()
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'synced')
+  await expect(sync).toHaveAttribute('data-sync', 'synced')
   let fail = true
   await page.route(`**${fixturePath}/auth/v1/user**`, async route => {
     if (fail) await route.abort('failed')
     else await route.fallback()
   })
+  const expectFailure = async () => {
+    await load.click()
+    await expect(error).toBeVisible()
+    await expect(load).toBeEnabled()
+    await expect(sync).toHaveAttribute('data-sync', 'error')
+  }
+  const expectRecovery = async (target: number, start: number) => {
+    // Wait for this read's observable content and for the worker to settle;
+    // profile synchronization is independent of the archive request.
+    await expect(archive.getByText(recoveredNames[target - 1], { exact: true })).toBeVisible({ timeout: REMOTE_UPDATE_TIMEOUT })
+    await expect(load).toBeEnabled()
+    await expect(error).toHaveCount(0)
+    await expect(sync).toHaveAttribute('data-sync', 'synced')
+    expect(archiveReads).toContain(target)
+    expect(calls.slice(start).some(call => call.path === '/auth/v1/user')).toBe(true)
+    await expect(profile).toHaveAttribute('data-profile-mode', 'cloud')
+  }
   // A temporary client-side failure must not be treated as sign-out.
-  await load.click()
-  await expect(page.getByRole('region', { name: 'Архив покупок' }).getByText('Аккаунт не подтверждён', { exact: true })).toBeVisible()
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'error')
+  await expectFailure()
+  phase = 1
   fail = false
-  const start = calls.length
+  let start = calls.length
   await page.getByRole('region', { name: 'Ошибка синхронизации' }).getByRole('button', { name: 'Повторить', exact: true }).click()
-  await expect(page.getByRole('region', { name: 'Архив покупок' }).getByText('Аккаунт не подтверждён', { exact: true })).toHaveCount(0)
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'synced')
-  expect(calls.slice(start).some(call => call.path === '/auth/v1/user')).toBe(true)
-  expect(calls.slice(start).some(call => call.path === '/rest/v1/e4_archive_completions')).toBe(true)
-  await expect(load).toBeVisible()
-  // Reproduce another temporary error within the healthy 30s interval;
-  // The reconnect may arrive in the background. Only returning to the
-  // foreground may consume it and resume the same recovery.
+  await expectRecovery(1, start)
+
+  // A reconnect in the background must not consume the next recovery.
+  // Keep the previous archive snapshot visible until the foreground read.
   fail = true
-  await load.click()
-  await expect(page.getByRole('region', { name: 'Архив покупок' }).getByText('Аккаунт не подтверждён', { exact: true })).toBeVisible()
-  fail = false
+  await expectFailure()
+  await expect(archive.getByText(recoveredNames[0], { exact: true })).toBeVisible()
   await page.evaluate(() => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
     document.dispatchEvent(new Event('visibilitychange'))
-    window.dispatchEvent(new Event('online'))
   })
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'error')
+  phase = 2
+  fail = false
+  start = calls.length
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(sync).toHaveAttribute('data-sync', 'error')
+  expect(archiveReads).not.toContain(2)
   await page.evaluate(() => {
     Reflect.deleteProperty(document, 'visibilityState')
     document.dispatchEvent(new Event('visibilitychange'))
   })
-  await expect(page.getByRole('region', { name: 'Архив покупок' }).getByText('Аккаунт не подтверждён', { exact: true })).toHaveCount(0)
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync', 'synced')
-  await expect(load).toBeVisible()
+  await expectRecovery(2, start)
+  await expect(archive.getByText(recoveredNames[0], { exact: true })).toHaveCount(0)
   expect(calls.filter(call => call.path === '/auth/v1/logout')).toHaveLength(0)
 })
 
@@ -1165,36 +1201,52 @@ test('SYNC-RECOVERY keeps the chosen local profile when cloud verification finis
 
 test('SYNC-UI 5.2 shares the active archive read during recovery without extending profile sync', async ({page}) => {
   await openItemSyncFixture(page)
-  const profile = page.locator('.profile-menu-trigger')
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
-  const started = Date.now()
-  const counts = new Map<string, number>()
+  const sync = page.locator('.profile-menu-trigger [data-sync]')
+  await expect(sync).toHaveAttribute('data-sync','synced')
   let reads = 0
-  let archiveFinished = 0
-  const gate = new Promise<void>(resolve => setTimeout(resolve, 1400))
-  page.on('request', request => {
-    const path = new URL(request.url()).pathname
-    if (!path.includes(fixturePath)) return
-    const name = path.slice(fixturePath.length)
-    counts.set(name, (counts.get(name) ?? 0) + 1)
-  })
+  let archiveFinished = false
+  let forcedPulls = 0
+  let holdPull = false
+  let releaseArchive!: () => void
+  let releasePull!: () => void
+  const archiveGate = new Promise<void>(resolve => { releaseArchive = resolve })
+  const pullGate = new Promise<void>(resolve => { releasePull = resolve })
   await page.route(`**${fixturePath}/rest/v1/e4_archive_completions**`, async route => {
     reads++
-    await gate
+    await archiveGate
     await route.fulfill({json:[]})
-    archiveFinished = Date.now() - started
+    archiveFinished = true
   })
-  await page.reload()
-  await expect.poll(() => reads).toBeGreaterThan(0)
-  await page.evaluate(() => window.dispatchEvent(new Event('online')))
-  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
-  const synced = Date.now() - started
-  const profileSettledBeforeArchive = archiveFinished === 0
-  await gate
-  await expect.poll(() => archiveFinished).toBeGreaterThan(0)
-  console.log('5.2 archive overlap', {synced, archiveFinished, reads, requests:Object.fromEntries(counts)})
-  if (process.env.BENCH_52_BASELINE !== '1') {
+  await page.route(`**${fixturePath}/rest/v1/rpc/pull_e4_account_changes**`, async route => {
+    if (holdPull) {
+      forcedPulls++
+      await pullGate
+    }
+    await route.fallback()
+  })
+  try {
+    await page.reload()
+    await expect.poll(() => reads, { timeout: REMOTE_UPDATE_TIMEOUT }).toBeGreaterThan(0)
+    // The initial profile recovery must finish while the archive is
+    // deliberately blocked, regardless of runner/browser scheduling.
+    await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+    expect(archiveFinished).toBe(false)
     expect(reads).toBe(1)
-    expect(profileSettledBeforeArchive).toBe(true)
+    // Force a new foreground recovery and hold its own pull to prove the
+    // observed green state belongs to this recovery, not the previous one.
+    holdPull = true
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await expect.poll(() => forcedPulls, { timeout: REMOTE_UPDATE_TIMEOUT }).toBeGreaterThan(0)
+    await expect(sync).toHaveAttribute('data-sync','syncing')
+    releasePull()
+    await expect(sync).toHaveAttribute('data-sync','synced',{timeout:REMOTE_UPDATE_TIMEOUT})
+    expect(archiveFinished).toBe(false)
+    expect(reads).toBe(1)
+    releaseArchive()
+    await expect.poll(() => archiveFinished, { timeout: REMOTE_UPDATE_TIMEOUT }).toBe(true)
+    expect(reads).toBe(1)
+  } finally {
+    releasePull()
+    releaseArchive()
   }
 })
