@@ -23,7 +23,7 @@ import { AccountEmailDialog, type AccountEmailMode } from './AccountEmailDialog'
 import { createAccountEmailClient } from './data/cloud-client'
 import { LocalProfileLimitError, profileName, type LocalProfile } from './data/local-profiles'
 import { App } from './App'
-import { syncGuestImports } from './data/guest-import'
+import { syncGuestImports, syncScGuestImports } from './data/guest-import'
 import { SiriSetup } from './SiriSetup'
 import { lists, type Item, type ListId } from './domain/shopping'
 import { fetchOwnedCloudLists, type OwnedCloudList } from './data/owned-cloud-lists'
@@ -285,6 +285,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       const source = registry?.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
       const pending = await storage.readGuestImports(currentAccount)
       let collisionMode: 'separate' | 'merge' | undefined
+      let scConsent=false
       if (source && offerTransfer.current && !source.skipTransferPrompt && !pending.some(batch => !batch.archiveOnly)) {
         const prompt = { name: profileName(source, registry!.profiles.indexOf(source)),
           existing: registry!.profiles.some(p => p.cloudAccountId === currentAccount), collisions: [] as string[] }
@@ -297,7 +298,8 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         const answer = await ask('consent')
         if (cancelled) return
         if (answer === 'skip-saved') await storage.setProfileTransferPromptSkipped(source.id, true)
-        if (answer === 'yes') {
+        if(answer==='yes'&&storage.scOrdinary)scConsent=true
+        else if (answer === 'yes') {
           const [local, remote] = await Promise.all([storage.readProfileLists(source.id), fetchCloudListMetadata(client, currentAccount)])
           if (cancelled) return
           const collisions = local.filter(list => remote.some(row => row.name.trim().toLowerCase() === list.name.trim().toLowerCase())).map(list => list.name)
@@ -310,10 +312,13 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       await verifyAccount()
       if (cancelled) return
       await storage.ensureVerifiedAccountProfile(currentAccount, { login: identity.data.user.email,
-        ...(source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
+        ...(source && scConsent ? {sourceProfileId:source.id,scConsent:true as const}:source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
       try {
         markAuthStage('merge_sync_start')
-        if(!storage.scOrdinary)await syncGuestImports(storage, client, currentAccount,
+        if(storage.scOrdinary){
+          if((await storage.readGuestImports(currentAccount)).length)await syncScGuestImports(storage,client,currentAccount,()=>!cancelled,
+            async()=>!cancelled&&await verifiedAccountId(client)===currentAccount)
+        }else await syncGuestImports(storage, client, currentAccount,
           async () => !cancelled && await verifiedAccountId(client) === currentAccount, 'profile')
         markAuthStage('merge_sync_complete')
       } catch (error) {
@@ -395,7 +400,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     if(!stillActive())return false
     let reconciled=false
     try{
-      await flushScOrdinary(storage,connection,accountId,stillActive,()=>{reconciled=true},onlyListId,onlyItemId)
+      if(!onlyListId&&!onlyItemId){
+        await syncScGuestImports(storage,connection,accountId,stillActive,
+          async()=>stillActive()&&await verifiedAccountId(connection)===accountId,()=>{reconciled=true})
+        if(stillActive()&&!(await storage.readGuestImports(accountId)).length)setTransferError('')
+      }else await flushScOrdinary(storage,connection,accountId,stillActive,()=>{reconciled=true},onlyListId,onlyItemId)
       return reconciled
     }finally{
       if(stillActive()&&reconciled){

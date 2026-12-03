@@ -426,12 +426,21 @@ function itemsForCompletion(items: Item[], mode: Exclude<CompletionMode, 'delete
   return marked
 }
 interface ProfileOwnedRecord<T> { key: string; profileId: string; record: T }
-interface GuestImport {
+export interface ScGuestImportState {
+  version: 3
+  stamp: number
+  staged?: true
+  pending: string[]
+  receipts: {operationId:string;listId:string;itemId?:string;terminal:boolean}[]
+  history: {sourceId:string;sourceListId:string;operationId:string}[]
+}
+export interface GuestImport {
   key: string; accountId: string; operationId: string; imported: boolean
   lists: ShoppingListRecord[]; items: Item[]; archives: ArchivedListRecord[]
   collisionMode?: 'separate' | 'merge'
   removeSource?: boolean
   archiveOnly?: boolean
+  sc?: ScGuestImportState
   /** Version flag only for newly frozen transfer payloads. */
   symbolProtocol?: true
 }
@@ -1224,11 +1233,11 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     /** Consent is explicit and belongs to the active unbound source, never another account. */
     async ensureVerifiedAccountProfile(verifiedAccountId: string, options: {
-      login?: string; sourceProfileId?: string; collisionMode?: 'separate' | 'merge'
+      login?: string; sourceProfileId?: string; collisionMode?: 'separate' | 'merge'; scConsent?: true
     } = {}): Promise<LocalProfileRegistry> {
       if (!verifiedAccountId.trim()) throw new Error('Verified account required')
       const db = await database
-      const tx = db.transaction(['accountDeletions', 'localProfileRegistry', 'profileCutover', 'guestImports', 'profileLists', 'profileItems', 'profileArchives'], 'readwrite')
+      const tx = db.transaction(['accountDeletions', 'localProfileRegistry', 'profileCutover', 'guestImports', 'profileLists', 'profileItems', 'profileArchives', 'profilePendingOperations'], 'readwrite')
       const done = tx.done
       void done.catch(() => {})
       try {
@@ -1241,7 +1250,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const existing = current.registry.profiles.find(p => p.cloudAccountId === verifiedAccountId)
         if (options.sourceProfileId) {
           const source = current.registry.profiles.find(p => p.id === options.sourceProfileId)
-          if (!source || source.cloudAccountId || current.registry.activeProfileId !== source.id || !options.collisionMode)
+          if (!source || source.cloudAccountId || current.registry.activeProfileId !== source.id || (scMode?!options.scConsent||!!options.collisionMode:!options.collisionMode||!!options.scConsent))
             throw new Error('Transfer source changed; consent required')
           const prior = await tx.objectStore('guestImports').get(source.id)
           if (prior && !prior.imported && prior.accountId !== verifiedAccountId) throw new Error('Profile transfer already assigned')
@@ -1251,9 +1260,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
               tx.objectStore('profileItems').index('byProfile').getAll(source.id),
               tx.objectStore('profileArchives').index('byProfile').getAll(source.id),
             ])
+            if(scMode&&(await tx.objectStore('profilePendingOperations').index('byProfile').count(source.id)))throw new ScUpdateRequired()
             await tx.objectStore('guestImports').put({ key: source.id, accountId: verifiedAccountId,
               operationId: crypto.randomUUID(), imported: false, removeSource: true, collisionMode: options.collisionMode,
-              ...(cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}),
+              ...(scMode?{sc:{version:3 as const,stamp:Date.now(),pending:[],receipts:[],history:[]}}:cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}),
               lists: lists.map(r => r.record), items: items.map(r => r.record), archives: archives.map(r => r.record) })
           }
         }
@@ -1303,6 +1313,71 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     async readGuestImports(accountId: string): Promise<GuestImport[]> {
       return (await (await database).getAll('guestImports')).filter(row => row.accountId === accountId && !row.imported)
     },
+    /** Freeze one add-only ordinary outbox and independent historical keys.
+     * No network call or source deletion occurs in this transaction. */
+    async stageScGuestImports(accountId:string,isActive:()=>boolean):Promise<void>{
+      if(!scMode)throw new ScUpdateRequired()
+      const tx=(await database).transaction(['accountDeletions','guestImports','localProfileRegistry','accountDraftLists',
+        'accountListMappings','accountOperations','accountCompletionRequests','accountCompletions'],'readwrite')
+      const done=tx.done;void done.catch(()=>{})
+      try{
+        if(!isActive()||await tx.objectStore('accountDeletions').get(accountId))throw new Error('Account changed')
+        const transfers=tx.objectStore('guestImports'),drafts=tx.objectStore('accountDraftLists'),queue=tx.objectStore('accountOperations')
+        const batches=(await transfers.getAll()).filter(b=>b.accountId===accountId&&!b.imported)
+        if(batches.some(b=>b.sc?.version!==3||b.collisionMode))throw new ScUpdateRequired()
+        if(!batches.length){await done;return}
+        const registry=(await tx.objectStore('localProfileRegistry').get('device'))?.registry
+        if(!registry?.profiles.some(p=>p.cloudAccountId===accountId))throw new Error('Transfer target missing')
+        const [ds,ms,ops,rs,legacy]=await Promise.all([drafts.index('byAccount').getAll(accountId),
+          tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId),
+          tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
+        if(scWork(ds,ms,ops,rs,legacy).some(w=>w.state.rejected))throw new ScUpdateRequired()
+        let sequence=Math.max(0,...scWork(ds,ms,ops,rs,legacy).map(w=>w.state.sequence))
+        for(const batch of batches){
+          const state=batch.sc!
+          if(state.staged)continue
+          if(batch.removeSource&&!registry.profiles.some(p=>p.id===batch.key&&!p.cloudAccountId)||
+            batch.archiveOnly&&(batch.lists.length||batch.items.length)||!batch.archiveOnly&&!batch.removeSource)
+            throw new Error('Transfer source changed')
+          const listIds=new Map<string,string>(),historyIds=new Map<string,string>(),pending:string[]=[]
+          for(const list of batch.lists){
+            if(listIds.has(list.id)||!list.name.trim()||list.name.trim().length>120)throw new Error('Invalid source list')
+            const id=crypto.randomUUID(),operationId=crypto.randomUUID(),name=list.name.trim(),symbol=isListSymbol(list.symbol)?list.symbol:initialListSymbol(name)
+            listIds.set(list.id,id);pending.push(operationId)
+            // Do not infer identity from a cached cloud name. The ordinary
+            // writer will adopt the canonical identity under its normal lock.
+            const sc={...scStored('list.create',operationId,id,{name,symbol},state.stamp,++sequence),importId:batch.operationId}
+            await drafts.add({...list,id,name,symbol,kind:'permanent',accountId,key:accountKey(accountId,id),
+              operationId,updatedAt:state.stamp,neverDispatched:true,sc})
+          }
+          const seen=new Set<string>()
+          for(const source of batch.items){
+            const listId=listIds.get(source.listId)
+            if(!listId||seen.has(source.id))throw new Error('Invalid source purchase')
+            seen.add(source.id)
+            const item={...source,id:crypto.randomUUID(),listId},operationId=crypto.randomUUID()
+            pending.push(operationId)
+            const operation:CloudPendingOperation={kind:'cloud-add',operationId,localListId:listId,remoteListId:listId,itemId:item.id,item}
+            const sc={...scStored('item.add',operationId,listId,itemPatch(undefined,item),state.stamp,++sequence,item.id),importId:batch.operationId}
+            // The locked source is the optimistic copy. Only a verified
+            // receipt projects a purchase into the destination.
+            await queue.add({key:accountKey(accountId,operationId),accountId,operation,queuedAt:state.stamp,neverDispatched:true,sc})
+          }
+          const archiveIds=new Set<string>()
+          const history=batch.archives.map(source=>{
+            if(archiveIds.has(source.id)||!source.items.length||!Number.isFinite(source.completedAt))throw new Error('Invalid source archive')
+            archiveIds.add(source.id)
+            let sourceListId=historyIds.get(source.sourceListId)
+            if(!sourceListId){sourceListId=crypto.randomUUID();historyIds.set(source.sourceListId,sourceListId)}
+            return {sourceId:source.id,sourceListId,operationId:crypto.randomUUID()}
+          })
+          await transfers.put({...batch,sc:{...state,staged:true,pending,receipts:[],history}})
+        }
+        if(!isActive())throw new Error('Account changed')
+        await done
+        listSyncLedger.changed()
+      }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
+    },
     async confirmGuestImport(batch: GuestImport, mappings: readonly {
       id: string; name: string; kind: 'permanent' | 'oneoff'; position: number; symbol?: string
     }[], items: readonly { item: Item; version: number }[], confirmedArchive?: CloudArchiveCompletion[]): Promise<void> {
@@ -1315,7 +1390,26 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         if (!current || current.accountId !== batch.accountId || current.operationId !== batch.operationId)
           throw new Error('Guest import ownership changed')
         if (!current.imported) {
-          if (current.archiveOnly) {
+          if(scMode){
+            if(!current.sc?.staged||current.sc.pending.length||!batch.sc||stableIntentJson(current.sc)!==stableIntentJson(batch.sc)||
+              current.sc.receipts.length!==current.lists.length+current.items.length||mappings.length||items.length||
+              !confirmedArchive||confirmedArchive.length!==current.archives.length)throw new Error('SC transfer is not fully confirmed')
+            for(const [index,source] of current.archives.entries()){
+              const key=current.sc.history[index],archive=confirmedArchive[index]
+              if(!key||key.sourceId!==source.id||archive.operationId!==key.operationId||archive.sourceListId!==key.sourceListId||
+                archive.sourceListName!==source.name||Date.parse(archive.completedAt)!==source.completedAt||archive.pending||
+                archive.items.length!==source.items.length||source.items.some((item,ordinal)=>{
+                  const saved=archive.items.find(row=>row.ordinal===ordinal)
+                  return !saved||saved.name!==item.name||saved.quantity!==(item.quantity??null)||saved.unit!==(item.unit??null)
+                }))throw new Error('SC historical archive proof mismatch')
+            }
+            const cache=tx.objectStore('accountArchiveCache'),existing=await cache.get(batch.accountId)
+            const rows=new Map(existing?.snapshots.map(row=>[row.id,row])??[]),verified=new Set(existing?.verifiedReceiptIds??[])
+            for(const row of confirmedArchive){const previous=rows.get(row.id);rows.set(row.id,previous?mergeVerifiedArchive(previous,row):row);verified.add(row.id)}
+            if(confirmedArchive.length)await cache.put({...existing,accountId:batch.accountId,snapshots:[...rows.values()].sort((a,b)=>Date.parse(b.completedAt)-Date.parse(a.completedAt)),
+              verifiedReceiptIds:[...verified],awaitingRefresh:existing?.awaitingRefresh?.filter(id=>!verified.has(id))})
+          }else if(current.sc)throw new ScUpdateRequired()
+          if (current.archiveOnly&&!scMode) {
             if (!confirmedArchive || confirmedArchive.length !== current.archives.length) throw new Error('Archive transfer not confirmed')
             const cache = tx.objectStore('accountArchiveCache')
             const existing = await cache.get(batch.accountId)
@@ -1472,7 +1566,8 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             const operationId = crypto.randomUUID()
             await tx.objectStore('guestImports').add({
               key: `archive:${operationId}`, accountId: target.cloudAccountId, operationId, imported: false,
-              lists: [], items: [], archives: snapshots.map(row => row.record), collisionMode: 'separate', archiveOnly: true,
+              lists: [], items: [], archives: snapshots.map(row => row.record), archiveOnly: true,
+              ...(scMode?{sc:{version:3 as const,stamp:Date.now(),pending:[],receipts:[],history:[]}}:{collisionMode:'separate' as const}),
             })
           } else {
             for (const { record } of snapshots) {
@@ -2106,7 +2201,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : []),
           ...[...projectListMetadata(bindings)].map(([id, row]) => ({ id, name: row.name }))], id, name)
         const operationId=crypto.randomUUID(),updatedAt=Date.now()
-        if(scMode&&(!current.sc||current.sc.claimed||current.sc.rejected||kind!=='permanent'||!isListSymbol(symbol)))throw new ScUpdateRequired()
+        if(scMode&&(!current.sc||current.sc.importId||current.sc.claimed||current.sc.rejected||kind!=='permanent'||!isListSymbol(symbol)))throw new ScUpdateRequired()
         await store.put({ ...current, name, kind, symbol, updatedAt, operationId,
           ...(scMode?{sc:scStored('list.create',operationId,id,{name,symbol},updatedAt,updatedAt)}:{}) })
         await markListsChanged(registry, { accountId })
@@ -2417,7 +2512,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           // An unsent draft is not a cloud identity; never delete an adopted
           // same-name cloud list merely to discard a local draft.
           const children=ops.filter(r=>r.sc?.wire.list_id===localListId)
-          if(draft.sc?.claimed||children.some(r=>r.sc?.claimed))throw new Error('Дождитесь подтверждения создания списка.')
+          if(draft.sc?.importId||draft.sc?.claimed||children.some(r=>r.sc?.claimed||r.sc?.importId))throw new Error('Дождитесь подтверждения создания списка.')
           for(const row of children)await queue.delete(row.key)
           for(const row of rows)await items.delete(row.key)
           await draftStore.delete(draft.key)
@@ -3442,7 +3537,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const mapping=mappings.find(m=>m.localListId===listId),draft=drafts.find(d=>d.id===listId)
         const queue=tx.objectStore('accountOperations'),pending=await queue.index('byAccount').getAll(accountId)
         if(scWork(drafts,mappings,pending).some(w=>w.state.rejected))throw new ScUpdateRequired()
-        if((!mapping?.metadata&&!draft)||mapping?.scTerminal||draft?.sc?.rejected)throw new ItemSaveError('Список недоступен.')
+        if((!mapping?.metadata&&!draft)||mapping?.scTerminal||draft?.sc?.rejected||draft?.sc?.importId)throw new ItemSaveError('Список недоступен.')
         const remoteListId=mapping?.remoteListId??listId
         if(mappings.some(m=>mergeTouches(m.pendingMerge,listId))||
           (await tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId)).some(r=>r.remoteListId===remoteListId)||
@@ -3497,10 +3592,11 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     async claimScBatch(accountId:string,blocked:ReadonlySet<string>,onlyListId:string|undefined,onlyItemId:string|undefined,
       isActive:()=>boolean):Promise<ScClaim[]>{
       if(!scMode)throw new Error('SC ordinary sync is disabled')
-      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations','accountCompletionRequests','accountCompletions'],'readwrite')
+      const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations','accountCompletionRequests','accountCompletions','guestImports'],'readwrite')
       const done=tx.done;void done.catch(()=>{})
       try{
         if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return []}
+        if((await tx.objectStore('guestImports').getAll()).some(b=>b.accountId===accountId&&!b.imported&&b.sc?.version!==3))throw new ScUpdateRequired()
         const drafts=tx.objectStore('accountDraftLists'),maps=tx.objectStore('accountListMappings'),queue=tx.objectStore('accountOperations')
         const requests=tx.objectStore('accountCompletionRequests')
         const [ds,ms,ops,rs,legacy]=await Promise.all([drafts.index('byAccount').getAll(accountId),maps.index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId),requests.index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
@@ -3559,7 +3655,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     async commitScReceipt(accountId:string,claim:ScClaim,receipt:ScReceipt,live:readonly AccountFeedChange[]|undefined,isActive:()=>boolean,archiveSnapshots?:CloudArchiveCompletion[]):Promise<boolean>{
       const tx=(await database).transaction(['accountDeletions','accountDraftLists','accountListMappings','accountOperations',
-        'accountItems','accountItemVersions','accountFeed','accountSyncEvents','localProfileRegistry','accountCompletionRequests','accountArchiveCache'],'readwrite')
+        'accountItems','accountItemVersions','accountFeed','accountSyncEvents','localProfileRegistry','accountCompletionRequests','accountArchiveCache','guestImports'],'readwrite')
       const done=tx.done;void done.catch(()=>{})
       try{
         if(!isActive()||await tx.objectStore('accountDeletions').get(accountId)){await done;return false}
@@ -3741,6 +3837,12 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             await states.put(rememberOwnOperation(await states.get(accountId)??newSemanticState(accountId),wire.operation_id))
           }
           consumed=c=>c.entity==='item'&&c.listId===receipt.listId&&c.itemId===canonicalId
+        }
+        if(claim.state.importId){
+          const transfers=tx.objectStore('guestImports'),parent=(await transfers.getAll()).find(b=>b.accountId===accountId&&!b.imported&&b.operationId===claim.state.importId)
+          if(!parent?.sc?.staged||!parent.sc.pending.includes(wire.operation_id)||receipt.reason==='identity_exists')throw new Error('SC transfer receipt mismatch')
+          await transfers.put({...parent,sc:{...parent.sc,pending:parent.sc.pending.filter(id=>id!==wire.operation_id),
+            receipts:[...parent.sc.receipts,{operationId:wire.operation_id,listId:receipt.listId,itemId:receipt.itemId,terminal:receipt.terminal}]}})
         }
         if(currentFeed)await feed.put({...currentFeed,deferred:deferred.filter(c=>!consumed(c))})
         await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
@@ -4024,7 +4126,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           await done; return 'changed'
         }
         if(row.sc){
-          if(row.sc.claimed||row.sc.rejected||!row.neverDispatched){await done;return 'changed'}
+          if(row.sc.importId||row.sc.claimed||row.sc.rejected||!row.neverDispatched){await done;return 'changed'}
           const other=(await queue.index('byAccount').getAll(accountId)).some(r=>r.key!==key&&r.sc?.wire.item_id===itemId&&r.sc.sequence>row.sc!.sequence)
           const items=tx.objectStore('accountItems'),current=(await items.get(itemKey))?.item
           const mapping=await tx.objectStore('accountListMappings').get(accountKey(accountId,op.localListId))

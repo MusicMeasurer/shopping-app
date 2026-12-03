@@ -19,6 +19,8 @@ export interface ScCommand {
 export interface ScStored {
   wire: ScCommand
   sequence: number
+  /** Local durable parent identity, not part of the transport payload. */
+  importId?: string
   claimed?: true
   rejected?: true
   error?: true

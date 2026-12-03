@@ -1,12 +1,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Storage } from './storage'
 import { fetchCloudListMetadata } from './e4-cloud-list-metadata'
-import { fetchCloudArchive } from './cloud-archive'
+import { fetchCloudArchive, fetchReceiptArchives, verifyReceiptArchives, type CloudArchiveCompletion } from './cloud-archive'
+import { flushScOrdinary } from './sc-ordinary-sync'
+import { parseAccountFeedSnapshot, id, record } from './account-feed'
+import { ScUpdateRequired } from './sc-ordinary-contract'
 import { fetchRemoteItems } from './remote-snapshot'
 
 export async function syncGuestImports(
   storage: Storage, client: SupabaseClient, accountId: string, isActive: () => Promise<boolean>, kind?: 'profile' | 'archive',
 ) {
+  if(storage.scOrdinary)throw new ScUpdateRequired()
   for (const batch of await storage.readGuestImports(accountId)) {
     if ((kind === 'archive' && !batch.archiveOnly) || (kind === 'profile' && batch.archiveOnly)) continue
     if (!await isActive()) return
@@ -63,5 +67,68 @@ export async function syncGuestImports(
       item: { id: row.id, listId: row.listId, name: row.name, purchased: row.purchased,
         createdAt: Date.parse(row.createdAt), quantity: row.quantity, unit: row.unit },
     })))
+  }
+}
+
+
+/** Active transfer commands use the same sender and atomic receipt commit.
+ * History is deliberately separate: historical items are not active adds. */
+export async function syncScGuestImports(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,
+  isActive:()=>boolean,verify:()=>Promise<boolean>,onReconciled:()=>void=()=>{}){
+  if(!storage.scOrdinary)throw new ScUpdateRequired()
+  const check=async()=>{if(!isActive()||!await verify()||!isActive())throw new Error('Transfer identity changed')}
+  const pending=await storage.readGuestImports(accountId)
+  if(pending.length){
+    await check()
+    await storage.stageScGuestImports(accountId,isActive)
+  }
+  await flushScOrdinary(storage,client,accountId,isActive,onReconciled)
+  if(!isActive())return
+  const batches=await storage.readGuestImports(accountId)
+  if(!batches.length)return
+  await check()
+  // The exact receipt is historical proof, and a complete current account
+  // snapshot confirms the read boundary. Absence after an acknowledged add
+  // is a later terminal state, never permission to recreate the object.
+  const activeBatches=batches.filter(b=>b.sc?.staged&&!b.sc.pending.length&&b.sc.receipts.length)
+  if(activeBatches.length){
+    const response=await client.rpc('snapshot_e4_account_changes',{p_account:accountId})
+    if(response.error)throw response.error
+    const changes=parseAccountFeedSnapshot(response.data,accountId).changes
+    for(const batch of activeBatches)for(const receipt of batch.sc!.receipts){
+      if(receipt.itemId&&changes.some(c=>c.entity==='item'&&c.itemId===receipt.itemId&&c.listId!==receipt.listId))
+        throw new Error('Transfer item identity mismatch')
+    }
+    await check()
+  }
+  for(const batch of batches){
+    if(!batch.sc?.staged||batch.sc.version!==3)throw new ScUpdateRequired()
+    if(batch.sc.pending.length)throw new Error('Transfer ordinary receipts incomplete')
+    const confirmed:CloudArchiveCompletion[]=[]
+    for(const [index,source] of batch.archives.entries()){
+      await check()
+      const key=batch.sc.history[index]
+      if(!key||key.sourceId!==source.id)throw new Error('Transfer history identity changed')
+      const snapshot={source_key:JSON.stringify([batch.operationId,source.id]),source_list_id:key.sourceListId,
+        name:source.name,completed_at:new Date(source.completedAt).toISOString(),
+        items:source.items.map(item=>({name:item.name,quantity:item.quantity??null,unit:item.unit??null}))}
+      const {data,error}=await client.rpc('import_sc_archive_v3',{p_account:accountId,p_protocol:3,p_operation:key.operationId,p_snapshot:snapshot})
+      if(error)throw error
+      const result=record(data)
+      if(result.status==='update_required')throw new ScUpdateRequired()
+      if(result.status!=='ok'||result.operation_id!==key.operationId||result.source_key!==snapshot.source_key)throw new Error('Invalid history receipt')
+      const archiveId=id(result.archive_id)
+      const expected={state:'done',exactOperationId:key.operationId,objects:snapshot.items.map((item,ordinal)=>({
+        outcome:'archived',archive_id:archiveId,archive_ordinal:ordinal,list_id:key.sourceListId,item_id:null,final_snapshot:item
+      }))}
+      const proof=await fetchReceiptArchives(client,expected,accountId,isActive)
+      const [archive]=verifyReceiptArchives(expected,accountId,proof)
+      if(!archive||archive.sourceListName!==source.name||Date.parse(archive.completedAt)!==source.completedAt)
+        throw new Error('Transfer historical archive mismatch')
+      confirmed.push(archive)
+    }
+    await check()
+    await storage.confirmGuestImport(batch,[],[],confirmed)
+    onReconciled()
   }
 }
