@@ -3368,7 +3368,8 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     async readAccountFeedLists(accountId: string): Promise<CloudListMetadata[]> {
       const rows = await (await database).getAllFromIndex('accountListMappings', 'byAccount', accountId)
-      return rows.flatMap(row => row.metadata ? [{ ...row.metadata, id: row.remoteListId, ownerId: accountId,
+      const projected=scMode?projectListMetadata(rows):undefined
+      return rows.flatMap(row => row.metadata ? [{ ...(projected?.get(row.localListId)??row.metadata), id: row.remoteListId, ownerId: accountId,
         revision: row.cloudRevision ?? 0 }] : []).sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
     },
     /** One transaction owns optimistic data and its immutable wire command. */
@@ -3492,7 +3493,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           }
         }
         await done
-        listSyncLedger.changed()
+        for(const c of claims)listSyncLedger.fail(accountId,c.state.wire.operation_id)
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },
     async commitScReceipt(accountId:string,claim:ScClaim,receipt:ScReceipt,live:readonly AccountFeedChange[]|undefined,isActive:()=>boolean):Promise<boolean>{
@@ -3521,9 +3522,9 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           if(oldMap&&oldMap.remoteListId!==receipt.listId)throw new Error('SC list identity changed')
           localListId=canonical?.localListId??localListId
           const base:ScopedListMapping=canonical??{key:accountKey(accountId,localListId),accountId,localListId,remoteListId:receipt.listId}
-          const current=live?.find(c=>c.entity==='list'&&c.remoteListId===receipt.listId)
-          const changes=deferred.filter(c=>c.entity==='list'&&c.remoteListId===receipt.listId)
-          let metadata=live?(current?.entity==='list'?current.metadata:undefined):receipt.metadata
+          const current=live?.find(c=>c.entity==='list'&&c.listId===receipt.listId)
+          const changes=deferred.filter(c=>c.entity==='list'&&c.listId===receipt.listId)
+          let metadata=live?(current?.entity==='list'?current.metadata??undefined:undefined):receipt.metadata
           let terminal=receipt.terminal||!!base.scTerminal||(!!live&&!metadata)
           for(const c of changes)if(c.entity==='list'){
             if(!c.metadata)terminal=true
@@ -3556,7 +3557,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             for(const row of await versions.index('byAccount').getAll(accountId))if(row.remoteListId===receipt.listId)
               await versions.put({...row,scTerminal:true})
           }
-          consumed=c=>c.entity==='list'&&c.remoteListId===receipt.listId
+          consumed=c=>c.entity==='list'&&c.listId===receipt.listId
         }else{
           const key=accountKey(accountId,wire.operation_id),row=await queue.get(key)
           if(!row){await done;return false}
@@ -3578,10 +3579,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           }
           const known=await versions.get(itemKey)
           if(known&&known.remoteListId!==receipt.listId)throw new Error('SC item mapping changed')
-          const current=live?.find(c=>c.entity==='item'&&c.remoteListId===receipt.listId&&c.itemId===canonicalId)
-          let remote=live?(current?.entity==='item'?current.item:undefined):receipt.item
+          const current=live?.find(c=>c.entity==='item'&&c.listId===receipt.listId&&c.itemId===canonicalId)
+          let remote=live?(current?.entity==='item'?current.item??undefined:undefined):receipt.item
           let terminal=receipt.terminal||!!oldMap.scTerminal||!!known?.scTerminal||(!!live&&!remote)
-          for(const c of deferred)if(c.entity==='item'&&c.remoteListId===receipt.listId&&c.itemId===canonicalId){
+          for(const c of deferred)if(c.entity==='item'&&c.listId===receipt.listId&&c.itemId===canonicalId){
             if(!c.item)terminal=true
             else if(!remote||c.item.version>=remote.version)remote=c.item
           }
@@ -3605,13 +3606,13 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             version:Math.max(known?.version??0,remote?.version??0,receipt.revision??0),...(terminal?{scTerminal:true as const}:{})})
           const {origin:_origin,originSteps:_steps,...rest}=oldMap
           await maps.put(rest)
-          consumed=c=>c.entity==='item'&&c.remoteListId===receipt.listId&&c.itemId===canonicalId
+          consumed=c=>c.entity==='item'&&c.listId===receipt.listId&&c.itemId===canonicalId
         }
         if(currentFeed)await feed.put({...currentFeed,deferred:deferred.filter(c=>!consumed(c))})
         await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
         if(!isActive())throw new Error('Account changed')
         await done
-        listSyncLedger.changed()
+        listSyncLedger.confirm(accountId,wire.operation_id,[localListId],Date.now(),claim.source==='item'?'items':'lists',receipt.itemId?[receipt.itemId]:[])
         return true
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}
     },

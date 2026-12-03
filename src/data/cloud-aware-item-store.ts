@@ -25,6 +25,7 @@ export function cloudAwareItemStore(storage: Storage, accountId: string, onQueue
     },
     async save(item: Item, waitForSync = false, _pair?:unknown, editor?:AccountEditorDraft): Promise<void> {
       validateCloudItem(item)
+      if(storage.scOrdinary){await storage.saveScItemChanges(accountId,[item],false,false,editor,waitForSync);onQueued?.();return}
       if (await storage.writeDraftItem(accountId, item)) { onQueued?.(); return }
       const bindings = await storage.readAccountListMappings(accountId)
       const binding = bindings.find(row => row.localListId === item.listId)
@@ -62,6 +63,7 @@ export function cloudAwareItemStore(storage: Storage, accountId: string, onQueue
       const items = await storage.readAccountItems(accountId)
       const item = items.find(row => row.id === itemId)
       if (!item) throw new Error('Item not found')
+      if(storage.scOrdinary){await storage.saveScItemChanges(accountId,[item],false,true);onQueued?.();return}
       if (await storage.writeDraftItem(accountId, item, true)) { onQueued?.(); return }
       const bindings = await storage.readAccountListMappings(accountId)
       const binding = bindings.find(row => row.localListId === item.listId)

@@ -1,3 +1,4 @@
+import { flushScOrdinary } from './sc-ordinary-sync'
 import { markSync, traceSync } from './sync-diagnostics'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createAccountSync, serializeAccountItemFlush } from './account-sync'
@@ -14,6 +15,7 @@ export function flushAccountBatch(
   storage: Storage, client: SupabaseClient, accountId: string, isActive: () => boolean, onReconciled: () => void,
   onlyListId?: string, onlyItemId?: string,v2Removal=false,
 ) {
+  if(storage.scOrdinary)return flushScOrdinary(storage,client,accountId,isActive,onReconciled,onlyListId,onlyItemId)
   return serializeAccountItemFlush(storage, accountId, async () => {
     const ledger = syncLedger(storage)
     const blocked = new Set<string>()

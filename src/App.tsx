@@ -635,6 +635,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   async function queueLocalCompletion(id: ListId, mode: CompletionMode, confirmedItemIds?: readonly string[], confirmedMarked?: boolean) {
     const row = visibleLists.find(list => list.id === id)
     if (!accountId || !row || creatingList) return
+    if(storage.scOrdinary){setListError('Завершение списков подключается на следующем этапе.');return}
     setCreatingList(true)
     try {
       const request={accountId,localListId:id,remoteListId:cloudBoundLists[id]??id,name:row.name,
@@ -670,7 +671,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         setLocalLists(previous => previous ? [...previous, list] : [list])
         selectExplicitList(list.id)
         setRevealCard({ id: list.id })
-      } else if (localCopy || cloudListSymbolsEnabled()) {
+      } else if (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) {
         const id = crypto.randomUUID()
         await storage.saveAccountDraftList(accountId, { id, ...defaults, createdAt: Date.now() })
         setDrafts(await storage.readAccountDraftLists(accountId))
@@ -1007,7 +1008,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   },[])
   function itemSyncLocked(item: typeof shopping.items[number], allowPendingEdit = false) {
     const state = syncView.items.get(item.id)?.state
-    const editable = allowPendingEdit && (state === 'waiting' || state === 'running') &&
+    const editable = (storage.scOrdinary || allowPendingEdit) && (state === 'waiting' || state === 'running' || storage.scOrdinary&&state==='error') &&
       syncView.work.some(row => row.itemIds?.includes(item.id) && row.itemChange?.editable)
     return (state !== undefined && state !== 'success' && !editable) ||
       (accountId !== null && !!cloudBoundLists[item.listId] && !syncView.ready)
@@ -1053,7 +1054,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const canEditList = accountId === null || !!onChangeCloudList
   const operations = localCopy ? [] : listOperations
   const isDraft = (id: ListId) => drafts.some(draft => draft.id === id)
-  const canEditMetadata = (id: ListId) => isDraft(id) ? (localCopy || cloudListSymbolsEnabled()) && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict) : canEditList
+  const canEditMetadata = (id: ListId) => isDraft(id) ? (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict) : canEditList
   const canWriteItems = (id: ListId) => accountId === null || !!cloudBoundLists[id] || isDraft(id)
   const listActionsBusy = changingList || cloudListBusy
   const listMutationBusy = shopping.loading || shopping.busy || listActionsBusy || creatingList
@@ -1233,6 +1234,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       if(!change.canCancel||change.cancelling||listLocked(change.after.listId)) throw new Error('Item locked')
       const result=await storage.cancelUnsentAccountItemEdit(accountId,change.operationId,id)
       if(result==='requires-reconciliation') {
+        if(storage.scOrdinary)throw new Error('Операция уже отправлена.')
         if(await storage.requestAccountItemCancellation(accountId,change.operationId,id)!=='queued') throw new Error('Item changed')
         if(itemSyncOnline&&cloudStatus==='connected'&&onRetryListSync) onRetryListSync(change.after.listId,['items'],id)
         else onQueued?.()

@@ -1,3 +1,5 @@
+import { flushScOrdinary } from './data/sc-ordinary-sync'
+import { ScUpdateRequired } from './data/sc-ordinary-contract'
 import { createLateOperationActions, reconsiderLateItemDelete } from './data/late-operation-review'
 import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
@@ -311,7 +313,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         ...(source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
       try {
         markAuthStage('merge_sync_start')
-        await syncGuestImports(storage, client, currentAccount,
+        if(!storage.scOrdinary)await syncGuestImports(storage, client, currentAccount,
           async () => !cancelled && await verifiedAccountId(client) === currentAccount, 'profile')
         markAuthStage('merge_sync_complete')
       } catch (error) {
@@ -386,6 +388,24 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   activeAccount.current = readyAccount === currentAccount ? currentAccount : null
   const automaticFlushRunning = useRef(new Map<string, Promise<'done' | 'retry' | 'error' | 'cancelled'>>())
   const flushRequested = useRef(new Set<string>())
+  async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string){
+    if(!stillActive()||await verifiedAccountId(connection)!==accountId||!stillActive())return
+    try{
+      await flushScOrdinary(storage,connection,accountId,stillActive,()=>setWorkspaceRevision(v=>v+1),onlyListId,onlyItemId)
+    }finally{
+      if(stillActive()){
+        const [mappings,rows]=await Promise.all([storage.readAccountListMappings(accountId),storage.readAccountFeedLists(accountId)])
+        if(stillActive()){
+          setCloudBindings(Object.fromEntries(mappings.map(r=>[r.localListId,r.remoteListId])))
+          setCloudMetadata(rows)
+          setCloudLists(rows.map(r=>({id:r.id,name:r.name})))
+          setWorkspaceRevision(v=>v+1)
+          setSyncQueueRevision(v=>v+1)
+        }
+      }
+    }
+  }
+
   const onQueued = useCallback((): Promise<'done' | 'retry' | 'error' | 'cancelled'> | undefined => {
     storage.listSyncLedger.changed()
     setSyncQueueRevision(revision => revision + 1)
@@ -405,6 +425,16 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     const task = (async () => {
       try {
         if (activeAccount.current !== accountId) return
+        if(storage.scOrdinary){
+          await flushScWorkspace(accountId,client,()=>activeAccount.current===accountId)
+          if(activeAccount.current===accountId){
+            pushOutcome='ok'
+            setSyncError('')
+            setPushState({account:accountId,status:'done'})
+            setCloudMappingRevision(v=>v+1)
+          }
+          return
+        }
         if ((await storage.readGuestImports(accountId)).some(batch => batch.archiveOnly)) {
           await syncGuestImports(storage, client, accountId, async () => {
             if (activeAccount.current !== accountId) return false
@@ -459,10 +489,10 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           setPushState({ account: accountId, status: 'done' })
         }
       } catch (cause) {
-        retryable = isRetryableSyncFailure(cause)
+        retryable = !(cause instanceof ScUpdateRequired)&&isRetryableSyncFailure(cause)
         pushOutcome = 'error'
         if (activeAccount.current === accountId) {
-          setSyncError('Не удалось отправить изменения. Повторите синхронизацию.')
+          setSyncError(cause instanceof ScUpdateRequired?cause.message:'Не удалось отправить изменения. Повторите синхронизацию.')
           setPushState({ account: accountId, status: 'error' })
         }
       } finally { finishPush(pushOutcome) }
@@ -844,6 +874,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     try {
       if (activeAccount.current !== accountId || await verifiedAccountId(client) !== accountId)
         throw new Error('Account changed')
+      if(storage.scOrdinary){
+        const id=crypto.randomUUID()
+        await storage.saveAccountDraftList(accountId,{id,name:newCloudListName.trim(),kind:'permanent',symbol:symbol??initialListSymbol(newCloudListName),createdAt:Date.now()})
+        void onQueued()
+        return id
+      }
       const created = await createCloudList(client, accountId, crypto.randomUUID(), newCloudListName, newCloudListKind, cloudListSymbolsEnabled() ? (symbol ?? initialListSymbol(newCloudListName)) : undefined)
       void storage.markAccountListsChanged(accountId).catch(() => {})
       if (activeAccount.current !== accountId || await verifiedAccountId(client) !== accountId)
@@ -888,6 +924,12 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     const accountId = currentAccount
     const operationId = crypto.randomUUID()
     const localListId = Object.keys(cloudBindings).find(id => cloudBindings[id] === row.id) ?? row.id
+    if(storage.scOrdinary){
+      if(change.action!=='rename'&&change.action!=='symbol')return false
+      await storage.queueLocalListChange(accountId,localListId,change.action,change.action==='rename'?change.name:change.symbol)
+      void onQueued()
+      return true
+    }
     const target = change.action === 'reorder' ? cloudMetadata?.find(value => value.position === change.position) : undefined
     const affected = [localListId, ...(target && target.id !== row.id ? [Object.keys(cloudBindings).find(id => cloudBindings[id] === target.id) ?? target.id] : [])]
     let running = false
@@ -1451,6 +1493,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
 
   function processListOperations(accountId: string, onlyListId?: string): Promise<'retry' | void> | undefined {
     if (!client || activeAccount.current !== accountId || !navigator.onLine) return
+    if(storage.scOrdinary)return onQueued()?.then(result=>result==='retry'?'retry':undefined)
     if (!onlyListId) completionRequested.current.add(accountId)
     const running = completionWorkers.current.get(accountId)
     if (running) return onlyListId ? running.then(() => processListOperations(accountId, onlyListId)) : running
@@ -2117,6 +2160,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     const stillActive = () => activeAccount.current === account
     try {
       if (!stillActive() || await verifiedAccountId(client) !== account || !stillActive()) return
+      if(storage.scOrdinary){
+        if(kinds.includes('lists')||kinds.includes('items'))await flushScWorkspace(account,client,stillActive,listId,itemId)
+        if(stillActive()&&kinds.includes('feed'))await requestCloudRefresh.current?.()
+        return
+      }
       if (kinds.includes('lists')) await storage.listSyncLedger.retryDirect(account, listId, stillActive)
       if (!stillActive()) return
       if (kinds.includes('items')) {
@@ -2249,6 +2297,16 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         if (action === 'kind' || action === 'reorder') return false
         const row = cloudMetadata.find(list => list.id === (cloudBindings[id] ?? id))
         if (!row) return false
+        if(storage.scOrdinary){
+          if(activeAccount.current!==currentAccount)return false
+          await storage.queueLocalListChange(currentAccount,id,action,value)
+          const projected=await storage.readAccountFeedLists(currentAccount)
+          if(activeAccount.current!==currentAccount)return false
+          setCloudMetadata(projected)
+          setWorkspaceRevision(v=>v+1)
+          void onQueued()
+          return true
+        }
         if(listIntentCandidateEnabled || action === 'symbol' && cloudListSymbolsEnabled()){
           if(!client||activeAccount.current!==currentAccount||await verifiedAccountId(client)!==currentAccount||
             activeAccount.current!==currentAccount)return false
@@ -2274,7 +2332,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         {cloudArchiveError ? <p role="alert">{cloudArchiveError}</p>
           : cloudArchives === null && <p>Сохранённый архив недоступен. Подключитесь к интернету, чтобы загрузить его.</p>}
       </PurchaseHistory> : undefined}
-      accountCloudLists={currentAccount ? (cloudMetadata ?? []).map(row => ({ ...row, id: Object.keys(cloudBindings).find(localId => cloudBindings[localId] === row.id) ?? row.id })) : offlineLists?.accountId === offlineAccount ? (offlineLists?.lists ?? []) : []} listOperations={activeOperations} completionNotice={completionNotice?.accountId === workspaceAccount ? completionNotice : undefined} completionError={completionError} onCompleteCloudList={currentAccount ? (listId,mode,confirmedMarked,confirmedItemIds,candidateItems)=>{void completeCloudList(listId,mode,confirmedMarked,confirmedItemIds,candidateItems)} : undefined}
+      accountCloudLists={currentAccount ? (cloudMetadata ?? []).map(row => ({ ...row, id: Object.keys(cloudBindings).find(localId => cloudBindings[localId] === row.id) ?? row.id })) : offlineLists?.accountId === offlineAccount ? (offlineLists?.lists ?? []) : []} listOperations={activeOperations} completionNotice={completionNotice?.accountId === workspaceAccount ? completionNotice : undefined} completionError={completionError} onCompleteCloudList={currentAccount && !storage.scOrdinary ? (listId,mode,confirmedMarked,confirmedItemIds,candidateItems)=>{void completeCloudList(listId,mode,confirmedMarked,confirmedItemIds,candidateItems)} : undefined}
       accountMenu={client ? {
         open: accountDialogOpen,
         setOpen: open => { setAccountDialogOpen(open); setError(''); if (!open) setPassword('') },
