@@ -16,7 +16,7 @@ export async function createDefaultList(page: Page) {
   const name = await selected.getAttribute('title')
   expect(name).toMatch(/^Список(?: \(\d+\))?$/)
   await expect(page.getByRole('heading', { name: name!, exact: true })).toBeVisible()
-  await expect(page.locator('.section-heading').getByRole('img', { name: 'Постоянный список' })).toBeVisible()
+  await expect(page.locator('.section-heading').getByRole('img', { name: /^(Постоянный|Разовый) список$/ })).toHaveCount(0)
   await expect.poll(() => selected.evaluate(button => {
     const card = button.getBoundingClientRect()
     const viewport = button.closest('nav')!.getBoundingClientRect()
@@ -25,7 +25,7 @@ export async function createDefaultList(page: Page) {
   return name!
 }
 
-export async function createNamedList(page: Page, name: string, kind: 'permanent' | 'oneoff' = 'permanent', symbol?: string) {
+export async function createNamedList(page: Page, name: string, _kind: 'permanent' = 'permanent', symbol?: string) {
   await createDefaultList(page)
   await page.getByRole('button', { name: 'Переименовать список', exact: true }).click()
   const rename = page.getByRole('dialog', { name: 'Переименовать список' })
@@ -35,9 +35,5 @@ export async function createNamedList(page: Page, name: string, kind: 'permanent
   await expect(rename).toHaveCount(0, { timeout: SERVER_WRITE_TIMEOUT })
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
   await expect(page.getByRole('navigation', { name: 'Списки покупок' }).getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', 'true')
-  if (kind === 'oneoff') {
-    await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
-    await page.getByRole('menuitemradio', { name: 'Разовый', exact: true }).click()
-    await expect(page.locator('.section-heading').getByRole('img', { name: 'Разовый список' })).toBeVisible({ timeout: SERVER_WRITE_TIMEOUT })
-  }
+
 }

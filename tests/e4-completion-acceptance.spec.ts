@@ -36,11 +36,11 @@ test('browser E4: cancelled completion leaves items unchanged, permanent list pe
   await expect(page.getByText('Молоко')).toBeVisible()
 })
 
-test('browser E4: oneoff completion disappears from active lists but survives in archive after reload', async ({ page }) => {
+test('SC-1: named list remains active and its marked purchase survives in archive after reload', async ({ page }) => {
   await page.goto('/shopping-app/')
-  await createNamedList(page, 'Разовая проверка', 'oneoff')
+  await createNamedList(page, 'Проверка списка')
   await expect(page.getByRole('dialog', { name: 'Создать список' })).toHaveCount(0)
-  await expect(page.getByRole('heading', { name: 'Разовая проверка' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Проверка списка' })).toBeVisible()
   await page.getByLabel('Что нужно купить? (можно несколько строк)').fill('Сыр')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
   await page.getByRole('checkbox', { name: 'Сыр' }).click()
@@ -48,16 +48,16 @@ test('browser E4: oneoff completion disappears from active lists but survives in
   await page.getByRole('button', { name: 'Завершить список', exact: true }).click()
   await page.getByRole('menu', { name: 'Завершение' }).getByRole('menuitem', { name: 'Завершить список', exact: true }).click()
   await page.getByRole('button', { name: 'Завершить: отмеченные' }).click()
-  await expect(page.getByRole('button', { name: 'Разовая проверка', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Проверка списка', exact: true })).toBeVisible()
   await page.getByRole('button', { name: /Архив/ }).click()
-  await expect(page.getByRole('heading', { name: 'Разовая проверка' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Проверка списка' })).toBeVisible()
   await expect(page.getByText('Сыр')).toBeVisible()
   await page.reload()
   await page.getByRole('button', { name: /Архив/ }).click()
-  await expect(page.getByRole('heading', { name: 'Разовая проверка' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Проверка списка' })).toBeVisible()
 })
 
-for (const kind of ['permanent', 'oneoff'] as const) {
+for (const kind of ['permanent'] as const) {
   test(`partial archive keeps the ${kind} list and unmarked purchases after reload`, async ({ page }) => {
     test.setTimeout(90000)
     await page.goto('/shopping-app/')

@@ -260,7 +260,7 @@ it('scopes list changes and archive completion to one profile', async () => {
   await storage.renameProfileList(friend, 'groceries', 'Покупки друга')
   await storage.completeProfileList(friend, 'groceries', 'archive-friend', 100)
   expect(await storage.readProfileItems(friend)).toEqual([])
-  expect(await storage.readProfileLists(friend)).toEqual([])
+  expect(await storage.readProfileLists(friend)).toEqual([expect.objectContaining({id: 'groceries', name: 'Покупки друга', kind: 'permanent'})])
   expect((await storage.readProfileArchives(friend))[0].items).toEqual([{ ...item, purchased: true }])
   expect(await storage.readProfileArchives(owner)).toEqual([])
   expect((await storage.readProfileLists(owner)).find(list => list.id === 'groceries')?.name).not.toBe('Покупки друга')

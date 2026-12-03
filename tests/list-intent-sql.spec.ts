@@ -684,11 +684,11 @@ if(process.env.SYNC_UI_FEATURES==='1'){
             await r.sendCloudListChange(client,prepared,change.operationId,change.change)
             await db.finishLocalListChange(f.accountId,change)
           }
-          if((await r.syncAccountListSorts(db,client,f.accountId,()=>true)).failed)throw new Error('Sort queue failed')
+          if((await db.readPendingAccountListSorts(f.accountId)).length)throw new Error('Device sorting must not create a cloud operation')
         }finally{await db.close()}
       },f)
       const second=await syncSnapshot(f.dbName+'-second-device')
-      expect(second.find(row=>row.id===f.listId)).toMatchObject({symbol:'🍎',sortMode:'quantity-desc',sortRevision:1})
+      expect(second.find(row=>row.id===f.listId)).toMatchObject({symbol:'🍎',sortMode:'recent',sortRevision:0})
       expect(second.find(row=>row.id===f.targetId)).toMatchObject({symbol:'🛒',sortMode:'recent',sortRevision:0})
       await syncSnapshot(f.dbName)
       // Independent intent: remote creation occurs only AFTER the local

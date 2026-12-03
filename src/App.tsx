@@ -499,8 +499,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         setListPreferences(previous => {
           const sorts = { ...previous.sorts }
           let changed = false
-          for (const row of rows) if (sorts[row.localListId] === undefined && row.metadata?.sortMode !== undefined) {
-            sorts[row.localListId] = row.metadata.sortMode
+          for (const row of rows) if (sorts[row.localListId] === undefined) {
+            sorts[row.localListId] = row.metadata?.sortMode ?? 'recent'
             changed = true
           }
           return changed ? { ...previous, sorts } : previous
@@ -1666,7 +1666,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         {state && <SyncIndicator key={state + ':' + (state === 'success' ? indicator?.since : '')}
           state={state} since={indicator?.since} name={row.name} onError={action} onWaiting={action} onConflict={action}/>}
         <div className="menu-anchor">{menuTrigger(row, 'card')}</div>
-        {active === row.id && canEditList && <div className="list-rail-controls" role="group" aria-label="Порядок выбранного списка">
+        {active === row.id && <div className="list-rail-controls" role="group" aria-label="Порядок выбранного списка">
           {([-1, 1] as const).map(direction => {
             const target = visibleLists[index + direction]
             return <button key={direction} type="button" className={direction === -1 ? 'move-left' : 'move-right'}

@@ -6,7 +6,7 @@ import { waitForAuthChoice } from './auth-test-phases'
 import { test, expect } from '@playwright/test'
 import { createClient } from '@supabase/supabase-js'
 
-// Acceptance characterization: deliberately fails if account-mode oneoff lifecycle is unavailable.
+// SC-1: verify account completion retains the list; keep independent recovery tests.
 const url = process.env.E3E4_LAB_URL ?? ''
 const key = process.env.E3E4_LAB_PUBLISHABLE_KEY ?? ''
 const email = process.env.E3E4_LAB_TEST_EMAIL ?? ''
@@ -16,7 +16,7 @@ test.beforeAll(() => {
     throw new Error('Refusing to run outside the established isolated E3 lab')
 })
 
-test('account E3/E4: oneoff list can be created, completed and archived without remaining active', async ({ page }) => {
+test('SC-1: account list can be created, completed and archived while remaining active', async ({ page }) => {
   test.setTimeout(180000)
   page.setDefaultTimeout(UI_TIMEOUT)
   const tracePhase = (name: string) => console.log('[E4 acceptance phase]', name)
@@ -33,11 +33,11 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
   // remains a failing acceptance test until the isolated lab is provisioned.
   const probeOperation = crypto.randomUUID()
   const { error: rpcError } = await client.rpc('create_e4_list', {
-    p_operation: probeOperation, p_name: '', p_kind: 'oneoff',
+    p_operation: probeOperation, p_name: '', p_kind: 'permanent',
   })
   expect(rpcError?.code, 'E4 create_e4_list RPC is missing from the isolated lab; deploy only after security review').not.toBe('PGRST202')
   expect(rpcError, 'E4 RPC preflight must reject an empty list name').not.toBeNull()
-  const name = 'E3E4_ONEOFF_' + crypto.randomUUID()
+  const name = 'E3E4_COMPLETE_' + crypto.randomUUID()
   tracePhase('opening app')
   await page.goto('/shopping-app/')
   await page.getByRole('button', { name: 'Войти в аккаунт' }).click()
@@ -52,8 +52,8 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
 
   // Required E4 account capability. Do not fabricate a default-list substitution.
   await expect(page.getByRole('button', { name: 'Новый список' }),
-    'E4 oneoff creation is absent in authenticated mode').toBeVisible()
-  tracePhase('creating oneoff')
+    'E4 list creation is absent in authenticated mode').toBeVisible()
+  tracePhase('creating list')
   await expect(page.getByText('Служебные операции облака', { exact: true })).toHaveCount(0)
   await expect(page.getByText('Привязка и синхронизация', { exact: true })).toHaveCount(0)
   await expect(page.getByRole('region', { name: 'Облачный архив', exact: true })).toHaveCount(0)
@@ -77,14 +77,14 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
   await closeSync.click()
   await expect(confirmedWorkspace).toHaveCount(0)
   await expect(page.locator('.profile-menu-trigger')).toHaveAttribute('aria-expanded', 'false')
-  await createNamedList(page, name, 'oneoff', 'Подарок')
+  await createNamedList(page, name, 'permanent', 'Подарок')
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible()
   // Successful user creation selects the newly verified, bound list.
   // Do not click the card: that would hide a selection regression.
   const cardSymbol = page.locator('.list-tile')
     .filter({ has: page.getByRole('button', { name, exact: true }) }).locator('.list-symbol')
   await expect(cardSymbol).toHaveText('🎁')
-  tracePhase('verifying automatic selection of oneoff')
+  tracePhase('verifying automatic selection of new list')
   const newCard = page.getByRole('button', { name, exact: true })
   await expect(newCard).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
@@ -134,7 +134,7 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
   await page.getByRole('button', { name: 'Завершить: всё куплено' }).click()
   await expect(page.locator('.list-action-notice')).toHaveText('Список завершён.', { timeout: SERVER_WRITE_TIMEOUT })
   await expect(page.getByRole('button', { name, exact: true }),
-    'Completed one-off must disappear from active lists').toHaveCount(0)
+    'Completed list must remain active').toBeVisible()
   await page.getByRole('button', { name: /^Архив,/ }).click()
   const e4Archive = page.getByRole('region', { name: 'Архив покупок' })
   await expect(e4Archive.getByRole('heading', { name, exact: true })).toBeVisible()
@@ -145,7 +145,7 @@ test('account E3/E4: oneoff list can be created, completed and archived without 
   await expect(e4Archive.getByRole('heading', { name, exact: true })).toBeVisible({ timeout: INITIAL_SYNC_TIMEOUT })
   await page.getByRole('button', { name: 'Основные списки', exact: true }).click()
   await expect(page.getByRole('button', { name, exact: true }),
-    'Completed one-off reappeared after reload').toHaveCount(0)
+    'Completed list must survive reload').toBeVisible()
   await client.auth.signOut({ scope: 'local' })
 })
 
@@ -188,23 +188,8 @@ test.describe('queued cloud list operations', () => {
 
     await selectListCard(page, first)
     await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
-    await page.getByRole('menuitem', { name: 'Объединить со списком', exact: true }).click()
-    const merge = page.getByRole('dialog', { name: 'Объединить списки' })
-    const authCheck = '**/auth/v1/user'
-    let checks = 0
-    await page.route(authCheck, async route => {
-      if (++checks === 1) return route.fulfill({ status: 503, json: { message: 'Temporarily unavailable' } })
-      return route.continue()
-    })
-    try {
-      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-      await merge.getByRole('button', { name: second, exact: true }).click()
-      await expect(merge.getByText(/исчезнет из активных списков/)).toBeVisible({ timeout: SERVER_WRITE_TIMEOUT })
-      expect(checks).toBeGreaterThan(1)
-      await merge.getByRole('button', { name: 'Отмена', exact: true }).click()
-    } finally {
-      await page.unroute(authCheck)
-    }
+    await expect(page.getByRole('menuitem', { name: 'Объединить со списком', exact: true })).toHaveCount(0)
+    await page.getByRole('button', { name: 'Закрыть меню', exact: true }).click({ position: { x: 4, y: 4 } })
 
     let releaseResponse!: () => void
     const holdResponse = new Promise<void>(resolve => { releaseResponse = resolve })

@@ -317,7 +317,7 @@ test('account E3/E4: permanent list archives all or marked purchases and skips a
   await expect(discarded).toBeVisible()
   await expect.poll(readActiveItems, { timeout: SERVER_WRITE_TIMEOUT }).toEqual([{ name: discardedItem, purchased: false }])
 
-  tracePhase('renaming, changing type and reordering cloud list')
+  tracePhase('renaming and device-local list ordering')
   const otherList = 'E4_ORDER_' + crypto.randomUUID()
   await createNamedList(page, otherList)
   // Real server name guard (the old creation dialog no longer accepts a name).
@@ -326,7 +326,7 @@ test('account E3/E4: permanent list archives all or marked purchases and skips a
   await expect(page.getByRole('button', { name: otherList, exact: true })).toHaveCount(1)
   const renamed = name + '_RENAMED'
   const metadata = page.getByRole('region', { name: 'Проверенные метаданные облачных списков' })
-  const metadataRow = (listName: string) => metadata.getByRole('listitem').filter({ hasText: listName + ' —' })
+  const metadataRow = (listName: string) => metadata.getByRole('listitem').filter({ hasText: listName + ' ·' })
   await page.getByRole('button', { name, exact: true }).click()
   await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
   await page.getByRole('menuitem', { name: /Переименовать/ }).click()
@@ -339,35 +339,36 @@ test('account E3/E4: permanent list archives all or marked purchases and skips a
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click()
   await expect(page.getByRole('button', { name: renamed, exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Действия со списком', exact: true }).click()
-  await page.getByRole('menuitemradio', { name: 'Разовый', exact: true }).click()
-  await page.getByText('Служебные операции облака', { exact: true }).click()
-  await expect(metadataRow(otherList)).toBeVisible()
-  await expect(metadataRow(renamed)).toBeVisible()
-  await expect(metadataRow(renamed).getByRole('button', { name: 'Сделать постоянным' })).toBeVisible()
-  // Relative order of our two lists must change even when another CI run
-  // has inserted a list in between.
-  const metadataRows = metadata.getByRole('listitem')
-  const maxMoves = await metadataRows.count()
-  for (let moves = 0; moves < maxMoves; moves++) {
-    const currentOrder = await metadataRows.allTextContents()
-    if (currentOrder.findIndex(text => text.startsWith(otherList + ' —')) <
-        currentOrder.findIndex(text => text.startsWith(renamed + ' —'))) break
-    const row = metadataRow(renamed)
-    const previous = (await row.textContent())?.match(/позиция (\d+) · версия (\d+)/)?.[0]
-    expect(previous).toBeTruthy()
-    await row.getByRole('button', { name: 'Ниже', exact: true }).click()
-    await expect(row).not.toContainText(previous!)
+  await expect(page.getByRole('menuitemradio')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Закрыть меню', exact: true }).click({ position: { x: 4, y: 4 } })
+  const readOrder = async () => {
+    const { data, error } = await client.from('shopping_lists').select('id,name,kind,position,revision')
+      .in('name', [renamed, otherList]).is('deleted_at', null).order('id')
+    if (error) throw error
+    return data
   }
-
-  const targetButtons = page.getByRole('navigation', { name: 'Списки покупок' })
-    .getByRole('button', { name: new RegExp('^(' + renamed + '|' + otherList + ')$') })
-  await expect(targetButtons.first()).toHaveAccessibleName(otherList)
-  await expect(targetButtons.last()).toHaveAccessibleName(renamed)
+  const serverBeforeOrder = await readOrder()
+  expect(serverBeforeOrder).toHaveLength(2)
+  expect(serverBeforeOrder.every(row => row.kind === 'permanent')).toBe(true)
+  const rail = page.getByRole('navigation', { name: 'Списки покупок' })
+  const visibleOrder = () => rail.locator('.list-select').evaluateAll(rows => rows.map(row => row.getAttribute('title')))
+  await page.getByRole('button', { name: renamed, exact: true }).click()
+  const beforeOrder = await visibleOrder()
+  const from = beforeOrder.indexOf(renamed)
+  expect(from).toBeGreaterThanOrEqual(0)
+  const left = rail.getByRole('button', { name: 'Переместить список влево' })
+  const right = rail.getByRole('button', { name: 'Переместить список вправо' })
+  const direction = await right.isEnabled() ? 1 : -1
+  const to = from + direction
+  expect(to).toBeGreaterThanOrEqual(0)
+  expect(to).toBeLessThan(beforeOrder.length)
+  const expectedOrder = [...beforeOrder]
+  ;[expectedOrder[from], expectedOrder[to]] = [expectedOrder[to], expectedOrder[from]]
+  await (direction === 1 ? right : left).click()
+  await expect.poll(visibleOrder).toEqual(expectedOrder)
   await page.reload()
-  await expect(targetButtons.first()).toHaveAccessibleName(otherList)
-  await expect(targetButtons.last()).toHaveAccessibleName(renamed)
-  await page.getByText('Служебные операции облака', { exact: true }).click()
-  await expect(metadataRow(renamed).getByRole('button', { name: 'Сделать постоянным' })).toBeVisible()
+  await expect.poll(async () => (await visibleOrder()).filter(name => beforeOrder.includes(name))).toEqual(expectedOrder)
+  expect(await readOrder()).toEqual(serverBeforeOrder)
   await page.getByRole('button', { name: renamed, exact: true }).click()
   await expect(discarded).toBeVisible()
   await expect.poll(readActiveItems, { timeout: SERVER_WRITE_TIMEOUT }).toEqual([{ name: discardedItem, purchased: false }])
