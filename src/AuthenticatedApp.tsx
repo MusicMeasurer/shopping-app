@@ -175,7 +175,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     let active = true
     void Promise.all([storage.hasAccountSyncWork(account), storage.readListSyncWork(account)]).then(([pending, work]) => {
       if (!active) return
-      pendingRecoveryWork.current = { account, runnable: work.some(row => row.phase !== 'error' &&
+      pendingRecoveryWork.current = { account, runnable: storage.scOrdinary&&pending||work.some(row => row.phase !== 'error' &&
         row.kind !== 'feed' && row.listIntent?.status !== 'review' && !row.legacyReview) }
       if(listIntentCandidateEnabled){
         const same=recheckWork.current?.accountId===account?recheckWork.current:undefined

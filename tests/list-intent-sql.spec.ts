@@ -1117,7 +1117,8 @@ test.describe('SC-5 isolated transfer',()=>{
           const source=crypto.randomUUID()
           const registry=await db.createLocalProfile(source,Date.now())
           const target=registry.profiles.find(p=>p.cloudAccountId===f.accountId)!
-          const list=(await db.readProfileLists(source))[0]
+          const list={id:crypto.randomUUID(),name:'Локальный архив',symbol:'🛒',kind:'permanent' as const,createdAt:Date.now()}
+          await db.saveProfileList(source,list)
           const item={id:crypto.randomUUID(),listId:list.id,name:'История другого профиля',purchased:true,createdAt:Date.now()}
           await db.saveProfileItem(source,item)
           await db.completeProfileList(source,list.id,crypto.randomUUID(),Date.now())

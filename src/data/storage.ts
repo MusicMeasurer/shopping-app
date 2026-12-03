@@ -808,8 +808,8 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             canCancel: !row.deferred && !row.cancellationId }
         }
         if(work?.itemChange&&row.sc){
-          work.itemChange.editable=op.kind!=='cloud-delete'&&!row.sc.rejected
-          work.itemChange.canCancel=!row.sc.claimed&&!row.sc.rejected&&
+          work.itemChange.editable=op.kind!=='cloud-delete'&&!row.sc.rejected&&!row.sc.importId
+          work.itemChange.canCancel=!row.sc.importId&&!row.sc.claimed&&!row.sc.rejected&&
             !operations.some(other=>other.sc&&other.sc.sequence>row.sc!.sequence&&other.sc.wire.item_id===row.sc!.wire.item_id)
         }
       }
@@ -1405,7 +1405,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             }
             const cache=tx.objectStore('accountArchiveCache'),existing=await cache.get(batch.accountId)
             const rows=new Map(existing?.snapshots.map(row=>[row.id,row])??[]),verified=new Set(existing?.verifiedReceiptIds??[])
-            for(const row of confirmedArchive){const previous=rows.get(row.id);rows.set(row.id,previous?mergeVerifiedArchive(previous,row):row);verified.add(row.id)}
+            for(const row of confirmedArchive){const previous=rows.get(row.id);rows.set(row.id,previous&&verified.has(row.id)?mergeVerifiedArchive(previous,row):row);verified.add(row.id)}
             if(confirmedArchive.length)await cache.put({...existing,accountId:batch.accountId,snapshots:[...rows.values()].sort((a,b)=>Date.parse(b.completedAt)-Date.parse(a.completedAt)),
               verifiedReceiptIds:[...verified],awaitingRefresh:existing?.awaitingRefresh?.filter(id=>!verified.has(id))})
           }else if(current.sc)throw new ScUpdateRequired()
