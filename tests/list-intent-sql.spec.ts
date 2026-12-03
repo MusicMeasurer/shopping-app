@@ -32,6 +32,7 @@ const allowed:Record<string,readonly string[]>={
   inspect_e4_removal_v2:['p_marker','p_list','p_item'],
   resolve_e4_list_conflict_v2:['p_marker','p_operation','p_nonce','p_conflict','p_revision','p_decision_nonce','p_choice','p_details'],
   push_e4_account_changes:['p_account','p_operations'],
+  push_e4_account_changes_v3:['p_account','p_protocol','p_operations'],
   snapshot_e4_account_changes:['p_account'],
   pull_e4_account_changes_v2:['p_account','p_after','p_limit','p_through'],
   apply_e4_item_change:['p_operation','p_list','p_action','p_item','p_name','p_purchased','p_expected_version','p_quantity','p_unit'],
@@ -41,7 +42,7 @@ const allowed:Record<string,readonly string[]>={
 }
 function rpc(owner:string,method:string,args:Record<string,unknown>){
   if(!Object.hasOwn(allowed,method)||Object.keys(args).some(k=>!allowed[method].includes(k)))throw new Error('Unexpected RPC '+method)
-  if(method==='push_e4_account_changes'&&(args.p_account!==owner||!Array.isArray(args.p_operations)||args.p_operations.length<1||args.p_operations.length>50))throw new Error('Invalid batch scope')
+  if((method==='push_e4_account_changes'||method==='push_e4_account_changes_v3')&&(args.p_account!==owner||!Array.isArray(args.p_operations)||args.p_operations.length<1||args.p_operations.length>50))throw new Error('Invalid batch scope')
   const params=allowed[method].filter(k=>Object.hasOwn(args,k)).map(k=>k+' => '+
     (k==='p_payload'||k==='p_details'||k==='p_expected'||k==='p_operations'?literal(JSON.stringify(args[k]))+'::jsonb':literal(args[k])))
   return JSON.parse(asActor(owner,`SELECT public.${method}(${params.join(',')})`))
@@ -835,3 +836,75 @@ if(process.env.SYNC_UI_FEATURES==='1'){
     })
   }
 }
+
+
+test('SC-3: WebKit durable ordinary queue against isolated 062, lost reply and dependent edits',async({page})=>{
+  test.skip(process.env.SYNC_SC_ORDINARY!=='1','Requires isolated 062')
+  const accountId=uid(),canonicalList=uid(),listId=uid(),itemId=uid(),canonicalItem=uid(),dbName='sc3-'+uid()
+  sql(`INSERT INTO auth.users(id) VALUES ('${accountId}');`)
+  try{
+    // Canonical list and purchase exist remotely but have not yet reached
+    // this device. Both provisional identities must be reconciled.
+    const stamp='2025-01-01T00:00:00.000Z'
+    const seed=(kind:string,patch:Record<string,unknown>,item?:string)=>({operation_id:uid(),kind,list_id:canonicalList,
+      ...(item?{item_id:item}:{}),changed_at:stamp,patch})
+    const seedResult=rpc(accountId,'push_e4_account_changes_v3',{p_account:accountId,p_protocol:3,p_operations:[
+      seed('list.create',{name:'SC3 список',symbol:'🛒'}),
+      seed('item.add',{name:'Молоко',purchased:false,quantity:1,unit:'л'},canonicalItem)]})
+    expect(seedResult.results.map((r:{outcome:string})=>r.outcome)).toEqual(['applied','applied'])
+    const sent:unknown[]=[]
+    let lose=true
+    await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+      const data=rpc(accountId,method,args)
+      if(method==='push_e4_account_changes_v3'){
+        sent.push(args.p_operations)
+        if(lose){lose=false;return {data:null,error:'Lost committed response'}}
+      }
+      return {data,error:null}
+    })
+    await page.goto('/shopping-app/')
+    const script=await buildRecoveryHarness()
+    await page.addScriptTag({content:script})
+    const fixture={accountId,listId,itemId,dbName}
+    const first=await page.evaluate(async f=>{
+      const r=window.recovery,db=r.createStorage(f.dbName,true)
+      try{
+        await db.migrateLegacyGuestToProfile();await db.markGuestCutoverReady()
+        await db.ensureVerifiedAccountProfile(f.accountId)
+        await db.saveAccountDraftList(f.accountId,{id:f.listId,name:'SC3 список',kind:'permanent',symbol:'🛒',createdAt:Date.now()})
+        const item={id:f.itemId,listId:f.listId,name:'Молоко',quantity:2,unit:'л',purchased:false,createdAt:Date.now()}
+        await db.saveScItemChanges(f.accountId,[item])
+        await new Promise(resolve=>setTimeout(resolve,10))
+        await db.saveScItemChanges(f.accountId,[{...item,purchased:true}],true)
+        let failed=false
+        try{await r.flushScOrdinary(db,r.makeRecoverySqlClient(),f.accountId,()=>true)}catch{failed=true}
+        return {failed,queue:await db.readScQueue(f.accountId),items:await db.readAccountItems(f.accountId)}
+      }finally{await db.close()}
+    },fixture)
+    expect(first.failed).toBe(true)
+    expect(first.queue).toHaveLength(3)
+    expect(first.items).toMatchObject([{id:itemId,purchased:true,quantity:2}])
+    expect(sent).toHaveLength(1)
+    await page.reload();await page.addScriptTag({content:script})
+    const final=await page.evaluate(async f=>{
+      const r=window.recovery,db=r.createStorage(f.dbName,true)
+      try{
+        await r.flushScOrdinary(db,r.makeRecoverySqlClient(),f.accountId,()=>true)
+        await db.queueLocalListChange(f.accountId,f.listId,'rename','SC3 обновлён')
+        await r.flushScOrdinary(db,r.makeRecoverySqlClient(),f.accountId,()=>true)
+        return {queue:await db.readScQueue(f.accountId),items:await db.readAccountItems(f.accountId),
+          lists:await db.readLocalListMappings(f.accountId),drafts:await db.readAccountDraftLists(f.accountId)}
+      }finally{await db.close()}
+    },fixture)
+    expect(sent[1]).toEqual(sent[0])
+    expect(final.queue).toEqual([])
+    expect(final.drafts).toEqual([])
+    expect(final.items).toMatchObject([{id:canonicalItem,listId,purchased:true,quantity:2}])
+    expect(final.lists).toMatchObject([{localListId:listId,remoteListId:canonicalList,metadata:{name:'SC3 обновлён'}}])
+    expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${accountId}' AND deleted_at IS NULL;`)).toBe('1')
+    expect(sql(`SELECT count(*) FROM public.shopping_items WHERE list_id='${canonicalList}' AND deleted_at IS NULL AND purchased AND quantity=2;`)).toBe('1')
+  }finally{
+    sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${accountId}'); SELECT shoppingapp_deletion.finish_one();`)
+    expect(sql(`SELECT count(*) FROM auth.users WHERE id='${accountId}';`)).toBe('0')
+  }
+})

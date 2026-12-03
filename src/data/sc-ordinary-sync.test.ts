@@ -1,0 +1,88 @@
+import 'fake-indexeddb/auto'
+import { describe,it,expect,vi } from 'vitest'
+import { createStorage } from './storage'
+import { cloudAwareItemStore } from './cloud-aware-item-store'
+import { flushScOrdinary } from './sc-ordinary-sync'
+import { ScUpdateRequired, type ScCommand } from './sc-ordinary-contract'
+
+const uuid=()=>crypto.randomUUID()
+async function setup(){
+  const name='sc3-'+uuid(),account=uuid(),list=uuid(),item=uuid()
+  const db=createStorage(name,true)
+  await db.bindAccountList(account,list,list)
+  await db.cacheAccountListMetadata(account,[{id:list,ownerId:account,name:'Список',kind:'permanent',position:0,revision:1,symbol:'🛒'}],{partial:true})
+  const base={id:item,listId:list,name:'Молоко',quantity:1,unit:'л',purchased:false,createdAt:Date.now()}
+  return {name,account,list,item,db,base}
+}
+function receipt(cmd:ScCommand,snapshot:unknown,outcome='applied',reason?:string){
+  return {operation_id:cmd.operation_id,list_id:cmd.list_id,item_id:cmd.item_id,snapshot,outcome,reason}
+}
+function row(f:Awaited<ReturnType<typeof setup>>,version=1,purchased=false,quantity=1){
+  return {id:f.item,list_id:f.list,name:'Молоко',quantity,unit:'л',purchased,version,created_at:new Date(f.base.createdAt).toISOString(),deleted_at:null}
+}
+describe('SC-3 ordinary outbox',()=>{
+  it('retains the exact dispatched payload after restart; later edits patch only their group',async()=>{
+    const f=await setup()
+    const store=cloudAwareItemStore(f.db,f.account)
+    await store.save(f.base)
+    const [head]=await f.db.claimScBatch(f.account,new Set(),undefined,undefined,()=>true)
+    expect(head.state.wire.patch).toMatchObject({name:'Молоко',quantity:1,unit:'л',purchased:false})
+    await store.save({...f.base,purchased:true},true)
+    expect((await f.db.readScQueue(f.account)).find(w=>w.state.wire.operation_id!==head.state.wire.operation_id)?.state.wire.patch).toEqual({purchased:true})
+    expect(await f.db.cancelUnsentAccountItemEdit(f.account,head.state.wire.operation_id,f.item)).toBe('changed')
+    await f.db.close()
+    const reopened=createStorage(f.name,true)
+    try{
+      const [replay]=await reopened.claimScBatch(f.account,new Set(),undefined,undefined,()=>true)
+      expect(replay.replay).toBe(true)
+      expect(replay.state.wire).toEqual(head.state.wire)
+      const rpc=vi.fn(async(method:string,args:Record<string,unknown>)=>{
+        if(method==='snapshot_e4_account_changes')return {data:{position:'1',lists:[{id:f.list,owner_id:f.account,name:'Список',kind:'permanent',position:0,revision:1,symbol:'🛒'}],items:[row(f,1,false,3)]},error:null}
+        const [cmd]=args.p_operations as ScCommand[]
+        return {data:{status:'ok',results:[receipt(cmd,cmd.kind==='item.add'?row(f):row(f,2,true,3))]},error:null}
+      })
+      await flushScOrdinary(reopened,{rpc} as never,f.account,()=>true)
+      expect(await reopened.readScQueue(f.account)).toEqual([])
+      expect(await reopened.readAccountItems(f.account)).toMatchObject([{id:f.item,purchased:true,quantity:3}])
+    }finally{await reopened.close()}
+  })
+  it('rejects incompatible local queues before transport, preserving all data',async()=>{
+    const f=await setup()
+    try{
+      await f.db.enqueueAccountPending(f.account,{kind:'upsert',operationId:uuid(),item:f.base})
+      const rpc=vi.fn()
+      await expect(flushScOrdinary(f.db,{rpc} as never,f.account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
+      expect(rpc).not.toHaveBeenCalled()
+      expect(await f.db.readAccountPending(f.account)).toHaveLength(1)
+    }finally{await f.db.close()}
+  })
+  it('makes server update-required durable and does not retry it',async()=>{
+    const f=await setup()
+    try{
+      await f.db.saveScItemChanges(f.account,[f.base])
+      const rpc=vi.fn(async()=>({data:{status:'update_required',results:[]},error:null}))
+      await expect(flushScOrdinary(f.db,{rpc} as never,f.account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
+      await expect(flushScOrdinary(f.db,{rpc} as never,f.account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
+      expect(rpc).toHaveBeenCalledTimes(1)
+      expect(await f.db.readAccountItems(f.account)).toMatchObject([f.base])
+    }finally{await f.db.close()}
+  })
+  it('cancels only unsent operations and preserves account boundaries',async()=>{
+    const f=await setup()
+    try{
+      await f.db.saveScItemChanges(f.account,[f.base])
+      const [work]=await f.db.readScQueue(f.account)
+      expect(await f.db.cancelUnsentAccountItemEdit(f.account,work.state.wire.operation_id,f.item)).toBe('cancelled')
+      expect(await f.db.readAccountItems(f.account)).toEqual([])
+      await f.db.saveScItemChanges(f.account,[f.base])
+      let active=true
+      const rpc=vi.fn(async(_method:string,args:Record<string,unknown>)=>{
+        active=false
+        return {data:{status:'ok',results:[receipt((args.p_operations as ScCommand[])[0],row(f))]},error:null}
+      })
+      await flushScOrdinary(f.db,{rpc} as never,f.account,()=>active)
+      expect(await f.db.readScQueue(f.account)).toHaveLength(1)
+      expect(await f.db.readScQueue(uuid())).toEqual([])
+    }finally{await f.db.close()}
+  })
+})

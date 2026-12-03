@@ -1,4 +1,5 @@
 import { build } from 'vite'
+import type { flushScOrdinary } from '../../src/data/sc-ordinary-sync'
 import type { flushAccountBatch } from '../../src/data/account-batch'
 import type { createStorage } from '../../src/data/storage'
 import type { createListIntentWorker } from '../../src/data/list-intent-worker'
@@ -21,6 +22,7 @@ declare global {
       mountFeatureListApp: typeof mountFeatureListApp
       createStorage: typeof createStorage
       flushAccountBatch: typeof flushAccountBatch
+      flushScOrdinary: typeof flushScOrdinary
       createListIntentWorker: typeof createListIntentWorker
       makeSavedListIntent: typeof makeSavedListIntent
       captureListOrigin: typeof captureListOrigin
@@ -51,13 +53,14 @@ export async function buildRecoveryHarness(){
         import {syncAccountListSorts} from '/src/data/cloud-list-sort'
         import {sendCloudListChange} from '/src/data/e4-cloud-list-operations'
         import {mountFeatureListApp} from '/tests/support/list-intent-workspace'
+        import {flushScOrdinary} from '/src/data/sc-ordinary-sync'
         import {flushAccountBatch} from '/src/data/account-batch'
         import {createListIntentWorker} from '/src/data/list-intent-worker'
         import {makeSavedListIntent,captureListOrigin,captureMergeOrigins} from '/src/data/list-intent-origin'
         import {mountListIntentWorkspace,mountArchivePriorityApp,makeRecoverySqlClient,mountNameConflictApp} from '/tests/support/list-intent-workspace'
         import {readSyncEventBatch} from '/src/data/sync-event-feed'
         import {pullSemanticAccountFeed} from '/src/data/sync-event-runtime'
-        window.recovery={pullSemanticAccountFeed,syncAccountDrafts,syncAccountListSorts,sendCloudListChange,mountFeatureListApp,readSyncEventBatch,createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,captureMergeOrigins,mountListIntentWorkspace,mountArchivePriorityApp,makeRecoverySqlClient,mountNameConflictApp}
+        window.recovery={flushScOrdinary,pullSemanticAccountFeed,syncAccountDrafts,syncAccountListSorts,sendCloudListChange,mountFeatureListApp,readSyncEventBatch,createStorage,flushAccountBatch,createListIntentWorker,makeSavedListIntent,captureListOrigin,captureMergeOrigins,mountListIntentWorkspace,mountArchivePriorityApp,makeRecoverySqlClient,mountNameConflictApp}
       `}}],
     build:{write:false,lib:{entry:'recovery-test',name:'RecoveryTest',formats:['iife']}},
   })
