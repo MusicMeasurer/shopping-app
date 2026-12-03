@@ -587,4 +587,4 @@
 [Запись 315-h1](archive/2026-W48/TEST_RESULTS.md#log-315-h1)
 
 
-**04.12 · SC-1–4 приняты; [SC-5 кандидат](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc5-candidate-20261204) 1f6cf30.** [Монетизация](01_REQUIREMENTS.md#monetization-model-20261204). [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC5_CHECKPOINT_20261204/05_DEV_LOG.md), blob 0d4e258af3035eb93c22f51c18bbd6d83cd9db37.
+**04.12 · [SC-1–5 приняты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc5-accepted-20261204) 1f6cf30; далее SC-6.** [Монетизация](01_REQUIREMENTS.md#monetization-model-20261204). [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC5_CHECKPOINT_20261204/05_DEV_LOG.md), blob 0d4e258af3035eb93c22f51c18bbd6d83cd9db37.
