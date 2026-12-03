@@ -48,6 +48,7 @@ test('SC-1: named list remains active and its marked purchase survives in archiv
   await page.getByRole('button', { name: 'Завершить список', exact: true }).click()
   await page.getByRole('menu', { name: 'Завершение' }).getByRole('menuitem', { name: 'Завершить список', exact: true }).click()
   await page.getByRole('button', { name: 'Завершить: отмеченные' }).click()
+  await expect(page.getByRole('checkbox', { name: 'Сыр' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Проверка списка', exact: true })).toBeVisible()
   await page.getByRole('button', { name: /Архив/ }).click()
   await expect(page.getByRole('heading', { name: 'Проверка списка' })).toBeVisible()
