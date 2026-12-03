@@ -1,3 +1,4 @@
+import { scOrdinaryEnabled,scStored,itemPatch,applyItemPatch,chooseScBatch,ScUpdateRequired,type ScStored,type ScWork,type ScClaim,type ScReceipt } from './sc-ordinary-contract'
 import { cloudListEquivalenceEnabled, assertListCreationDecision, parseListCreationReceipt, parseListCreationRejection, type ListCreationCandidate, type ListCreationDecision, type ListCreationReceipt, type ListCreationRejection } from './e4-list-equivalence'
 import { isItemSort, mergeListSort, type BoundListSortOperation, type ListSortOperation, type ListSortPreference } from '../domain/list-sort'
 import type { ItemSort } from '../domain/shopping'
@@ -102,6 +103,7 @@ function completionItemSnapshot(items: Item[]): string {
 }
 interface ScopedCompletionIntent { key: string; accountId: string; intent: CloudCompletionIntent }
 export interface AccountDraftList extends ShoppingListRecord {
+  sc?: ScStored
   updatedAt?: number
   accountId: string
   operationId: string
@@ -120,6 +122,7 @@ export interface AccountDraftList extends ShoppingListRecord {
 interface ScopedDraftList extends AccountDraftList { key: string }
 type ListMetadata = Pick<CloudListMetadata, 'name' | 'kind' | 'position' | 'updatedAt' | 'symbol' | 'sortMode' | 'sortRevision'>
 export interface LocalListChange {
+  sc?: ScStored
   queuedAt?: number
   operationId: string
   sequence: number
@@ -266,6 +269,7 @@ function stableIntentJson(value:unknown):string {
 }
 
 interface ScopedListMapping {
+  scTerminal?: true
   key: string; accountId: string; localListId: string; remoteListId: string
   symbol?: string; metadata?: ListMetadata; cloudRevision?: number; pendingMetadata?: LocalListChange[]; pendingSort?: ListSortOperation[]; pendingMerge?: QueuedListMerge; origin?: ListOrigin; originSteps?: OriginItemStep[]
 }
@@ -328,6 +332,7 @@ function projectListMetadata(mappings: ScopedListMapping[]) {
   return lists
 }
 interface ScopedOperation {
+  sc?: ScStored
   key: string
   accountId: string
   operation: PendingItemOperation
@@ -366,7 +371,7 @@ function mergePendingUpdate(row: ScopedOperation & { operation: Extract<CloudPen
   return { ...row, following: { operationId: following?.operationId ?? crypto.randomUUID(), item,
     editTimes: recordEditTimes(following?.item ?? row.operation.item, item, following?.editTimes) } }
 }
-interface ScopedVersion { key: string; accountId: string; itemId: string; remoteListId: string; version: number }
+interface ScopedVersion { key: string; accountId: string; itemId: string; remoteListId: string; version: number; scTerminal?: true }
 async function hasEquivalentRecovery(item:Item,remoteListId:string,existing:readonly Item[],
   reviewed:readonly RemoteItem[],pending:readonly ScopedOperation[],readVersion:(id:string)=>Promise<ScopedVersion|undefined>){
   const matches=existing.filter(row=>row.listId===item.listId&&itemNameKey(row.name)===itemNameKey(item.name))
@@ -464,7 +469,7 @@ function accountKey(accountId: string, operationId: string): string {
   if (!accountId.trim() || !operationId.trim()) throw new Error('Account and operation IDs are required')
   return JSON.stringify([accountId, operationId])
 }
-export function createStorage(name = 'shopping-app') {
+export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled()) {
   const listSyncLedger = new ListSyncLedger()
   const blockedListeners = new Set<() => void>()
   let upgradeBlocked = false
@@ -472,7 +477,8 @@ export function createStorage(name = 'shopping-app') {
   // Existing drafts without explicit neverDispatched are conservatively immutable.
   // v23 excludes legacy senders before new immutable symbol payloads exist.
   // v25 fences pre-equivalence senders before a 059 creation/decision is frozen.
-  const database = openDB<ShoppingDB>(name, 25, {
+  // v26 fences old binaries that cannot recognize the new frozen commands.
+  const database = openDB<ShoppingDB>(name, scMode ? 26 : 25, {
     upgrade(db, oldVersion, _newVersion, tx) {
       if (!db.objectStoreNames.contains('installationIdentity')) db.createObjectStore('installationIdentity')
       if (!db.objectStoreNames.contains('accountDeletions')) db.createObjectStore('accountDeletions', { keyPath: 'accountId' })
@@ -728,8 +734,24 @@ export function createStorage(name = 'shopping-app') {
     return true
   }
 
+  function scWork(drafts:ScopedDraftList[],mappings:ScopedListMapping[],operations:ScopedOperation[]):ScWork[]{
+    // Never infer a new wire command from a prior protocol's queue.
+    if(drafts.some(row=>!row.sc)||operations.some(row=>!row.sc)||
+      mappings.some(row=>row.pendingSort?.length||row.pendingMerge||row.pendingMetadata?.some(op=>!op.sc)))
+      throw new ScUpdateRequired()
+    return [
+      ...drafts.map(row=>({source:'draft' as const,localListId:row.id,state:row.sc!})),
+      ...mappings.flatMap(row=>(row.pendingMetadata??[]).map(op=>({source:'metadata' as const,localListId:row.localListId,state:op.sc!}))),
+      ...operations.map(row=>({source:'item' as const,localListId:(row.operation as CloudPendingOperation).localListId,state:row.sc!})),
+    ]
+  }
+  function sameScWire(current:ScStored|undefined,claim:ScWork){
+    return !!current&&stableIntentJson(current.wire)===stableIntentJson(claim.state.wire)
+  }
+
   return {
     listSyncLedger,
+    scOrdinary:scMode,
     /** Account-scoped read-only inventory. No server calls or schema changes. */
     async readListSyncWork(accountId: string): Promise<SyncWork[]> {
       const tx = (await database).transaction(['accountDeletions','accountOperations','accountListMappings',
@@ -757,7 +779,7 @@ export function createStorage(name = 'shopping-app') {
       for (const row of operations) {
         const op = row.operation
         add(op.operationId, [op.kind === 'upsert' ? op.item.listId : op.kind === 'delete' ?
-          local.get(known.get(op.itemId) ?? '') : op.localListId], 'items', !!row.conflict || !!row.deferred || !!row.syncError, undefined,
+          local.get(known.get(op.itemId) ?? '') : op.localListId], 'items', !!row.conflict || !!row.deferred || !!row.syncError || !!row.sc?.error || !!row.sc?.rejected, undefined,
           [op.kind === 'upsert' ? op.item.id : op.itemId])
         const work = rows.get(op.operationId)
         if(work&&row.lateReview)work.lateOperation='item'
@@ -773,6 +795,11 @@ export function createStorage(name = 'shopping-app') {
           work.itemChange = { operationId: op.operationId, after: op.base, before: op.base,
             addition: false, deletion: true, cancelling: !!row.cancellationId,
             canCancel: !row.deferred && !row.cancellationId }
+        }
+        if(work?.itemChange&&row.sc){
+          work.itemChange.editable=op.kind!=='cloud-delete'&&!row.sc.rejected
+          work.itemChange.canCancel=!row.sc.claimed&&!row.sc.rejected&&
+            !operations.some(other=>other.sc&&other.sc.sequence>row.sc!.sequence&&other.sc.wire.item_id===row.sc!.wire.item_id)
         }
       }
       function projectListIntent(work:SyncWork,key:ListIntentQueueKey,state:ListIntentQueueState|undefined,reviewOnly:boolean){
@@ -805,12 +832,12 @@ export function createStorage(name = 'shopping-app') {
           if(evidence.size)work.listIntentItems=[...evidence.values()]
         }
       }
-      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.nameConflict&&!draft.creationDecision&&!draft.creationReceipt, undefined, undefined, 'create')
+      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.sc?.error||!!draft.sc?.rejected||!!draft.nameConflict&&!draft.creationDecision&&!draft.creationReceipt, undefined, undefined, 'create')
       for (const row of mappings) {
         for (const change of row.pendingSort ?? []) add(change.operationId,[row.localListId],'lists',false,undefined,undefined,'sort')
         for (const change of row.pendingMetadata ?? []){
           add(change.operationId,[change.localListId,change.targetId?local.get(change.targetId):undefined],
-            'lists',!!(change.lateReview||change.metadataConflict),undefined,undefined,change.change.action)
+            'lists',!!(change.lateReview||change.metadataConflict||change.sc?.error||change.sc?.rejected),undefined,undefined,change.change.action)
           if(change.lateReview)rows.get(change.operationId)!.lateOperation='list'
           if(change.metadataConflict)rows.get(change.operationId)!.metadataConflict=change.metadataConflict
         }
@@ -2007,7 +2034,11 @@ export function createStorage(name = 'shopping-app') {
           tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),
         ])
         assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : [])], list.id, name)
-        await store.put({ ...list, name, key, accountId, updatedAt: Date.now(), operationId: crypto.randomUUID(), nameConflict: undefined, neverDispatched: true, ...(cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}) })
+        const operationId=crypto.randomUUID(),updatedAt=Date.now()
+        if(scMode&&(!isListSymbol(list.symbol)||list.kind!=='permanent'))throw new Error('Invalid SC draft')
+        await store.put({ ...list, name, key, accountId, updatedAt, operationId, nameConflict: undefined, neverDispatched: true,
+          ...(scMode?{sc:scStored('list.create',operationId,list.id,{name,symbol:list.symbol},updatedAt,updatedAt)}:
+            cloudListSymbolsEnabled()?{symbolProtocol:true as const}:{}) })
         await markListsChanged(registry, { accountId })
         await done
       } catch (error) {
@@ -2028,6 +2059,7 @@ export function createStorage(name = 'shopping-app') {
         await tx.done
         return undefined
       }
+      if(current.sc||scMode){await tx.done;throw new ScUpdateRequired()}
       const claimed = { ...current, neverDispatched: false,
         ...(current.neverDispatched === true && cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}),
         ...(current.neverDispatched === true && useEquivalence && isListSymbol(current.symbol) ? {equivalenceProtocol:true as const,symbolProtocol:true as const} : {}) }
@@ -2071,7 +2103,10 @@ export function createStorage(name = 'shopping-app') {
           throw new Error('Недопустимые параметры списка.')
         assertFreeListName([...drafts, ...bindings.flatMap(row => row.metadata ? [{ id: row.localListId, name: row.metadata.name }] : []),
           ...[...projectListMetadata(bindings)].map(([id, row]) => ({ id, name: row.name }))], id, name)
-        await store.put({ ...current, name, kind, symbol, updatedAt: Date.now(), operationId: crypto.randomUUID() })
+        const operationId=crypto.randomUUID(),updatedAt=Date.now()
+        if(scMode&&(!current.sc||current.sc.claimed||current.sc.rejected||kind!=='permanent'||!isListSymbol(symbol)))throw new ScUpdateRequired()
+        await store.put({ ...current, name, kind, symbol, updatedAt, operationId,
+          ...(scMode?{sc:scStored('list.create',operationId,id,{name,symbol},updatedAt,updatedAt)}:{}) })
         await markListsChanged(registry, { accountId })
         await done
       } catch (error) {
@@ -3198,7 +3233,8 @@ export function createStorage(name = 'shopping-app') {
           if (change.metadata) {
             const { name, kind, position, revision, updatedAt, symbol } = change.metadata
             if (change.metadata.ownerId !== accountId) throw new Error('Foreign feed list')
-            if ((!snapshot||terminal) && current?.cloudRevision !== undefined && current.cloudRevision > revision) continue
+            if (scMode&&current?.scTerminal)continue
+            if ((!snapshot||terminal||scMode) && current?.cloudRevision !== undefined && current.cloudRevision > revision) continue
             const mapping = { ...(current ?? { key: accountKey(accountId, change.listId), accountId,
               localListId: change.listId, remoteListId: change.listId }), metadata: { name, kind, position, ...(updatedAt !== undefined ? { updatedAt } : current?.metadata?.updatedAt !== undefined ? { updatedAt: current.metadata.updatedAt } : {}),
               ...(symbol !== undefined ? {symbol} : current?.metadata?.symbol !== undefined ? {symbol:current.metadata.symbol} : {}), ...mergeListSort(current?.metadata, change.metadata) }, cloudRevision: revision }
@@ -3212,14 +3248,18 @@ export function createStorage(name = 'shopping-app') {
             if (current.metadata) {
               observe(current.localListId, 'lists')
               const { metadata: _metadata, ...mapping } = current
-              await mappings.put(mapping)
-              byRemote.set(change.listId, mapping)
+              const retired=scMode?{...mapping,scTerminal:true as const}:mapping
+              await mappings.put(retired)
+              byRemote.set(change.listId, retired)
             }
           }
         }
         if (retiredLists.size) {
           for (const known of await versions.index('byAccount').getAll(accountId)) {
-            if (retiredLists.has(known.remoteListId) && !pendingItems.has(known.itemId)) await items.delete(known.key)
+            if (retiredLists.has(known.remoteListId) && !pendingItems.has(known.itemId)){
+              await items.delete(known.key)
+              if(scMode)await versions.put({...known,scTerminal:true})
+            }
           }
         }
         for (const change of latest.values()) {
@@ -3236,10 +3276,11 @@ export function createStorage(name = 'shopping-app') {
             if (known) {
               if (await items.get(key)) observe(mapping?.localListId ?? change.listId, 'items', change.itemId)
               await items.delete(key)
+              if(scMode)await versions.put({...known,scTerminal:true})
             }
             continue
           }
-          if (!mapping?.metadata || (known && known.version > change.item.version)) continue
+          if (!mapping?.metadata || (known && known.version > change.item.version) || scMode&&(known?.scTerminal||mapping.scTerminal)) continue
           const { id, name, purchased, quantity, unit, createdAt, version } = change.item
           if (!known || known.version < version) observe(mapping.localListId, 'items', id)
           await items.put({ key, accountId, item: { id, listId: mapping.localListId, name, purchased, quantity, unit,
@@ -3371,7 +3412,8 @@ export function createStorage(name = 'shopping-app') {
     },
     async readSyncableAccountPending(accountId: string): Promise<PendingItemOperation[]> {
       const rows = await (await database).getAllFromIndex('accountOperations', 'byAccount', accountId)
-      return rows.filter(row => !row.conflict && !row.deferred && !row.cancellationId && !waitsForAdoptionDependencies(row,rows)).map(row => row.operation)
+      if(scMode)throw new ScUpdateRequired()
+      return rows.filter(row => !row.sc && !row.conflict && !row.deferred && !row.cancellationId && !waitsForAdoptionDependencies(row,rows)).map(row => row.operation)
     },
     async readLateItemReviews(accountId:string){
       const tx=(await database).transaction(['accountDeletions','accountOperations'])
@@ -3565,7 +3607,7 @@ export function createStorage(name = 'shopping-app') {
       const key = accountKey(accountId, operationId)
       const tx = (await database).transaction('accountOperations', 'readwrite')
       const row = await tx.store.get(key)
-      if (!row || row.cancellationId||row.conflict||row.deferred||
+      if (!row || row.sc||scMode||row.cancellationId||row.conflict||row.deferred||
         row.operation.kind==='cloud-add'&&row.operation.afterListAdoption&&row.neverDispatched===true&&
         waitsForAdoptionDependencies(row,await tx.store.index('byAccount').getAll(accountId))) {
         await tx.done
@@ -3664,6 +3706,7 @@ export function createStorage(name = 'shopping-app') {
         const queue = tx.objectStore('accountOperations')
         const row = await queue.get(key)
         if (!row) { await done; return 'missing' }
+        if(scMode||row.sc){await done;return 'changed'}
         const op = row.operation
         if ((op.kind !== 'cloud-add' && op.kind !== 'cloud-update' && op.kind !== 'cloud-delete') || op.itemId !== itemId ||
             row.accountId !== accountId ||
@@ -4067,7 +4110,8 @@ export function createStorage(name = 'shopping-app') {
     async readSyncableLocalListChanges(accountId:string){
       const rows=orderedListChanges(await (await database).getAllFromIndex('accountListMappings','byAccount',accountId))
       const blocked=new Set(rows.filter(row=>row.lateReview||row.metadataConflict).flatMap(row=>[row.remoteListId,...(row.targetId?[row.targetId]:[])]))
-      return rows.filter(row=>!blocked.has(row.remoteListId)&&(!row.targetId||!blocked.has(row.targetId)))
+      if(scMode)throw new ScUpdateRequired()
+      return rows.filter(row=>!row.sc&&!blocked.has(row.remoteListId)&&(!row.targetId||!blocked.has(row.targetId)))
     },
     async retainLateListChange(accountId:string,change:LocalListChange,evidence:RemovalEvidence):Promise<boolean>{
       if(evidence.listId!==change.remoteListId||evidence.itemId!==null||evidence.status==='active'&&!evidence.expired)
@@ -4163,8 +4207,12 @@ export function createStorage(name = 'shopping-app') {
           change = { action, position: target.position }
         }
         const sequence = (orderedListChanges(mappings).at(-1)?.sequence ?? 0) + 1
-        const operation = { localListId: id, remoteListId: mapping.remoteListId, operationId: crypto.randomUUID(),
-          before, change, sequence, targetId, queuedAt: Date.now() }
+        const operationId=crypto.randomUUID(),queuedAt=Date.now()
+        if(scMode&&change.action!=='rename'&&change.action!=='symbol')throw new Error('Local-only list setting')
+        const operation = { localListId: id, remoteListId: mapping.remoteListId, operationId,
+          before, change, sequence, targetId, queuedAt,
+          ...(scMode?{sc:scStored('list.update',operationId,mapping.remoteListId,
+            change.action==='rename'?{name:change.name}:change.action==='symbol'?{symbol:change.symbol}:{},queuedAt,sequence)}:{}) }
         await store.put({ ...mapping, pendingMetadata: [...(mapping.pendingMetadata ?? []), operation] })
         await tx.done
       } catch (error) { try { tx.abort() } catch { /* already closed */ }; await tx.done.catch(() => {}); throw error }
@@ -4177,6 +4225,7 @@ export function createStorage(name = 'shopping-app') {
         await tx.done
         throw new Error('Локальная операция со списком недоступна.')
       }
+      if(saved.sc||scMode){await tx.done;throw new ScUpdateRequired()}
       if (!saved.prepared) {
         await tx.store.put({ ...mapping, pendingMetadata: mapping.pendingMetadata!.map(row =>
           row.operationId === saved.operationId ? { ...row, prepared: before } : row) })
@@ -4283,6 +4332,7 @@ export function createStorage(name = 'shopping-app') {
     },
     /** Persist an account edit and its cloud operation in one IndexedDB transaction. */
     async saveAccountItemsToSync(accountId: string, items: Item[], marksOnly = false, recovered?:AccountEditorDraft): Promise<void> {
+      if(scMode)return this.saveScItemChanges(accountId,items,marksOnly,false,recovered)
       const listId = items[0]?.listId
       if (!listId || items.some(item => item.listId !== listId))
         throw new Error('Batch must belong to one list')
