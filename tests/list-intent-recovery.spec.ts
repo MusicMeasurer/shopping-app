@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto'
 import { test, expect } from '@playwright/test'
 import { buildRecoveryHarness } from './support/recovery-harness'
 
+// These tests exercise real WebKit IndexedDB and explicit document reloads,
+// not PWA installation/update. An autoUpdate service worker can reload the
+// document during harness injection; keep that separate from this contract.
+// The production PWA and its own acceptance tests retain their SW behavior.
+test.use({ serviceWorkers: 'block' })
+
 test('a claimed operation stays locked after a lost fence reply until reviewed in WebKit IndexedDB', async ({page})=>{
   const realSQL=process.env.SYNC049_PSQL==='1'
   const accountId=randomUUID(),listId=randomUUID(),marker=randomUUID(),localListId='groceries'
