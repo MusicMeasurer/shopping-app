@@ -431,3 +431,5 @@
 **03.12 · SC-2 повтор:** b0a08f7 исправляет несовместимость с 012 и fixture cleanup. Integration 47111208473 success 3/3; isolated recovery 47111208852 выполняется. SC-3 не начат.
 
 **03.12 · SC-2 закрыт в изолированном серверном объёме:** b0a08f7, recovery 47111208852 step 70 success; integration 47111208473 success 3/3, static/disposable/inventory success. [Итог](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-accepted-20261203). Далее SC-3, не начинался. Managed DDL, GC, публикация отдельно.
+
+**04.12 · SC-3:** e33211d, новая клиентская очередь 062, первый isolated WebKit и integration success; повтор exact 47187269021/47187269050 открыт. [Контрольная точка](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-candidate-20261204). Lab 061. SC-4 не начат.

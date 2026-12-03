@@ -469,3 +469,7 @@ IndexedDB v20 сохраняет текущие stores и данные, доба
 **Уточнение 062:** b0a08f7 сохраняет серверные created_at/updated_at списка и 012 guard; клиентская метка применяется только в field_changed_at. Первый isolated run 47110246345 не принят; повтор 47111208852 открыт. [Причина/исправление](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-candidate-20261203).
 
 **SC-2 принят:** exact b0a08f7, isolated 062 step 70 success, integration 3/3 и все обязательные non-hosted jobs success. [Доказательства и границы](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-accepted-20261203). SC-3 — клиентская интеграция; lab остаётся 061.
+
+## 04.12 · SC-3 candidate
+
+Единый logical outbox: `sc-ordinary-contract.ts`, `sc-ordinary-sync.ts`, транзакции storage; физические stores accountOperations/accountDraftLists/pendingMetadata сохраняются. VITE_SC_ORDINARY_SYNC off по умолчанию, IDB26 только в candidate on; без reset и downgrade. UTC patches, immutable claimed wire, canonical rebinding только unclaimed зависимостей, receipt+projection atomic, terminal/rollback/no-op без ручной сверки. Serialize incoming feed и ordinary sender per account/workspace. SC-4/5/6/7 остаются отдельными этапами; новый режим пока не для публикации. [Кандидат/проверки](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-candidate-20261204).

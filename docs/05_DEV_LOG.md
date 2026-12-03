@@ -587,4 +587,4 @@
 [Запись 315-h1](archive/2026-W48/TEST_RESULTS.md#log-315-h1)
 
 
-**03.12 · SC-1 принят:** b81ff36, integration/recovery success. **SC-2:** b0a08f7/062, исправлен 012 creation guard и cleanup. Integration 47111208473 3/3 success; recovery 47111208852 success. SC-2 принят. [Детали](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc2-candidate-20261203). [Предыдущая запись](archive/2026-W49/DOCS_BEFORE_SC2_RECHECK_20261203/05_DEV_LOG.md), blob 4298bf493db4015b2f5ddfd9750dd833bab8aa25. БД/GC/публикация без изменений.
+**04.12 · SC-1/2 приняты; SC-3 кандидат:** e33211d. Первый isolated 47185999192 step 71 и integration 47185999283 success; повтор exact 47187269021/47187269050 открыт. [Детали](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc3-candidate-20261204). [До SC-3](archive/2026-W49/DOCS_BEFORE_SC3_20261204/05_DEV_LOG.md), blob 4d4e220c8cfecad5c40e096d8e6756bbb213090b. Lab/GC/публикация без изменений.
