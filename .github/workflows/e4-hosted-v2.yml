@@ -1,7 +1,7 @@
-name: E4 guarded Hosted v2
+name: E4 guarded Hosted synchronization
 on:
   push:
-    tags: ['e4-v2-hosted-*']
+    tags: ['e4-v2-hosted-*', 'sc-v3-hosted-*']
     branches: [feature/e4-accepted-reintegration]
   workflow_dispatch:
     inputs:
@@ -19,7 +19,7 @@ jobs:
     if: >-
       startsWith(github.ref, 'refs/tags/e4-v2-hosted-') ||
       (github.ref == 'refs/heads/feature/e4-accepted-reintegration' &&
-      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run hosted v2]')))
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[run hosted v2]')))
     runs-on: ubuntu-latest
     environment: e3-lab
     timeout-minutes: 10
@@ -62,4 +62,53 @@ jobs:
         with:
           name: hosted-v2-${{ github.sha }}
           path: test-results/e4-hosted-v2.log
+          if-no-files-found: ignore
+
+  sc:
+    if: >-
+      startsWith(github.ref, 'refs/tags/sc-v3-hosted-') ||
+      (github.ref == 'refs/heads/feature/e4-accepted-reintegration' &&
+      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run hosted sc]')))
+    runs-on: ubuntu-latest
+    environment: e3-lab
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      E3_LAB_URL: ${{ secrets.E3_LAB_URL }}
+      E3_LAB_PUBLISHABLE_KEY: ${{ secrets.E3_LAB_PUBLISHABLE_KEY }}
+      E3_USER_A_EMAIL: ${{ secrets.E3_USER_A_EMAIL }}
+      E3_USER_A_PASSWORD: ${{ secrets.E3_USER_A_PASSWORD }}
+      E3_USER_B_EMAIL: ${{ secrets.E3_USER_B_EMAIL }}
+      E3_USER_B_PASSWORD: ${{ secrets.E3_USER_B_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm exact SC revision and target
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            CANDIDATE_SHA="${GITHUB_REF#refs/tags/sc-v3-hosted-}"
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            CANDIDATE_SHA="$GITHUB_SHA"
+          fi
+          git fetch origin refs/heads/feature/e4-accepted-reintegration
+          [[ "$(git rev-parse FETCH_HEAD)" == "$CANDIDATE_SHA" ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_SHA" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
+          [[ "$E3_LAB_URL" == "https://gmrqeubhotjpmtwokfeq.supabase.co" && "$E3_LAB_PUBLISHABLE_KEY" == sb_publishable_* ]]
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run guarded SC HTTP after approved 065 cutover
+        env:
+          E4_SC_HOSTED: 'true'
+        run: |
+          set -o pipefail
+          mkdir -p test-results
+          npx vitest run src/data/sc-ordinary.hosted.test.ts 2>&1 | tee test-results/sc-hosted.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-hosted-${{ github.sha }}
+          path: test-results/sc-hosted.log
           if-no-files-found: ignore
