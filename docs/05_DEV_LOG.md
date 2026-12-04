@@ -6,7 +6,7 @@
 
 SC-1–6 приняты в согласованном автоматическом объёме. SC-6 `f28fc1e`: локальные сборка, unit и WebKit, CI 3/3 и изолированная PostgreSQL прошли. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-accepted-20261204). Следующей была SC-7.
 
-SC-7 `6acec57` принят. Изолированная 065 и Integration прошли, II попытка SQL CI успешна. [Приёмка](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [план переключения](archive/2026-W49/SYNC_CORE_CUTOVER.md). Lab 061. SC-8.1 начата в чате по инструкции 1; кандидат `06f2d85` только тесты/CI. [Критерии, пересмотр T1–T6 и точка продолжения](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-candidate-20261204). [Integration](https://github.com/MusicMeasurer/shopping-app/actions/runs/47256347260) unit/build success; [Recovery 065](https://github.com/MusicMeasurer/shopping-app/actions/runs/47256347121) и оставшиеся jobs выполняются. SC-8.1 открыта, полигон не изменён.
+SC-7 `6acec57` принят. Изолированная 065 и Integration прошли, II попытка SQL CI успешна. [Приёмка](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [план переключения](archive/2026-W49/SYNC_CORE_CUTOVER.md). Lab 061. SC-8.1 принята в изолированном объёме на `06f2d85`: exact Integration 3/3, recovery 76–78 success, final 065 WebKit 4/4, включая свежий draft П4.1. [Итог](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204). Hosted и физическая приёмка открыты. Далее SC-8.2, полигон не изменён.
 
 ## 01.12 · SYNC-UI
 
