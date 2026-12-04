@@ -307,3 +307,36 @@ it.each([false,true])('preserves a dirty editor across restart and binds recover
     expect((await reopened.readAccountSemanticState(account))?.editorDraft).toBeUndefined()
   } finally {await reopened.close()}
 })
+
+it('SC-6: empty and rejected pulls leave the cursor usable; data and absence notice commit together', async () => {
+  const storage = createStorage(crypto.randomUUID(), true)
+  const rpc = vi.fn().mockResolvedValueOnce(initial)
+  const api = client(rpc)
+  const pull = (isActive = active) => pullSemanticAccountFeed(api, storage, account, isActive, undefined, true)
+  try {
+    await pull()
+    await storage.recordAccountSyncContext(account, a, item)
+    rpc.mockResolvedValueOnce(page(10, []))
+    expect(await pull()).toBe(true)
+    rpc.mockResolvedValueOnce({ error: { code: 'PGRST202' } })
+    expect(await pull()).toBe(false)
+    expect(rpc.mock.calls.map(row => row[0])).toEqual(['snapshot_e4_account_changes',
+      'pull_e4_account_changes_v2', 'pull_e4_account_changes_v2'])
+    const removal = { event_position: '11', list_id: a, entity_id: item, entity: 'item', deleted: true, snapshot: null }
+    const other = { event_position: '12', list_id: b, entity_id: b, entity: 'list', deleted: false,
+      snapshot: { ...list(b), name: 'Updated B', revision: 2 } }
+    rpc.mockResolvedValueOnce(page(12, [removal, other]))
+    let checks = 0
+    await expect(pull(() => ++checks < 5)).rejects.toThrow('Account changed')
+    expect(await storage.readAccountFeedPosition(account)).toBe('10')
+    expect(await storage.readAccountItems(account)).toMatchObject([{ id: item }])
+    expect((await storage.readAccountSemanticState(account))?.pending).toBeUndefined()
+    rpc.mockResolvedValueOnce(page(12, [removal, other]))
+    await pull()
+    expect(await storage.readAccountFeedPosition(account)).toBe('12')
+    expect(await storage.readAccountItems(account)).toEqual([])
+    expect(await storage.readAccountFeedLists(account)).toContainEqual(expect.objectContaining({ id: b, name: 'Updated B' }))
+    const pending = (await storage.readAccountSemanticState(account))!.pending!
+    expect(pending.fate).toMatchObject({ nextListId: a, resetViewport: false, notice: { sourceId: item, reason: 'unavailable' } })
+  } finally { await storage.close() }
+})

@@ -1,6 +1,8 @@
 import { createNamedList, createDefaultList } from './quick-create-list'
 import { checkStandardCardLabels } from './card-label-layout'
 import { test, expect } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+import { buildRecoveryHarness } from './support/recovery-harness'
 test('SC-1: completion archives edited quantities and retains the list', async ({ page }) => {
   await page.goto('/shopping-app/')
   await createNamedList(page, 'Для поездки')
@@ -1170,4 +1172,84 @@ test('E4 v2 projection: partial outcomes and exact item conflict survive visibil
   await expect(openedConflict).toBeVisible()
   await nav.getByRole('button',{name:'Другой список',exact:true}).locator('.list-symbol').click()
   await expect(page.getByRole('checkbox',{name:'Независимая покупка',exact:true})).toBeEnabled()
+})
+
+test('SC-6: incoming updates keep the viewport and preserve editor intent without a conflict menu', async ({ page }) => {
+  const accountId = randomUUID(), listId = randomUUID(), otherId = randomUUID(), itemId = randomUUID()
+  const created_at = '2026-01-01T10:00:00Z'
+  const original = { id: itemId, list_id: listId, name: 'Овсянка', purchased: false, version: 1, created_at, quantity: 1, unit: 'уп.' }
+  const lists = [listId, otherId].map((id, position) => ({ id, owner_id: accountId, position, revision: 1,
+    kind: 'permanent', name: position ? 'Другой список' : 'Основной список', symbol: '🛒' }))
+  const purchases = Array.from({ length: 28 }, (_, i) => ({ ...original, id: randomUUID(), name: 'Покупка ' + (i + 1),
+    created_at: new Date(Date.parse(created_at) + (i + 1) * 1000).toISOString() }))
+  const delta = (position: number, row: typeof original, deleted = false) => ({
+    event_position: String(position), list_id: row.list_id, entity_id: row.id, entity: 'item', deleted, snapshot: deleted ? null : row,
+    ...(deleted ? { semantics: { operation_id: randomUUID(), event_reason: 'deleted', source_name: row.name } } : {}),
+  })
+  let response: unknown = { position: '10', lists, items: [original, ...purchases] }
+  await page.exposeFunction('recoveryRpc', (method: string) => {
+    if (!['snapshot_e4_account_changes', 'pull_e4_account_changes_v2'].includes(method)) throw new Error('Unexpected RPC: ' + method)
+    return { data: response, error: null }
+  })
+  await page.goto('/shopping-app/')
+  await page.addScriptTag({ content: await buildRecoveryHarness() })
+  const fixture = await page.evaluateHandle(async account => {
+    const harness = window.recovery, db = harness.createStorage('sc6-webkit', true)
+    const pull = () => harness.pullSemanticAccountFeed(harness.makeRecoverySqlClient(), db, account, () => true, undefined, true)
+    await pull()
+    const workspace = await harness.mountFeatureListApp(db, account)
+    return { db, pull: async () => { await pull(); workspace.refresh() } }
+  }, accountId)
+  const rail = page.getByRole('navigation', { name: 'Списки покупок' })
+  await rail.getByRole('button', { name: 'Основной список', exact: true }).click()
+  const anchor = page.locator(`[data-item-id="${purchases[12].id}"]`)
+  const top = await anchor.evaluate(node => {
+    window.scrollTo(0, window.scrollY + node.getBoundingClientRect().top - 100)
+    return node.getBoundingClientRect().top
+  })
+  const added = { ...original, id: randomUUID(), name: 'Покупка с другого устройства', created_at: '2026-01-02T10:00:00Z' }
+  response = { head: '11', through: '11', events: [delta(11, added)] }
+  await fixture.evaluate(f => f.pull())
+  await expect(page.getByRole('checkbox', { name: /Покупка с другого устройства/ })).toHaveCount(1)
+  await expect.poll(() => anchor.evaluate((node, y) => Math.abs(node.getBoundingClientRect().top - y), top)).toBeLessThan(3)
+
+  await page.getByRole('button', { name: 'Изменить Овсянка', exact: true }).click()
+  const editor = page.getByRole('dialog', { name: 'Редактирование товара' })
+  const name = editor.getByLabel('Название')
+  await name.fill('Моя овсянка')
+  await name.evaluate((node: HTMLInputElement) => node.setSelectionRange(3, 5))
+  await expect.poll(() => fixture.evaluate((f, account) => f.db.readAccountSemanticState(account), accountId))
+    .toMatchObject({ editorDraft: { name: 'Моя овсянка' } })
+  const changed = { ...original, version: 2, quantity: 4 }
+  response = { head: '12', through: '12', events: [delta(12, changed)] }
+  await fixture.evaluate(f => f.pull())
+  await expect(page.getByRole('checkbox', { name: 'Овсянка · 4 уп.', exact: true })).toHaveCount(1)
+  await expect(name).toHaveValue('Моя овсянка')
+  await expect(name).toBeFocused()
+  expect(await name.evaluate((node: HTMLInputElement) => [node.selectionStart, node.selectionEnd])).toEqual([3, 5])
+
+  const independent = { ...added, id: randomUUID(), list_id: otherId, name: 'Независимая покупка' }
+  response = { head: '14', through: '14', events: [delta(13, changed, true), delta(14, independent)] }
+  await fixture.evaluate(f => f.pull())
+  const notice = page.getByRole('dialog', { name: 'Товар удалён' })
+  await expect(notice).toContainText('Овсянка')
+  await expect(editor).toHaveCount(0)
+  expect(await fixture.evaluate((f, account) => f.db.readAccountItems(account), accountId))
+    .toContainEqual(expect.objectContaining({ id: independent.id, listId: otherId }))
+  await notice.getByRole('button', { name: 'Понятно' }).click()
+  const draft = page.getByRole('dialog', { name: 'Несохранённые изменения товара' })
+  await expect(draft).toContainText('Моя овсянка')
+  expect(await fixture.evaluate((f, account) => f.db.readScQueue(account), accountId)).toEqual([])
+  await draft.getByRole('button', { name: 'Отказаться от изменений' }).click()
+  await expect(draft).toHaveCount(0)
+  await expect(rail.getByRole('button', { name: 'Основной список', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await page.locator('.profile-menu-trigger').click()
+  await page.getByRole('button', { name: 'Синхронизация', exact: true }).click()
+  const sync = page.getByRole('dialog', { name: 'Синхронизация' })
+  await expect(sync).toBeVisible()
+  await expect(sync.getByText(/конфликт|согласовани|восстановить/i)).toHaveCount(0)
+  await sync.getByRole('button', { name: 'Закрыть синхронизацию' }).click()
+  await rail.getByRole('button', { name: 'Другой список', exact: true }).click()
+  await expect(page.getByRole('checkbox', { name: /Независимая покупка/ })).toBeVisible()
+  await fixture.evaluate(f => f.db.close())
 })

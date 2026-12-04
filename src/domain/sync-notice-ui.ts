@@ -2,6 +2,9 @@ import type { SyncNotice } from '../data/sync-event-fate'
 import type { AccountSemanticState, RecoveryCandidate } from '../data/sync-event-state'
 
 export function syncNoticeText(notice: SyncNotice): { title: string; message: string } {
+  if (notice.reason === 'unavailable') return notice.entity === 'list'
+    ? { title: 'Список недоступен', message: 'Открытый список больше недоступен.' }
+    : { title: 'Товар недоступен', message: 'Открытый товар больше недоступен.' }
   const subject = (notice.entity === 'list' ? 'Список' : 'Товар') + ' «' + notice.sourceName + '»'
   if (notice.reason === 'merged' && notice.entity === 'list' && notice.targetListName)
     return { title: 'Списки объединены', message: subject + ' объединён со списком «' + notice.targetListName + '» на другом устройстве.' }

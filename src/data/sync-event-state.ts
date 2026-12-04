@@ -5,9 +5,10 @@ import type { SyncEventBatch } from './sync-event-feed'
 export type SemanticBatch = Exclude<SyncEventBatch, { kind: 'unsupported' }>
 type Recovery = Extract<ContextFate, { kind: 'recover' | 'merge' }>
 export interface RecoveryCandidate { origin: ActiveSyncContext; fate: Recovery }
-export type AccountEditorDraft = Readonly<{
+type EditorFields = Readonly<{ name: string; quantity: string; unit: string }>
+export type AccountEditorDraft = EditorFields & Readonly<{
   id: string; localListId: string; listId: string; itemId: string
-  name: string; quantity: string; unit: string; lost?: true
+  original?: EditorFields; lost?: true
 }>
 export interface AccountSemanticState {
   accountId: string
@@ -76,19 +77,19 @@ export function storeSemanticBatch(state: AccountSemanticState, batch: SemanticB
 }
 
 export function evaluateSemanticState(state: AccountSemanticState, current: ReconciledSyncContext,
-  ownPending: readonly string[] = [], now = Date.now()): AccountSemanticState {
+  ownPending: readonly string[] = [], now = Date.now(), ordinary = false): AccountSemanticState {
   if (state.accountId !== current.accountId) throw new Error('Foreign semantic state')
   const own = state.own.filter(row => now - row.at < ownRetention)
   if (!state.evidence || !current.ready || !state.evidence.caughtUp) return { ...state, own, ready: false }
   const evidence = state.evidence
   state = { ...state, ready: true }
   const context = state.presented
-    ? (state.presented.fate.kind === 'merge' && state.presented.fate.nextListId
+    ? (!ordinary && state.presented.fate.kind === 'merge' && state.presented.fate.nextListId
       ? { accountId: state.accountId, listId: state.presented.fate.nextListId } : undefined)
     : state.context
   if (!context) return { ...state, own, pending: undefined }
   const fate = resolveContextFate(context, { ...current, activity: state.activity }, evidence,
-    new Set([...own.map(row => row.id), ...ownPending]))
+    new Set([...own.map(row => row.id), ...ownPending]), ordinary)
   if (fate.kind === 'wait') return { ...state, own }
   if (fate.kind === 'unchanged') return { ...state, own, pending: undefined }
   if (!('nextListId' in fate)) throw new Error('Invalid semantic recovery')
@@ -113,22 +114,23 @@ export type Acknowledgement =
   | { kind: 'next-notice' }
   | { kind: 'navigate'; nextListId: string | null; resetViewport: boolean }
 export function acknowledgeSemanticNotice(state: AccountSemanticState, expectedKey: string,
-  current: ReconciledSyncContext): { state: AccountSemanticState; result: Acknowledgement } {
+  current: ReconciledSyncContext, ordinary = false): { state: AccountSemanticState; result: Acknowledgement } {
   if (state.accountId !== current.accountId) throw new Error('Foreign semantic acknowledgement')
   const shown = state.presented
   if (!shown || !expectedKey || noticeKey(shown) !== expectedKey) return { state, result: { kind: 'ignored' } }
   if (!current.ready || !state.evidence?.caughtUp) return { state, result: { kind: 'wait' } }
   const available = new Set(current.lists.map(row => row.id))
   const next = state.pending
-  if (shown.fate.kind === 'merge' && next?.fate.notice) {
+  const followMerge = !ordinary && shown.fate.kind === 'merge'
+  if (followMerge && next?.fate.notice) {
     return { state: { ...state, context: next.origin, presented: undefined },
       result: { kind: 'next-notice' } }
   }
-  const preferred = shown.fate.kind === 'merge' ? (next?.fate.nextListId ?? shown.fate.nextListId)
+  const preferred = followMerge ? (next?.fate.nextListId ?? shown.fate.nextListId)
     : shown.fate.notice?.entity === 'item' ? shown.origin.listId : null
   const nextListId = preferred && available.has(preferred) ? preferred
     : chooseFallbackList(current.lists, state.activity)
-  const resetViewport = shown.fate.kind !== 'merge' || !!next?.fate.resetViewport ||
+  const resetViewport = (ordinary && shown.fate.kind === 'merge') || shown.fate.resetViewport || !!next?.fate.resetViewport ||
     !shown.fate.nextListId || !available.has(shown.fate.nextListId)
   const updated = { ...state, context: { accountId: state.accountId, listId: nextListId },
     pending: undefined, presented: undefined, evidence: { ...state.evidence, removals: [] } }

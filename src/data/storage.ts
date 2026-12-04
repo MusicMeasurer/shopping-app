@@ -788,6 +788,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         if (ids.length) rows.set(id, { id, listIds: ids, kind, ...(scope ? { scope } : {}), ...(itemIds ? { itemIds } : {}), ...(listAction ? { listAction } : {}), phase: error ? 'error' : 'waiting' })
       }
       for (const row of operations) {
+        if (scMode && !row.sc) continue
         const op = row.operation
         add(op.operationId, [op.kind === 'upsert' ? op.item.listId : op.kind === 'delete' ?
           local.get(known.get(op.itemId) ?? '') : op.localListId], 'items', !!row.conflict || !!row.deferred || !!row.syncError || !!row.sc?.error || !!row.sc?.rejected, undefined,
@@ -843,17 +844,18 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           if(evidence.size)work.listIntentItems=[...evidence.values()]
         }
       }
-      for (const draft of drafts) add(draft.operationId, [draft.id], 'lists', !!draft.sc?.error||!!draft.sc?.rejected||!!draft.nameConflict&&!draft.creationDecision&&!draft.creationReceipt, undefined, undefined, 'create')
+      for (const draft of drafts) if (!scMode || draft.sc) add(draft.operationId, [draft.id], 'lists', !!draft.sc?.error||!!draft.sc?.rejected||!!draft.nameConflict&&!draft.creationDecision&&!draft.creationReceipt, undefined, undefined, 'create')
       for (const row of mappings) {
-        for (const change of row.pendingSort ?? []) add(change.operationId,[row.localListId],'lists',false,undefined,undefined,'sort')
+        for (const change of scMode ? [] : row.pendingSort ?? []) add(change.operationId,[row.localListId],'lists',false,undefined,undefined,'sort')
         for (const change of row.pendingMetadata ?? []){
+          if (scMode && !change.sc) continue
           add(change.operationId,[change.localListId,change.targetId?local.get(change.targetId):undefined],
             'lists',!!(change.lateReview||change.metadataConflict||change.sc?.error||change.sc?.rejected),undefined,undefined,change.change.action)
           if(change.lateReview)rows.get(change.operationId)!.lateOperation='list'
           if(change.metadataConflict)rows.get(change.operationId)!.metadataConflict=change.metadataConflict
         }
         const merge = row.pendingMerge
-        if (merge) {
+        if (!scMode && merge) {
           add(merge.operationId, [merge.source.localListId, merge.target.localListId], 'lists', !!merge.reviewOnly, undefined, undefined, 'merge')
           projectListIntent(rows.get(merge.operationId)!,{accountId,operationId:merge.operationId,
             ...merge.source,kind:'merge'},merge.v2,!!merge.reviewOnly)
@@ -864,6 +866,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       }
       const completionAction = (mode: CompletionMode): SyncWork['listAction'] => mode === 'delete_list' ? 'delete' : mode === 'archive_purchased' ? 'archive_purchased' : 'complete'
       for (const row of requests) {
+        if (scMode && !row.sc) continue
         add(row.operationId, [row.localListId], 'lists', !!row.reviewOnly||!!row.sc?.error||!!row.sc?.rejected, undefined, undefined, completionAction(row.mode))
         const work = rows.get(row.operationId)
         if (work) {
@@ -876,7 +879,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           work.canCancelList = !row.sc?.claimed && !row.sc?.rejected && !work.listIntent && !completions.some(({intent})=>intent.operationId===row.operationId)
         }
       }
-      for (const { intent } of completions) {
+      for (const { intent } of scMode ? [] : completions) {
         if (!rows.has(intent.operationId)) add(intent.operationId, [intent.localListId], 'lists', false, undefined, undefined, completionAction(intent.mode))
         const work = rows.get(intent.operationId)
         if (work) {
@@ -2450,13 +2453,14 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     async readLocalCompletionView(accountId: string) {
       const tx = (await database).transaction(['accountCompletionRequests', 'accountArchiveCache', 'accountCompletions', 'guestImports'])
-      const [requests, archive, intents, imports] = await Promise.all([
+      const [storedRequests, archive, intents, imports] = await Promise.all([
         tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),
         tx.objectStore('accountArchiveCache').get(accountId),
         tx.objectStore('accountCompletions').index('byAccount').getAll(accountId),
         tx.objectStore('guestImports').getAll(),
       ])
       await tx.done
+      const requests = scMode ? storedRequests.filter(request => request.sc) : storedRequests
       const confirmed = archive?.snapshots ?? []
       const operations = requests.filter(request => request.fromLocalCopy).map(request => ({
         localListId: request.localListId, mode: request.mode,
@@ -2481,7 +2485,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         }]}))
       const snapshots = [...pending, ...transfers, ...confirmed]
         .sort((left, right) => Date.parse(right.completedAt) - Date.parse(left.completedAt))
-      const unsent = requests.filter(request => request.fromLocalCopy && !isCandidateListIntent(request) &&
+      const unsent = requests.filter(request => request.fromLocalCopy && (!scMode || (!request.sc?.claimed && !request.sc?.rejected)) && !isCandidateListIntent(request) &&
         !intents.some(row => row.intent.operationId === request.operationId))
       return { operations, unsent, snapshots: archive || pending.length || transfers.length ? snapshots : null }
     },
@@ -3094,7 +3098,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         })), activity: previous.activity,
       }
       const result = expectedKey === null ? consumeSilentRecovery(previous, current)
-        : acknowledgeSemanticNotice(previous, expectedKey, current)
+        : acknowledgeSemanticNotice(previous, expectedKey, current, scMode)
       if (result.state !== previous) await states.put(result.state)
       await tx.done
       return result.result
@@ -3490,7 +3494,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
                 })) : [],
               activity: state.activity,
             }
-            state = evaluateSemanticState(state, current, ownPending)
+            state = evaluateSemanticState(state, current, ownPending, Date.now(), scMode)
             const live = new Set(current.lists.map(row => row.id))
             state = { ...state, activity: state.activity.filter(id => live.has(id)) }
           }
@@ -3564,7 +3568,13 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           const key=accountKey(accountId,entry.id),previous=(await items.get(key))?.item,known=await versions.get(key)
           if((previous&&previous.listId!==listId)||((marksOnly||remove||requireExisting)&&!previous)||
             (known&&(known.remoteListId!==remoteListId||known.scTerminal)))throw new ItemSaveError('Товар недоступен.')
-          const item=marksOnly?{...previous!,purchased:entry.purchased}:entry
+          const original = editor && !editor.lost ? editor.original : undefined
+          const item = marksOnly ? { ...previous!, purchased: entry.purchased } : editor && original && previous ? {
+            ...previous,
+            ...(editor.name !== original.name ? { name: entry.name } : {}),
+            ...(editor.quantity !== original.quantity || editor.unit !== original.unit
+              ? { quantity: entry.quantity, unit: entry.unit } : {}),
+          } : entry
           if(!remove)checkItemNames((await items.index('byAccount').getAll(accountId)).map(r=>r.item),[item])
           const patch=remove?{}:itemPatch(previous,item)
           if(!remove&&!Object.keys(patch).length)continue

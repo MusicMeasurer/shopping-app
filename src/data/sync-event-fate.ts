@@ -69,7 +69,7 @@ export interface SyncNotice {
   entity: 'list' | 'item'
   sourceId: string
   sourceName: string
-  reason: SyncReason
+  reason: SyncReason | 'unavailable'
   targetListId?: string
   targetListName?: string
 }
@@ -110,7 +110,7 @@ function notice(row: RemovalEvidence | undefined, ownOperations: ReadonlySet<str
  */
 export function resolveContextFate(
   context: ActiveSyncContext, state: ReconciledSyncContext, evidence: SyncEvidence,
-  ownOperations: ReadonlySet<string> = new Set(),
+  ownOperations: ReadonlySet<string> = new Set(), ordinary = false,
 ): ContextFate {
   if (context.accountId !== state.accountId || context.accountId !== evidence.accountId)
     throw new Error('Foreign semantic context')
@@ -119,11 +119,16 @@ export function resolveContextFate(
   const available = new Map(state.lists.map(list => [list.id, list]))
   const rows = new Map(evidence.removals.map(row => [key(row.entity, row.entityId), row]))
   const itemRow = context.itemId ? rows.get(key('item', context.itemId)) : undefined
-  const itemRemoval = itemRow?.listId === context.listId ? notice(itemRow, ownOperations) : undefined
+  const itemEvidence = itemRow?.listId === context.listId ? itemRow : undefined
+  const unavailable = (entity: 'list' | 'item', sourceId: string): SyncNotice => ({
+    position: evidence.position, operationId: 'unavailable', entity, sourceId, sourceName: '', reason: 'unavailable',
+  })
+  const itemRemoval = ordinary && (!itemEvidence?.semantics || itemEvidence.semantics.reason === 'merged') && context.itemId
+    ? unavailable('item', context.itemId) : notice(itemEvidence, ownOperations)
   if (available.has(context.listId)) {
     if (!context.itemId || state.items.some(item => item.id === context.itemId && item.listId === context.listId))
       return { kind: 'unchanged' }
-    return { kind: 'recover', nextListId: context.listId, resetViewport: true,
+    return { kind: 'recover', nextListId: context.listId, resetViewport: !ordinary,
       ...(itemRemoval ? { notice: itemRemoval } : {}) }
   }
   const recover = (n?: SyncNotice): ContextFate => ({
@@ -131,6 +136,8 @@ export function resolveContextFate(
     ...(n ? { notice: n } : {}), ...(itemRemoval ? { itemRemoval } : {}),
   })
   const original = rows.get(key('list', context.listId))
+  if (ordinary) return recover(!original?.semantics || original.semantics.reason === 'merged'
+    ? unavailable('list', context.listId) : notice(original, ownOperations))
   if (!original?.semantics) return recover()
   let current = original
   const visited = new Set([context.listId])

@@ -12,8 +12,8 @@ type FeedStorage = Pick<Storage, 'readAccountFeedPosition' | 'readAccountSemanti
  * later batches. A verified page advances the cursor with its evidence and
  * saved boundary, but never presents an incomplete batch. */
 export async function pullSemanticAccountFeed(client: Pick<SupabaseClient, 'rpc'>,
-  storage: FeedStorage, accountId: string, isActive: () => boolean, onRequest: () => void = () => {}): Promise<boolean> {
-  if (unsupported.has(client)) return pullAccountFeed(client, storage, accountId, isActive, onRequest)
+  storage: FeedStorage, accountId: string, isActive: () => boolean, onRequest: () => void = () => {}, strict = false): Promise<boolean> {
+  if (!strict && unsupported.has(client)) return pullAccountFeed(client, storage, accountId, isActive, onRequest)
   for (let count = 0; count < 2;) {
     const expected = await storage.readAccountFeedPosition(accountId)
     const saved = await storage.readAccountSemanticState(accountId)
@@ -21,6 +21,7 @@ export async function pullSemanticAccountFeed(client: Pick<SupabaseClient, 'rpc'
     const observedHead = bound ? saved?.observedHead : undefined
     const batch = await traceSync('feed-read', () => readSyncEventPage(client, accountId, expected, isActive, onRequest, bound, observedHead))
     if (batch.kind === 'unsupported') {
+      if (strict) return false
       unsupported.add(client)
       if (expected === undefined) return false
       return pullAccountFeed(client, storage, accountId, isActive, onRequest)

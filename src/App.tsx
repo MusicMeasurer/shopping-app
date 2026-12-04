@@ -99,7 +99,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     setSyncCount(current => current?.account === account && current.count === count ? current : {account,count})
   },[])
   useEffect(() => {
-    if (!mergeAccount) return
+    if (storage.scOrdinary || !mergeAccount) return
     let current = true
     void storage.readQueuedListMerges(mergeAccount).then(rows => {
       if (current) setQueuedMerges({ account: mergeAccount, rows })
@@ -773,7 +773,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   },[syncRequest])
   useEffect(() => {
     let active = true
-    if (accountId !== null) void storage.readItemDeletionConflicts(accountId).then(rows => {
+    if (!storage.scOrdinary && accountId !== null) void storage.readItemDeletionConflicts(accountId).then(rows => {
       if (active) { setItemConflicts(rows); setConflictsRead(refreshRevision) }
     }).catch(() => {})
     return () => { active = false }
@@ -794,7 +794,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (queued) return queued.mode==='delete_list'?'delete':queued.mode==='archive_purchased'?'archive_purchased':'complete'
     return syncView.inventory.find(row=>row.listIds.includes(id) && (row.listAction==='delete'||row.listAction==='complete'||row.listAction==='archive_purchased'||row.listAction==='merge'))?.listAction
   }
-  const semanticEnabled = workspaceSemanticFeedEnabled && accountId !== null
+  const semanticEnabled = (storage.scOrdinary || workspaceSemanticFeedEnabled) && accountId !== null
   const semanticListSignature = JSON.stringify(accountCloudLists.map(row => [row.id, cloudBoundLists[row.id]]))
   const lastLiveViewport = useRef({ x: 0, y: 0, rail: 0 })
   const pendingViewport = useRef<{ x: number; y: number; rail: number } | null>(null)
@@ -833,7 +833,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   },[accountId,archivePriorityKey,storage])
   const semanticPending = semanticState?.pending
   const semanticPresented = semanticState?.presented
-  const semanticNotice = semanticPresented?.fate.notice
+  const presentedNotice = semanticPresented?.fate.notice
+  const semanticNotice = storage.scOrdinary && presentedNotice?.reason === 'merged'
+    ? { ...presentedNotice, reason: 'unavailable' as const } : presentedNotice
   const semanticNoticeKey = semanticPresented ? noticeKey(semanticPresented) : undefined
   const lostListIds = new Set([lostSyncListId(semanticPresented), lostSyncListId(semanticPending)])
   // A local pending intention changes presentation, not the semantic source
@@ -914,7 +916,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [editingName, setEditingName] = useState('')
   const [editingQuantity, setEditingQuantity] = useState('')
   const [editingUnit, setEditingUnit] = useState('')
-  const editorBase=useRef<{id:string;item:Item;listId:string} | undefined>(undefined)
+  const editorBase=useRef<{id:string;item:Item;listId:string;original?:AccountEditorDraft['original']} | undefined>(undefined)
   const editorWrite=useRef<Promise<AccountEditorDraft|undefined>>(Promise.resolve(undefined))
   const restoredEditor=useRef<string|undefined>(undefined)
   const [editorError,setEditorError]=useState('')
@@ -925,9 +927,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     setEditingName(fields.name);setEditingQuantity(fields.quantity);setEditingUnit(fields.unit)
     const base=editorBase.current
     if(!base||!accountId||!semanticEnabled)return
-    const dirty=fields.name!==base.item.name||fields.quantity!==(base.item.quantity?.toString()??'')||
-      fields.unit!==(base.item.unit??'')
-    const draft:AccountEditorDraft={...fields,id:base.id,listId:base.listId,itemId:base.item.id,localListId:base.item.listId}
+    const original = base.original ?? { name: base.item.name, quantity: base.item.quantity?.toString() ?? '', unit: base.item.unit ?? '' }
+    const dirty = fields.name !== original.name || fields.quantity !== original.quantity || fields.unit !== original.unit
+    const draft: AccountEditorDraft = { ...fields, id: base.id, listId: base.listId, itemId: base.item.id,
+      localListId: base.item.listId, ...(storage.scOrdinary ? { original } : {}) }
     editorWrite.current=editorWrite.current.catch(()=>undefined).then(async previous=>{
       if(!dirty){
         if(previous&&!await storage.discardAccountEditorDraft(accountId,previous,false))
@@ -981,7 +984,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const item=shopping.items.find(row=>row.id===storedEditor.itemId&&row.listId===active)
     if(!item)return
     restoredEditor.current=storedEditor.id
-    editorBase.current={id:storedEditor.id,item,listId:storedEditor.listId}
+    editorBase.current={id:storedEditor.id,item,listId:storedEditor.listId,original:storedEditor.original}
     editorWrite.current=Promise.resolve(storedEditor)
     setEditingId(item.id);setEditingName(storedEditor.name)
     setEditingQuantity(storedEditor.quantity);setEditingUnit(storedEditor.unit)
@@ -1022,7 +1025,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     setListPreferences(previous => ({ ...previous, sorts: { ...previous.sorts, [id]: mode } }))
   }
   const [nameConflict, setNameConflict] = useState<{ listId: ListId; key: string }>()
-  const nameConflicts = duplicatedItems(visibleItems.filter(item =>
+  const nameConflicts = storage.scOrdinary && accountId !== null ? [] : duplicatedItems(visibleItems.filter(item =>
     !itemConflicts.some(conflict => conflict.item.id === item.id)))
   const activeNameConflicts = nameConflicts.filter(group => group[0].listId === active)
   const selectedNameConflict = nameConflict
@@ -1084,7 +1087,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       children:group.map(item=>({id:item.id,title:formatSyncItem(item),status:'Требуется решение'})),
       actions:[{id:'review-name',label:'Разрешить совпадение',disabled:!onResolveItemName || !itemSyncOnline || cloudStatus!=='connected'}]})
   }
-  for (const draft of drafts.filter(row=>row.nameConflict||row.creationReceipt)) {
+  for (const draft of drafts.filter(row=>!storage.scOrdinary&&(row.nameConflict||row.creationReceipt))) {
     const id=draft.operationId
     workspaceRows.set(id,projectDraftCreationConflict(draft,workspaceRows.get(id),!localCopy&&itemSyncOnline&&cloudStatus==='connected',!!onReviewDraftCreation))
   }
@@ -1102,7 +1105,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [legacyReview,setLegacyReview]=useState<LegacyListIntentReviewView>()
   for (const work of syncView.inventory) {
     const row = workspaceRows.get(work.id)
-    if(work.legacyReview&&row&&listIntentActions?.reviewLegacy){
+    if(!storage.scOrdinary&&work.legacyReview&&row&&listIntentActions?.reviewLegacy){
       const shown=legacyReview?.local.key
       const same=shown?.accountId===work.legacyReview.accountId&&shown?.operationId===work.id&&
         shown?.remoteListId===work.legacyReview.remoteListId&&shown?.localListId===work.legacyReview.localListId&&
@@ -1111,7 +1114,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         itemSyncOnline&&cloudStatus==='connected'&&row.state!=='running'))
       continue
     }
-    if(work.metadataConflict&&row){
+    if(!storage.scOrdinary&&work.metadataConflict&&row){
       const {current,reason}=work.metadataConflict
       workspaceRows.set(work.id,{...row,state:'conflict',
         description:reason==='occupied'?'Название уже занято.':`Параметры списка «${current.name}» изменились на другом устройстве.`,
@@ -1120,18 +1123,18 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
             disabled:!itemSyncOnline||cloudStatus!=='connected'}]:[])]})
       continue
     }
-    if(work.lateOperation&&row){
+    if(!storage.scOrdinary&&work.lateOperation&&row){
       workspaceRows.set(work.id,projectLateOperation(row,lateReview?.operationId===work.id?lateReview.view:undefined,
         !!lateOperationActions&&itemSyncOnline&&cloudStatus==='connected'))
       continue
     }
-    if(work.listIntent&&row){
+    if(!storage.scOrdinary&&work.listIntent&&row){
       const view=intentReview?.operationId===work.id?intentReview.view:undefined
       workspaceRows.set(work.id,projectIntentReview(row,work.listIntent,view,
         !!listIntentActions&&itemSyncOnline&&cloudStatus==='connected'))
       continue
     }
-    if (localCopy && work.canCancelList && row && row.state!=='running')
+    if ((localCopy || storage.scOrdinary) && work.canCancelList && row && row.state!=='running')
       workspaceRows.set(work.id,{...row,actions:[...(row.actions??[]),{id:'cancel-list',label:'Отменить операцию'}]})
   }
   if (completionError||cloudListError||shopping.readError||semanticError||(profileSyncState==='error' && ![...workspaceRows.values()].some(row=>row.state==='error')))
@@ -1156,7 +1159,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const syncRows=[...workspaceRows.values()]
   const syncCountValue=syncOperationCount(syncRows)
   useEffect(()=>{ if(accountId) onSyncCount(accountId,syncCountValue) },[accountId,syncCountValue,onSyncCount])
-  const syncReadiness: SyncReadiness = !itemSyncOnline || cloudStatus!=='connected'?'offline':!syncView.inventoryReady || shopping.loading || conflictsRead!==refreshRevision || draftsRead?.revision!==refreshRevision || draftsRead?.draft!==draftRevision?'loading':profileSyncState==='synced' && semanticLoaded && !semanticPending && !semanticPresented && !semanticError && !completionError && !cloudListError && !shopping.readError?'confirmed':'unconfirmed'
+  const syncReadiness: SyncReadiness = !itemSyncOnline || cloudStatus!=='connected'?'offline':!syncView.inventoryReady || shopping.loading || (!storage.scOrdinary && conflictsRead!==refreshRevision) || draftsRead?.revision!==refreshRevision || draftsRead?.draft!==draftRevision?'loading':profileSyncState==='synced' && semanticLoaded && !semanticPending && !semanticPresented && !semanticError && !completionError && !cloudListError && !shopping.readError?'confirmed':'unconfirmed'
   async function workspaceAction(rowId:string, actionId:string,input?:string) {
     const row=workspaceRows.get(rowId)
     if(!row||!row.actions?.some(action=>action.id===actionId&&!action.disabled)) throw new Error('Action unavailable')
@@ -1223,7 +1226,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       }
       await onResolveItemDeletion(current,actionId==='keep-item'); return
     }
-    if(actionId==='cancel-list' && localCopy && work?.canCancelList && accountId) {
+    if(actionId==='cancel-list' && (localCopy || storage.scOrdinary) && work?.canCancelList && accountId) {
       const request=(await storage.readAccountCompletionRequests(accountId)).find(value=>value.operationId===rowId)
       if(!request||!await storage.cancelUnsentAccountCompletion(request)) throw new Error('Operation already started')
       storage.listSyncLedger.discard(accountId,rowId,[])
@@ -1586,7 +1589,14 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (activeListLocked || itemSyncLocked(item, true)) return
     try{
       const draft=await editorWrite.current
-      if(await shopping.edit(item,editingName,editingQuantity.trim()?Number(editingQuantity):undefined,editingUnit,draft)){
+      const base = editorBase.current
+      const original = storage.scOrdinary && base ? draft?.original ??
+        { name: base.item.name, quantity: base.item.quantity?.toString() ?? '', unit: base.item.unit ?? '' } : undefined
+      const name = original && original.name === editingName ? item.name : editingName
+      const amountEdited = !original || original.quantity !== editingQuantity || original.unit !== editingUnit
+      const quantity = amountEdited ? (editingQuantity.trim() ? Number(editingQuantity) : undefined) : item.quantity
+      const unit = amountEdited ? editingUnit : item.unit
+      if (await shopping.edit(item, name, quantity, unit, draft)) {
         if(accountId&&draft)await storage.discardAccountEditorDraft(accountId,draft,false)
         editorBase.current=undefined
         editorWrite.current=Promise.resolve(undefined)
@@ -1735,7 +1745,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           onClick={() => requestDeletion(menuList.id)}>▤ Удалить список</button>
       </div>}
     </>, document.body)}
-    {!showArchive && drafts.map(draft => draft.equivalenceProtocol&&(draft.creationConflict||draft.creationReceipt) ? <div className="list-operation-statuses" key={draft.id}>
+    {!showArchive && !storage.scOrdinary && drafts.map(draft => draft.equivalenceProtocol&&(draft.creationConflict||draft.creationReceipt) ? <div className="list-operation-statuses" key={draft.id}>
       <p role="status">«{draft.name}»: {draft.creationDecision||draft.creationReceipt?'решение ожидает синхронизации':'требуется решение о совпадении списков'}.</p>
       <button type="button" onClick={()=>setSyncEntry({listId:draft.id})}>Открыть синхронизацию</button>
     </div> : draft.nameConflict ? <div className="list-operation-statuses" key={draft.id}>

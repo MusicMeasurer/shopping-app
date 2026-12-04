@@ -177,7 +177,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       if (!active) return
       pendingRecoveryWork.current = { account, runnable: storage.scOrdinary&&pending||work.some(row => row.phase !== 'error' &&
         row.kind !== 'feed' && row.listIntent?.status !== 'review' && !row.legacyReview) }
-      if(listIntentCandidateEnabled){
+      if(!storage.scOrdinary&&listIntentCandidateEnabled){
         const same=recheckWork.current?.accountId===account?recheckWork.current:undefined
         const review=work.filter(row=>row.lateOperation==='item'||row.listAction==='create'&&row.phase==='error'||
           listIntentRecheckEnabled&&row.listIntent?.status==='conflict')
@@ -328,13 +328,13 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           : 'Перенос локального профиля не завершён. Данные сохранены. Повторите вход после восстановления связи.')
       }
       const restore = await storage.needsAccountCacheRestore(currentAccount)
-      if (workspaceSemanticFeedEnabled) {
+      if (storage.scOrdinary || workspaceSemanticFeedEnabled) {
         try {
           const selected = localStorage.getItem('shopping-workspace:' + currentAccount + ':list')
           if (selected) await storage.recordAccountSyncContext(currentAccount, selected)
         } catch { /* optional context capture; existing data synchronization remains authoritative */ }
       }
-      const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullAccountFeed(client,storage,currentAccount,()=>!cancelled)):pullAccountFeed(client, storage, currentAccount, () => !cancelled))
+      const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullSemanticAccountFeed(client,storage,currentAccount,()=>!cancelled,undefined,true)):pullAccountFeed(client, storage, currentAccount, () => !cancelled))
       if(storage.scOrdinary&&!feed)throw new ScUpdateRequired()
       if (cancelled) return
       const rows = feed ? await storage.readAccountFeedLists(currentAccount)
@@ -633,7 +633,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
         stage = 'account-feed'
         const beforeFeed=await storage.readAccountFeedPosition(accountId)
         if (beforeFeed !== undefined || storage.scOrdinary) {
-          const pulled=await (storage.scOrdinary?serializeAccountItemFlush(storage,accountId,()=>pullAccountFeed(client,storage,accountId,stillActive,()=>requests++)):pullAccountFeed(client, storage, accountId, stillActive, () => requests++))
+          const pulled=await (storage.scOrdinary?serializeAccountItemFlush(storage,accountId,()=>pullSemanticAccountFeed(client,storage,accountId,stillActive,()=>requests++,true)):pullAccountFeed(client, storage, accountId, stillActive, () => requests++))
           if(storage.scOrdinary&&!pulled)throw new ScUpdateRequired()
           if (!stillActive()) return
           const [rows, mappings] = await Promise.all([
@@ -644,7 +644,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           setCloudLists(rows.map(({ id, name }) => ({ id, name })))
           setCloudBindings(Object.fromEntries(mappings.map(row => [row.localListId, row.remoteListId])))
           setWorkspaceRevision(value => value + 1)
-          if(recheckWork.current?.accountId===accountId&&recheckWork.current.pending&&
+          if(!storage.scOrdinary&&recheckWork.current?.accountId===accountId&&recheckWork.current.pending&&
             await storage.readAccountFeedPosition(accountId)!==beforeFeed&&stillActive())void processListOperations(accountId)
           pulling = true
           return
@@ -711,7 +711,11 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           }
         }
       } catch (cause) {
-        if (!disposed && activeAccount.current === accountId) reportFailure(cause)
+        if (!disposed && activeAccount.current === accountId) {
+          reportFailure(cause)
+          if (storage.scOrdinary && !(cause instanceof ScUpdateRequired) && isRetryableSyncFailure(cause))
+            scheduleRecoveryRetry.current?.()
+        }
         failed = true
       } finally {
         finishPull(disposed || activeAccount.current !== accountId ? 'cancelled' : failed ? 'error' : 'ok', { count: requests })
@@ -1742,7 +1746,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     return task
   }
   useEffect(() => {
-    if (!workspaceAccount || workspaceAccount !== readyAccount) return
+    if (storage.scOrdinary || !workspaceAccount || workspaceAccount !== readyAccount) return
     const account = workspaceAccount
     let cancelled = false
     void storage.readAccountCompletionRequests(account).then(requests => {
@@ -1934,7 +1938,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           navigator.onLine && document.visibilityState === 'visible'
         setRecoveryState({ account, status: 'syncing' })
         let sent = canSync() ? await latestRecovery.current.onQueued() : undefined
-        const listWork = canSync() ? await traceSync('list-work', async () => latestRecovery.current.processListOperations(account)) : undefined
+        const listWork = canSync() && !storage.scOrdinary ? await traceSync('list-work', async () => latestRecovery.current.processListOperations(account)) : undefined
         const push = automaticFlushRunning.current.get(account)
         if (canSync() && push) {
           const trailing = await push
@@ -2252,17 +2256,17 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     </div>}
     {client && sessionInvalid && view.status === 'guest' && <p role="status">Войдите в облачный аккаунт повторно.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={!!offlineAccount} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
-      onReviewDraftCreation={client&&currentAccount&&readyAccount===currentAccount?async id=>{
+      onReviewDraftCreation={!storage.scOrdinary&&client&&currentAccount&&readyAccount===currentAccount?async id=>{
         const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
         if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
         await reviewAccountDraftCreation(storage,client,currentAccount,id,stillActive)
         if(stillActive())setWorkspaceRevision(value=>value+1)
       }:undefined}
-      onPrimeListOrigin={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount?id=>{
+      onPrimeListOrigin={!storage.scOrdinary&&listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount?id=>{
         const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
         void primeListIntentOrigin(storage,currentAccount,id,{client,isActive:stillActive}).catch(()=>{})
       }:undefined}
-      lateOperationActions={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
+      lateOperationActions={!storage.scOrdinary&&listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
         ?{run:async(kind,id,action,view)=>{
           const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
           if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
@@ -2272,7 +2276,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
             recoverAfterLocalResolution(currentAccount)
           }).run(kind,id,action,view)
         }}:undefined}
-      listIntentActions={listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
+      listIntentActions={!storage.scOrdinary&&listIntentCandidateEnabled&&client&&currentAccount&&readyAccount===currentAccount
         ?{run:async(work,listIds,action,view)=>{
           const stillActive=()=>activeAccount.current===currentAccount&&navigator.onLine
           if(!stillActive()||await verifiedAccountId(client)!==currentAccount||!stillActive())throw new Error('Аккаунт недоступен.')
@@ -2414,7 +2418,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
       <button type="button" onClick={retrySync}>Повторить</button>
       <button type="button" onClick={() => setDismissedSyncError(true)}>Продолжить без синхронизации</button>
     </section>}
-    {showLabControls && client && currentAccount && <section aria-label="Облачные списки">
+    {showLabControls && !storage.scOrdinary && client && currentAccount && <section aria-label="Облачные списки">
       <details><summary>Служебные операции облака</summary>
       <button type="button" disabled={cloudLoading || !currentAccount} onClick={() => void loadCloudMetadata()}>
         Проверить метаданные облачных списков

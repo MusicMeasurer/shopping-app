@@ -62,6 +62,7 @@ describe('SC-3 ordinary outbox',()=>{
       await expect(flushScOrdinary(db,{rpc} as never,account,()=>true)).rejects.toBeInstanceOf(ScUpdateRequired)
       expect(rpc).not.toHaveBeenCalled()
       expect(await db.readAccountPending(account)).toEqual([legacy])
+      expect(await db.readListSyncWork(account)).toEqual([])
       expect(await db.readAccountItems(account)).toEqual([base])
     }finally{await db.close()}
   })
@@ -170,4 +171,36 @@ describe('SC-4 composition queue',()=>{
       expect(await db.readAccountItems(account)).toEqual([item])
     }finally{await db.close()}
   })
+})
+
+it('SC-6: editor saves its changed fields and a no-op does not hold a different list', async () => {
+  const f = await setup()
+  const otherList = uuid(), other = { ...f.base, id: uuid(), listId: otherList, name: 'Чай' }
+  try {
+    await f.db.importRemoteOnlyBatch(f.account, f.list, [{ version: 1, item: f.base }])
+    const editor = { id: uuid(), itemId: f.item, listId: f.list, localListId: f.list,
+      name: 'Моё молоко', quantity: '1', unit: 'л', original: { name: f.base.name, quantity: '1', unit: 'л' } }
+    expect(await f.db.recordAccountEditorDraft(f.account, editor)).toBe(true)
+    await f.db.applyAccountFeed(f.account, undefined, '1', [{ entity: 'item', listId: f.list, itemId: f.item,
+      item: { ...f.base, createdAt: new Date(f.base.createdAt).toISOString(), quantity: 5, purchased: true, version: 2 } }], false, () => true)
+    await f.db.saveScItemChanges(f.account, [{ ...f.base, name: editor.name }], false, false, editor, true)
+    expect(await f.db.readAccountItems(f.account)).toMatchObject([{ name: editor.name, quantity: 5, purchased: true }])
+    expect((await f.db.readScQueue(f.account))[0].state.wire.patch).toEqual({ name: editor.name })
+    await f.db.bindAccountList(f.account, otherList, otherList)
+    await f.db.cacheAccountListMetadata(f.account, [{ id: otherList, ownerId: f.account, name: 'Другой список',
+      kind: 'permanent', position: 1, revision: 1, symbol: '🛒' }], { partial: true })
+    await f.db.saveScItemChanges(f.account, [other])
+    const rpc = vi.fn(async (_method: string, args: Record<string, unknown>) => {
+      const cmds = args.p_operations as ScCommand[]
+      return { data: { status: 'ok', results: cmds.map(cmd => cmd.item_id === f.item
+        ? receipt(cmd, row(f, 2, true, 5), 'noop', 'not_newer')
+        : receipt(cmd, { ...row(f), id: other.id, list_id: otherList, name: other.name })) }, error: null }
+    })
+    await flushScOrdinary(f.db, { rpc } as never, f.account, () => true)
+    expect(await f.db.readScQueue(f.account)).toEqual([])
+    expect(await f.db.readAccountItems(f.account)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: f.item, name: f.base.name, quantity: 5, purchased: true }),
+      expect.objectContaining({ id: other.id, listId: otherList, name: other.name }),
+    ]))
+  } finally { await f.db.close() }
 })
