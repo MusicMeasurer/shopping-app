@@ -6,8 +6,8 @@
 
 | Контур | Подтверждённое состояние |
 |---|---|
-| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), [2e6080a](https://github.com/MusicMeasurer/shopping-app/commit/2e6080aa6d30f6c1a14fe9448bd570d9f60d1629) прошёл автоприёмку 5.2 (IDB v25). Опубликован на полигоне. |
-| Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), опубликована **2e6080a** (старый writer; не использовать до публикации совместимой сборки); lab 065/v2 feed/writer v3/GC disabled, опубликованный клиент IDB v25. [Pages и HTTP-сверка](archive/2026-W49/TEST_RESULTS-02.md#sync-ui-52-followup-preview-20261202). [П3.5 — итог приёмки](08_IPHONE_ACCEPTANCE.md#sync-recovery-p35-iphone). |
+| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), `0f142d6` — SC-8.3 принят. |
+| Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), **0f142d6**, lab 065/feed v2/writer v3/GC disabled, IDB26. [Публикация](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-preview-20261205). |
 | Production | [Основная PWA](https://musicmeasurer.github.io/shopping-app/), исходники в main, БД **shoppingapp-security-lab**. Последнее зафиксированное изменение БД по инциденту A — 20261127223717, восстановлена видимость tombstones. Работоспособность восстановлена по сообщению пользователя. Повторный сбой и сценарии проверки открыты. Релиз и изменение рабочей БД требуют отдельного поручения. [Инцидент и остаток](archive/2026-W48/INCIDENTS.md#log-320-h3) · [инструкция 5](04_WORK_INSTRUCTIONS.md#инструкция-5--подготовка-выпуска). |
 
 ## Продолжение SYNC-UI
@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`, [SC-8.1 принята в изолированном объёме](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204) `06f2d85`. SC-8.2 завершена в сокращённом объёме (полный резерв полигона исключён владельцем). [SC-8.3 — managed 062–065 установлены атомарно, барьер снят](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-managed-cutover-20261204), lab 065/v2 feed, writer v3, GC disabled. Кандидат `0f142d6` (tree идентичен `c304d6f`); [Hosted](https://github.com/MusicMeasurer/shopping-app/actions/runs/47375918626) принят (1/1), [scoped postflight чист](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-hosted-accepted-20261204); повторный [CI](https://github.com/MusicMeasurer/shopping-app/actions/runs/47375918257) 3/3 success. [SC-8.3 закрыта](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204). Следующая SC-8.4 — отдельно согласованная публикация совместимой сборки и физическая приёмка. Старая опубликованная сборка 2e6080a/IDB25 несовместима с новым writer; публикация и физическая приёмка отдельно. Production не изменён.
+**SYNC-CORE:** SC-1–8.3 приняты автоматически; [переход 065, Hosted и CI](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204). [SC-8.4: опубликована `0f142d6`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-preview-20261205), writer v3, IDB26, GC disabled; [три задания физической приёмки](08_IPHONE_ACCEPTANCE.md#sc8-4-iphone-20261205) открыты. Полный резерв полигона исключён владельцем; production не изменён.
 
 ## Открытые задачи и ограничения
 
