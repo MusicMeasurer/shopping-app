@@ -4,7 +4,7 @@
 
 ## 04.12 · SYNC-CORE
 
-SC-1–5 приняты. SC-6 `f28fc1e`: сборка, unit и локальный iPhone WebKit прошли. Итоговая автоматическая приёмка открыта. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-candidate-20261204).
+SC-1–6 приняты в согласованном автоматическом объёме. SC-6 `f28fc1e`: локальные сборка, unit и WebKit, CI 3/3 и изолированная PostgreSQL прошли. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-accepted-20261204). Далее SC-7.
 
 ## 01.12 · SYNC-UI
 
