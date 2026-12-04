@@ -247,3 +247,14 @@ SC-6 закрыт. SC-7 готов к отдельному поручению; �
 Дополнительная локальная сверка на схеме 064 до 065 и на 065 после перехода подтвердила полное совпадение исторических строк архива у владельца и сохранение отказа чужому аккаунту. Сборка с `VITE_SC_ORDINARY_SYNC=true` прошла.
 
 Точные [Integration 47247634177](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634177) 3/3, [SQL static 47247634236](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634236), [SQL Lab 47247634814](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634814) и [inventory 47247634206](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634206) успешны. [Первая попытка полной SQL-репетиции](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634148/attempts/1) исчерпала 20 минут во время установки зависимостей браузера (`playwright install --with-deps webkit`, ожидание apt). Шаг 065 не запускался. Повторено только это задание на том же SHA. Hosted пропущен. Приёмка остаётся открытой до результата повторной SQL-репетиции.
+
+
+<a name="sc7-accepted-20261204"></a>
+
+## 04.12 · SC-7 — итог автоматической приёмки
+
+SC-7 принят на [`6acec57b0781c2c3679ac02bf1d81a67d7ebafc6`](https://github.com/MusicMeasurer/shopping-app/commit/6acec57b0781c2c3679ac02bf1d81a67d7ebafc6). Закрыты все девять критериев в автоматическом объёме. Полная [SQL-репетиция 47247634148, попытка 2](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634148/attempts/2) success. Точный [job 144764177201](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634148/job/144764177201), шаг 76, success. Лог подтверждает 065, атомарный переход, каталог прав, отказ несовместимых очередей, точное историческое чтение, совместимый v3 с feed и архивом, RLS и удаление аккаунта с сохранением другого аккаунта. Первая попытка остановилась из-за установки зависимостей WebKit, продуктовый код, SQL, тест и настройки CI между попытками не менялись.
+
+[Integration 47247634177](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634177) success 3/3, WebKit 49/49 и account-email 25/25. [SQL static 47247634236](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634236), [disposable lab 47247634814](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634814), [inventory 47247634206](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634206) success. [Hosted 47247634359](https://github.com/MusicMeasurer/shopping-app/actions/runs/47247634359) skipped. Локальные проверки и различия сред указаны выше.
+
+[План переключения](SYNC_CORE_CUTOVER.md) содержит условия допуска, резерв и условия остановки. Состояние очередей недоступных устройств не проверено. Полигон остаётся 061/v2 с выключенным GC и сборкой 2e6080a/IndexedDB v25. Миграции и кандидат не выкладывались, production не менялся. Следующий этап SC-8 требует отдельного поручения. SC-8 не начат.

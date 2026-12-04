@@ -446,3 +446,6 @@
 **04.12 · SC-5 реализован, приёмка открыта:** 1f6cf30/064, exact integration 47209408671 success 3/3, static/disposable/inventory success, recovery 47209408545 продолжается. Первый SQL-прогон 47208355883 step 74 выявил неоднозначность payload, исправлено без изменения теста/контракта. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc5-candidate-20261204). SC-6 не начинать до закрытия SC-5; lab 061.
 
 **04.12 · SC-5 закрыт в согласованном изолированном объёме:** 1f6cf30, exact integration 47209408671 success 3/3, recovery 47209408545 success steps 74/75, static/disposable/inventory success. [Итог](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc5-accepted-20261204). SC-6 следующий, не начат; lab 061, GC и публикация без изменений.
+
+
+**04.12 · SC-6 и SC-7 закрыты в согласованном автоматическом объёме.** SC-6 `f28fc1e`. SC-7 `6acec57`, изолированная 065, точные CI и WebKit прошли. Следующий этап SC-8 по отдельному поручению. Lab 061/v2, GC disabled, переход не выполнен. [Итог SC-7](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [порядок переключения](archive/2026-W49/SYNC_CORE_CUTOVER.md).

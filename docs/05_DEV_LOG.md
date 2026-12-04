@@ -4,9 +4,9 @@
 
 ## 04.12 · SYNC-CORE
 
-SC-1–6 приняты в согласованном автоматическом объёме. SC-6 `f28fc1e`: локальные сборка, unit и WebKit, CI 3/3 и изолированная PostgreSQL прошли. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-accepted-20261204). Далее SC-7.
+SC-1–6 приняты в согласованном автоматическом объёме. SC-6 `f28fc1e`: локальные сборка, unit и WebKit, CI 3/3 и изолированная PostgreSQL прошли. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-accepted-20261204). Следующей была SC-7.
 
-SC-7 `6acec57`: локальная 065 и Integration прошли. Полная SQL-репетиция повторяется после тайм-аута установки WebKit. [Кандидат и испытания](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-candidate-20261204).
+SC-7 `6acec57` принят. Изолированная 065 и Integration прошли, II попытка SQL CI успешна. [Приёмка](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [план переключения](archive/2026-W49/SYNC_CORE_CUTOVER.md). Lab 061. Далее SC-8 по поручению.
 
 ## 01.12 · SYNC-UI
 
