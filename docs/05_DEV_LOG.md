@@ -8,7 +8,7 @@ SC-1–6 приняты в согласованном автоматическо
 
 SC-7 `6acec57` и SC-8.1 `06f2d85` приняты в изолированном объёме. [SC-7](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [SC-8.1](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204).
 
-SC-8.2 `c304d6f`: в Work прошли резерв и restore синтетической 061, проверка защищённого комплекта и security checkpoint. PostgreSQL/TLS до lab и независимое хранилище не подтверждены. Фактический резерв, барьер записи и устройства открыты. [Результаты и допуск](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-work-rehearsal-20261204). [Actions/TLS и атомарная 062–065](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-alternatives-20261204).
+SC-8.2 `c304d6f`: в Work прошли резерв и restore синтетической 061, проверка защищённого комплекта и security checkpoint. TLS/JIT подтверждены. Сценарий резерва испытан на синтетической 061. Фактический резерв, барьер записи и устройства открыты. [Резервирование и допуск](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-backup-driver-20261204). [Actions/TLS и атомарная 062–065](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-alternatives-20261204).
 
 ## 01.12 · SYNC-UI
 
