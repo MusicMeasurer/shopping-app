@@ -589,4 +589,4 @@
 
 **04.12 · [SC-1–5 приняты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc5-accepted-20261204) 1f6cf30; далее SC-6.** [Монетизация](01_REQUIREMENTS.md#monetization-model-20261204). [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC5_CHECKPOINT_20261204/05_DEV_LOG.md), blob 0d4e258af3035eb93c22f51c18bbd6d83cd9db37.
 
-**04.12 · DNS из Work недоступен.** [Диагностика](archive/2026-W49/INCIDENTS.md#work-dns-20261204).
+**04.12 · Work: прямой DNS недоступен, GitHub через прокси доступен.** [Диагностика](archive/2026-W49/INCIDENTS.md#work-dns-20261204).
