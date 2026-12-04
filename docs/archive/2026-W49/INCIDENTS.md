@@ -18,3 +18,13 @@
 ## 30.11 · SYNC-UI 4.1–4.2
 
 4.1 и серверная 4.2 приняты: [897f627](https://github.com/MusicMeasurer/shopping-app/commit/897f627d74aff676d21ffdf8e6aaf04adc9505f3), итоговая матрица SQL success; код b38b8b4. 4.3 открыта; 048 не применена. [4.3](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-late-review). [4.1](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-foundation-final) · [4.2](archive/2026-W49/TEST_RESULTS.md#sync-ui-048-final-matrix).
+
+<a name="work-dns-20261204"></a>
+
+## 04.12 · Прямой сетевой доступ к GitHub из Work
+
+Проверка из вычислительной среды Work в 10:23 по Владивостоку (00:23 UTC). Для `github.com`, `api.github.com`, `codeload.github.com` и контрольного `example.com` системный резолвер не вернул адреса (`Temporary failure in name resolution`, `EAI_AGAIN`). Контрольные `chatgpt.com` и `git.chatgpt-team.site` дали тот же результат. Прямой UDP-запрос DNS типа A к настроенному резолверу `168.63.129.16:53` завершился ошибкой `Network is unreachable` (Errno 101).
+
+Прямые запросы HTTPS (`curl --noproxy '*'`) ко всем шести хостам завершились кодом 6 (`Could not resolve host`). До TCP и TLS дело не дошло, HTTP-ответов не было. Прямой `git ls-remote` для `https://github.com/MusicMeasurer/shopping-app.git` с запросом `HEAD` и `refs/heads/feature/e4-accepted-reintegration` завершился кодом 128 (`Could not resolve host: github.com`). Клонирование рабочей ветки не запускалось.
+
+Подтверждена недоступность настроенного DNS-резолвера по прямому маршруту из Work на момент проверки. Причина отсутствия маршрута и доступ через прокси не проверены. Измерения выполнены без коннектора GitHub и веб-поиска. Ссылка на ранее зафиксированный результат приёмки [SC-5](SYNC_RESTRUCTURE_PLAN.md#sc5-accepted-20261204).
