@@ -287,6 +287,18 @@ jobs:
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-5:'
       - name: SC-7 close legacy writers and verify cutover on isolated 064
         run: python tests/recovery/test_sc_cutover.py
+      - name: Build the final SC candidate with the new synchronization mode enabled
+        env:
+          VITE_SC_ORDINARY_SYNC: 'true'
+        run: npm run build
+      - name: Final SC-8.1 WebKit regression on isolated 065
+        env:
+          SYNC_UI_SQL: '1'
+          SYNC_SC_ORDINARY: '1'
+          SYNC_SC_COMPOSITION: '1'
+          SYNC_SC_IMPORT: '1'
+          SYNC_SC_FINAL: '1'
+        run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-(3|4|5):|SC-8[.]1:'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

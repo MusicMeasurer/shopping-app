@@ -1141,3 +1141,73 @@ test.describe('SC-5 isolated transfer',()=>{
     }
   })
 })
+
+
+test.describe('SC-8.1 isolated final schema',()=>{
+  test.use({serviceWorkers:'block'})
+  test('SC-8.1: fresh offline list completed before its first send, permanent empty list and one archive item',async({page})=>{
+    test.skip(process.env.SYNC_SC_FINAL!=='1','Requires isolated 065')
+    expect(sql("SELECT to_regprocedure('shoppingapp_sync.assert_sc_write_surface()') IS NOT NULL;")).toBe('t')
+    expect(sql("SELECT shoppingapp_sync.assert_sc_write_surface();")).toBe('')
+    const accountId=uid(),listId=uid(),itemId=uid(),operationId=uid(),dbName='sc8-fresh-'+uid()
+    const fixture={accountId,listId,itemId,operationId,dbName}
+    const methods:string[]=[]
+    sql(`INSERT INTO auth.users(id) VALUES ('${accountId}');`)
+    try{
+      await page.exposeFunction('recoveryRpc',(method:string,args:Record<string,unknown>)=>{
+        methods.push(method)
+        if(!['push_e4_account_changes_v3','snapshot_e4_account_changes','pull_e4_account_changes_v2'].includes(method))
+          throw new Error('Unexpected non-SC RPC: '+method)
+        return {data:rpc(accountId,method,args),error:null}
+      })
+      await page.exposeFunction('recoveryArchive',(table:string,ids:string[],start:number,end:number)=>({data:archive(accountId,table,ids,start,end),error:null}))
+      await page.goto('/shopping-app/')
+      const script=await buildRecoveryHarness()
+      await page.addScriptTag({content:script})
+      const before=await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName,true)
+        try{
+          await db.migrateLegacyGuestToProfile();await db.markGuestCutoverReady()
+          await db.ensureVerifiedAccountProfile(f.accountId)
+          await db.saveAccountDraftList(f.accountId,{id:f.listId,name:'SC8 новый список',kind:'permanent',symbol:'🛒',createdAt:Date.now()})
+          const item={id:f.itemId,listId:f.listId,name:'Одна покупка',purchased:true,createdAt:Date.now()}
+          await db.saveScItemChanges(f.accountId,[item])
+          await db.queueScComposition({accountId:f.accountId,localListId:f.listId,remoteListId:f.listId,name:'SC8 новый список',
+            mode:'marked_only',operationId:f.operationId,createdAt:Date.now(),localKind:'permanent'},true,[item])
+          return {queue:await db.readScQueue(f.accountId)}
+        }finally{await db.close()}
+      },fixture)
+      expect(before.queue.map(row=>row.state.wire.kind)).toEqual(expect.arrayContaining(['list.create','item.add','list.complete']))
+      expect(methods).toEqual([])
+      expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${accountId}';`)).toBe('0')
+      await page.reload();await page.addScriptTag({content:script})
+      const after=await page.evaluate(async f=>{
+        const r=window.recovery,db=r.createStorage(f.dbName,true)
+        try{
+          const client=r.makeRecoverySqlClient()
+          await r.flushScOrdinary(db,client,f.accountId,()=>true)
+          await r.flushScOrdinary(db,client,f.accountId,()=>true)
+          return {queue:await db.readScQueue(f.accountId),drafts:await db.readAccountDraftLists(f.accountId),
+            items:await db.readAccountItems(f.accountId),lists:await db.readLocalListMappings(f.accountId),
+            archive:await db.readAccountArchive(f.accountId)}
+        }finally{await db.close()}
+      },fixture)
+      expect(after.queue).toEqual([])
+      expect(after.drafts).toEqual([])
+      expect(after.items).toEqual([])
+      expect(after.lists).toHaveLength(1)
+      expect(after.lists).toMatchObject([{localListId:listId,metadata:{name:'SC8 новый список',kind:'permanent'}}])
+      expect(after.archive).toHaveLength(1)
+      expect(after.archive).toMatchObject([{operationId,items:[{name:'Одна покупка'}]}])
+      expect(after.archive?.[0].items).toHaveLength(1)
+      expect(methods).toContain('push_e4_account_changes_v3')
+      expect(sql(`SELECT count(*) FROM public.shopping_lists WHERE owner_id='${accountId}' AND name='SC8 новый список' AND kind='permanent' AND deleted_at IS NULL;`)).toBe('1')
+      expect(sql(`SELECT count(*) FROM public.shopping_items i JOIN public.shopping_lists l ON l.id=i.list_id WHERE l.owner_id='${accountId}' AND i.deleted_at IS NULL;`)).toBe('0')
+      expect(sql(`SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='${accountId}' AND operation_id='${operationId}';`)).toBe('1')
+      expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}' AND i.name='Одна покупка';`)).toBe('1')
+    }finally{
+      sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${accountId}'); SELECT shoppingapp_deletion.finish_one();`)
+      expect(sql(`SELECT count(*) FROM auth.users WHERE id='${accountId}';`)).toBe('0')
+    }
+  })
+})
