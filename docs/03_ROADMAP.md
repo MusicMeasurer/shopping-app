@@ -449,3 +449,6 @@
 
 
 **04.12 · SC-6 и SC-7 закрыты в согласованном автоматическом объёме.** SC-6 `f28fc1e`. SC-7 `6acec57`, изолированная 065, точные CI и WebKit прошли. SC-8 поручена: [8.1 — изолированный итог принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204) на `06f2d85`; 8.2 — предконтроль, 8.3 — отдельно согласованное переключение и Hosted, 8.4 — отдельная публикация и физическая приёмка. Lab 061/v2, GC disabled, переход не выполнен. [Итог SC-7](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [порядок переключения](archive/2026-W49/SYNC_CORE_CUTOVER.md).
+
+
+**04.12 · SC-8.2 открыта:** [предварительный контроль и новый guarded Hosted](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-2-preflight-20261204), кандидат `c304d6f`. Не переходить к 8.3 до проверки резервной точки, write barrier, устройств и exact CI. Lab 061/v2/GC disabled.

@@ -590,3 +590,6 @@ SC-7 `6acec57` принят. Изолированная 065 и Integration пр�
 
 
 [Приёмка SC-5](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc5-accepted-20261204) · [Монетизация](01_REQUIREMENTS.md#monetization-model-20261204) · [Диагностика сети Work](archive/2026-W49/INCIDENTS.md#work-dns-20261204) · [Инструкция 1, редакция 2.2](04_WORK_INSTRUCTIONS.md#work-network-preflight) · [Предыдущий журнал](archive/2026-W49/DOCS_BEFORE_SC6_20261204/05_DEV_LOG.md)
+
+
+**04.12 · SC-8.2:** предварительный read-only lab 061/v2/GC disabled чист, новый guarded Hosted в `c304d6f` (не запускался). [Снимок, CI и блокеры допуска](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-2-preflight-20261204) · [Уточнение перехода](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-preflight-20261204). Резерв, непрерывная остановка записи и готовность устройств не подтверждены. Managed не изменён.
