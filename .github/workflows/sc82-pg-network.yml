@@ -1,0 +1,63 @@
+name: SC-8.2 PostgreSQL transport probe
+on:
+  push:
+    branches: [diagnostics/sc82-pg-network-20261204]
+    paths: ['.github/workflows/sc82-pg-network.yml']
+permissions: {}
+jobs:
+  unauthenticated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Probe PostgreSQL DNS, TCP and verified TLS without authentication
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import socket
+          import ssl
+          import struct
+          from concurrent.futures import ThreadPoolExecutor
+
+          targets = {
+              'direct': 'db.gmrqeubhotjpmtwokfeq.supabase.co',
+              'regional-candidate-0': 'aws-0-eu-west-3.pooler.supabase.com',
+              'regional-candidate-1': 'aws-1-eu-west-3.pooler.supabase.com',
+          }
+
+          def check(entry):
+              label, host = entry
+              try:
+                  addresses = socket.getaddrinfo(host, 5432, type=socket.SOCK_STREAM)
+              except socket.gaierror as err:
+                  return f'{label} DNS failed {err.errno}'
+              results = []
+              for family in dict.fromkeys(info[0] for info in addresses):
+                  addr = next(info[4] for info in addresses if info[0] == family)
+                  stage = 'TCP'
+                  try:
+                      with socket.socket(family, socket.SOCK_STREAM) as conn:
+                          conn.settimeout(7)
+                          conn.connect(addr)
+                          stage = 'PostgreSQL SSLRequest'
+                          conn.sendall(struct.pack('!II', 8, 80877103))
+                          response = conn.recv(1)
+                          if response != b'S':
+                              raise ValueError(f'not accepted: {response[:1]!r}')
+                          stage = 'TLS identity'
+                          with ssl.create_default_context().wrap_socket(conn, server_hostname=host) as tls:
+                              results.append(f'{family.name} DNS+TCP+TLS verified {tls.version()}')
+                  except (OSError, ValueError) as err:
+                      results.append(f'{family.name} DNS ok, {stage} failed: {err}')
+              return f'{label}: ' + ', '.join(results)
+
+          with ThreadPoolExecutor(max_workers=3) as executor:
+              for line in executor.map(check, targets.items()):
+                  print(line)
+          PY
+      - name: Verify PostgreSQL 17 tools and crypto availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none postgres:17 bash -ec 'postgres --version; psql --version; pg_dump --version; pg_restore --version'
+          openssl version
+          gpg --version | head -n 2
