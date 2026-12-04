@@ -1,0 +1,92 @@
+name: SC-8.3 full schema fence rehearsal
+on:
+  push:
+    branches: [diagnostics/sc83-write-fence-20261204]
+    paths:
+      - '.github/workflows/sc83-schema-fence.yml'
+      - 'tests/diagnostics/sc83_schema_fence.py'
+permissions:
+  contents: read
+jobs:
+  full-schema:
+    if: github.repository == 'MusicMeasurer/shopping-app' && github.ref == 'refs/heads/diagnostics/sc83-write-fence-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only-disposable
+          POSTGRES_DB: shoppingapp_recovery_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d shoppingapp_recovery_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: '127.0.0.1'
+      PGPORT: '5432'
+      PGUSER: postgres
+      PGDATABASE: shoppingapp_recovery_ci
+      PGPASSWORD: ci-only-disposable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rebuild exact isolated schema 061 without repeated acceptance suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql -X -q -v ON_ERROR_STOP=1 -f tests/sql/bootstrap_pg.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/TEST_MIGRATIONS_ATOMIC_001_016.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/018_acl_normalization_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f tests/recovery/bootstrap_extensions_pg.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/017_invitation_links_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/020_siri_add_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f tests/recovery/e3_pairing_schema_ci.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f tests/recovery/e3_pairing_functions_ci.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f tests/recovery/e3_pairing_acl_ci.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/024_e4_archive_snapshot_SCHEMA_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/022_e4_list_metadata_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/023_e4_list_metadata_rpc_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/026_e4_list_create_RPC_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/025_e4_completion_RPC_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/027_e4_list_delete_RPC_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/033_e4_archive_purchased_RPC_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/028_e4_item_attributes_RPC_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/031_e4_item_field_clocks.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/034_e4_ordered_item_and_name_conflict_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/029_e4_guest_import_RPC_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/030_e4_unique_list_names_CI_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/032_e4_profile_merge.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/037_e4_merge_personal_lists_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/038_e4_account_change_feed_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f tests/recovery/bootstrap_account_deletion_pg.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/039_e4_account_deletion_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/041_e4_sync_events_REVIEW_ONLY.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/042_e4_account_deletion_mail_acl.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/040_e4_registration_email_status.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/043_e4_private_registration.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/044_e4_account_deletion_installation_proof.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/045_e4_account_deletion_finite_ban.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/046_e4_item_cancellation.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/047_e4_item_delete_cancellation.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/048_e4_sync_intent_foundation.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/049_e4_list_intent_execution_fence.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/050_e4_equivalent_purchase_recovery.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/051_e4_late_purchase_add.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/052_e4_fence_admission.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/053_e4_late_purchase_admission.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/054_e4_legacy_receipt_replay.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/055_e4_guarded_evidence_gc.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/055_e4_activate_v2.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/056_e4_deferred_execution_commit.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/057_e4_cloud_list_symbol.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/058_e4_cloud_list_sort.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/059_e4_list_equivalence.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/060_e4_saved_list_restore.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f cloud/drafts/061_e4_list_intent_recheck.sql
+      - name: Test full-schema gate, ACL preservation and actual 062–065
+        run: python3 tests/diagnostics/sc83_schema_fence.py
