@@ -307,3 +307,12 @@ Exact push [Integration 47256347260](https://github.com/MusicMeasurer/shopping-a
 ### Следующая граница
 
 SC-8.1 не закрыта: проверить фактические результаты Integration и recovery 77/78, при необходимости исправить конкретный дефект. Прежний guarded Hosted v2 несовместим с закрытыми 065 writers (вызывает apply_e4_list_intent_v2); до managed перехода подготовить соответствующий guarded Hosted нового writer с exact SHA, A/B, scoped fixtures/cleanup и проверкой реального HTTP/replay/feed/archive. Не запускать старый Hosted после 065. SC-8.2/3/4 ещё не начаты, managed lab/production/GC/публикация не изменены.
+
+
+<a name="sc8-1-accepted-20261204"></a>
+
+## 04.12 · SC-8.1 — итог изолированной автоматической приёмки
+
+Точный HEAD feature/e4-accepted-reintegration `06f2d854392eca11175510ec99c1b918c8e9c14d` подтверждён. [Integration 47256347260](https://github.com/MusicMeasurer/shopping-app/actions/runs/47256347260) success 3/3. [Recovery 47256347121, job 144784475651](https://github.com/MusicMeasurer/shopping-app/actions/runs/47256347121/job/144784475651) success; steps 76 (065), 77 (feature-on build), 78 (final WebKit) success. Непосредственно прочитан лог job: после 065 выполнены четыре сценария SC-3/4/5 и SC-8.1 на настоящем IndexedDB + изолированной PostgreSQL через SQL bridge, итог 4 passed (17.1s) в 03:10:12 UTC 04.12, без skips. Свежий неотправленный offline draft П4.1 проходит после reload: очередь и draft закрыты, постоянный пустой список и одна архивная покупка. Это автоматическое доказательство нового сценария, не физическая приёмка и не реальный HTTP. Сценарии T1–T6, относящиеся к final 065 по матрице выше, имеют итоговое изолированное доказательство; физический и Hosted остаток сохраняется.
+
+SC-8.1 закрыта в согласованном изолированном объёме. Static/disposable/inventory success относятся к 6acec57; их исходники и workflows неизменны, новых exact запусков этих трёх проверок не было. Локальных испытаний в чате не было. Hosted skipped; прежний сценарий несовместим с 065. Следующий SC-8.2: подготовить совместимый guarded Hosted нового writer, проверить готовность к cutover, резерв и непрерывное закрытие записи; реальное переключение только по отдельному разрешению. Полигон 061/v2/GC disabled, сборка 2e6080a/IDB25 по последней подтверждённой точке; managed/production/публикация не изменялись. Физический П4.1 открыт.
