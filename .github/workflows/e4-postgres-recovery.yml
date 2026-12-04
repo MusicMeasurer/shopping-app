@@ -285,6 +285,8 @@ jobs:
           SYNC_UI_SQL: '1'
           SYNC_SC_IMPORT: '1'
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-5:'
+      - name: SC-7 close legacy writers and verify cutover on isolated 064
+        run: python tests/recovery/test_sc_cutover.py
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

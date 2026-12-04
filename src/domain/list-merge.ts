@@ -19,11 +19,6 @@ export interface MergeChoice {
   renamed: Record<string, string>
 }
 
-export interface ListMergeActions {
-  read(sourceId: string, targetId: string): Promise<ListMergeSnapshot>
-  apply(snapshot: ListMergeSnapshot, choices: ReadonlyMap<string, MergeChoice>, operationId: string): Promise<void>
-}
-
 export class ListMergeConflict extends Error {
   constructor() { super('Списки изменились. Проверьте новый результат перед подтверждением.') }
 }

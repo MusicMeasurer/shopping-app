@@ -1,7 +1,7 @@
 import { flushScOrdinary } from './data/sc-ordinary-sync'
 import { ScUpdateRequired } from './data/sc-ordinary-contract'
 import { createLateOperationActions, reconsiderLateItemDelete } from './data/late-operation-review'
-import { enqueueCandidateCompletion, enqueueCandidateMerge, primeListIntentOrigin } from './data/list-intent-enqueue'
+import { enqueueCandidateCompletion, primeListIntentOrigin } from './data/list-intent-enqueue'
 import { cloudListSymbolsEnabled, initialListSymbol } from './domain/list-symbols'
 import { createListIntentIntegration, listIntentCandidateEnabled, listIntentRecheckEnabled } from './data/list-intent-integration'
 import { beginSync, markSync, traceSync } from './data/sync-diagnostics'
@@ -9,8 +9,6 @@ import { pullAccountFeed as pullLegacyAccountFeed } from './data/account-feed'
 import { pullSemanticAccountFeed, workspaceSemanticFeedEnabled } from './data/sync-event-runtime'
 import { flushAccountBatch } from './data/account-batch'
 import { syncAccountDrafts, reviewAccountDraftCreation, reconsiderAccountDraftCreation } from './data/sync-account-drafts'
-import { applyCloudListMerge, previewCloudListMerge } from './data/cloud-list-merge'
-import { ListMergeConflict, sameMergeSnapshot, type ListMergeActions } from './domain/list-merge'
 import { fetchRemoteItems } from './data/remote-snapshot'
 import { PurchaseHistory } from './PurchaseHistory'
 import type { ListActionMessage } from './ListActionNotice'
@@ -778,113 +776,6 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     } finally { setCloudLoading(false) }
   }
 
-  function cloudListMergeActions(account: string, connection: SupabaseClient): ListMergeActions {
-    const stillActive = () => activeAccount.current === account
-    async function bindings(sourceId: string, targetId: string) {
-      if (!navigator.onLine) throw new Error('Подключитесь к интернету для объединения облачных списков.')
-      if (!stillActive()) throw new Error('Текущий аккаунт изменился.')
-      const verifiedId = await checkVerifiedAccountId(connection).catch(async () => {
-        if (!stillActive()) return null
-        return checkVerifiedAccountId(connection).catch(() => {
-          throw new Error('Не удалось проверить подключение к аккаунту. Повторите попытку.')
-        })
-      })
-      if (verifiedId !== account || !stillActive()) throw new Error('Войдите в аккаунт, чтобы продолжить.')
-      const [mappings, pending, requests, intents, conflicts] = await Promise.all([
-        storage.readAccountListMappings(account), storage.readAccountPending(account),
-        storage.readAccountCompletionRequests(account), storage.readAccountCompletions(account),
-        storage.readItemDeletionConflicts(account),
-      ])
-      const relevant = (row: { localListId: string }) => row.localListId === sourceId || row.localListId === targetId
-      if ([...pending, ...requests, ...intents, ...conflicts].some(row => 'localListId' in row && relevant(row)))
-        throw new Error('Дождитесь синхронизации обоих списков и разрешите возможные конфликты.')
-      const source = mappings.find(row => row.localListId === sourceId)
-      const target = mappings.find(row => row.localListId === targetId)
-      if (!source || !target || !stillActive()) throw new Error('Один из списков недоступен.')
-      return [source, target] as const
-    }
-    return {
-      read: async (sourceId, targetId) => {
-        const [source, target] = await bindings(sourceId, targetId)
-        return listIntentCandidateEnabled?storage.readLocalListMerge(account,sourceId,targetId):
-          previewCloudListMerge(connection, source, target)
-      },
-      apply: async (snapshot, choices, operationId) => {
-        const [source, target] = await bindings(snapshot.source.id, snapshot.target.id)
-        if(listIntentCandidateEnabled){
-          await enqueueCandidateMerge(storage,account,snapshot,choices,operationId,{client:connection,isActive:stillActive})
-          storage.listSyncLedger.changed()
-          void processListOperations(account)
-          return
-        }
-        const affected = [source.localListId, target.localListId]
-        const ledger = storage.listSyncLedger
-        const approved = new Map(choices)
-        let running = false
-        const run = async (retry = false) => {
-          if (running || !stillActive() || !navigator.onLine) return
-          running = true
-          try {
-            if (retry) {
-              // Revalidate the actor and local dependencies before replaying
-              // the same reviewed, idempotent operation after an uncertain response.
-              if (await verifiedAccountId(connection) !== account || !stillActive()) return
-              const [pending, requests, intents, conflicts] = await Promise.all([
-                storage.readAccountPending(account), storage.readAccountCompletionRequests(account),
-                storage.readAccountCompletions(account), storage.readItemDeletionConflicts(account),
-              ])
-              if (!stillActive()) return
-              if (pending.some(row => !('localListId' in row) || affected.includes(row.localListId)) ||
-                  [...requests, ...intents, ...conflicts].some(row => affected.includes(row.localListId))) {
-                setCompletionError('Дождитесь синхронизации обоих списков и разрешите возможные конфликты.')
-                return
-              }
-            }
-            if (workspaceSemanticFeedEnabled) await storage.rememberAccountSyncOperation(account, operationId)
-            ledger.begin(account, operationId, affected, 'lists', false)
-            try { await applyCloudListMerge(connection, snapshot, source, target, approved, operationId) }
-            catch (error) {
-              if (stillActive() && !(error instanceof ListMergeConflict)) {
-                ledger.registerRetry(account, operationId, () => run(true))
-                ledger.fail(account, operationId)
-              } else {
-                ledger.cancel(account, operationId)
-                if (retry && stillActive()) setCompletionError('Списки изменились. Проверьте их и подтвердите объединение заново.')
-              }
-              throw error
-            }
-            if (!stillActive()) { ledger.cancel(account, operationId); return }
-            // A confirmed receipt may not be resent merely because the cache
-            // refresh fails. The feed owns successful local application.
-            setCloudMetadata(rows => rows?.filter(row => row.id !== source.remoteListId) ?? null)
-            setCloudLists(rows => rows.filter(row => row.id !== source.remoteListId))
-            ledger.cancel(account, operationId)
-            const feedId = 'merge-feed:' + operationId
-            try {
-              if (await storage.readAccountFeedPosition(account) !== undefined) {
-                if (stillActive()) requestCloudRefresh.current?.()
-                return
-              }
-              ledger.begin(account, feedId, [target.localListId], 'feed', false)
-              await createAccountSync(storage, connection, { accountId: account, localListId: target.localListId,
-                remoteListId: target.remoteListId, isActive: stillActive }).importRemoteOnly({ reconcileNames: true })
-              if (stillActive()) {
-                ledger.confirm(account, feedId, [target.localListId])
-                setWorkspaceRevision(value => value + 1)
-              } else ledger.cancel(account, feedId)
-            } catch {
-              if (stillActive()) {
-                ledger.fail(account, feedId)
-                setPullState({ account, status: 'error' })
-              } else ledger.cancel(account, feedId)
-            }
-          } finally { running = false }
-        }
-        await run()
-      },
-    }
-  }
-
   async function addCloudList(newCloudListName: string, newCloudListKind: 'permanent' | 'oneoff', symbol?: string) {
     if (!client || !currentAccount || readyAccount !== currentAccount ||
         cloudMutationBusy || cloudLoading || !newCloudListName.trim()) return
@@ -1439,78 +1330,6 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
     })
   }
 
-  async function syncQueuedListMerges(accountId: string, connection: SupabaseClient, stillActive: () => boolean, onlyListId?: string) {
-    for (const merge of (await storage.readQueuedListMerges(accountId)).filter(row =>
-      !row.v2&&!row.reviewOnly&&(!onlyListId || row.source.localListId === onlyListId || row.target.localListId === onlyListId))) {
-      if (!stillActive() || await verifiedAccountId(connection) !== accountId || !stillActive()) return false
-      const { source, target, expected, operationId } = merge
-      const affected = [source.localListId, target.localListId]
-      let prepared = merge
-      try {
-      try {
-        storage.listSyncLedger.begin(accountId, operationId, affected, 'lists')
-        if (!prepared.revisions) {
-          for (const binding of [source, target]) {
-            await createAccountSync(storage, connection, { accountId, ...binding, isActive: stillActive }).flush()
-          }
-          const pending = await storage.readAccountPending(accountId)
-          if (pending.some(row => !('remoteListId' in row) ||
-              row.remoteListId === source.remoteListId || row.remoteListId === target.remoteListId))
-            throw new ListMergeConflict()
-          const preview = await previewCloudListMerge(connection, source, target)
-          if (!sameMergeSnapshot(expected, preview)) throw new ListMergeConflict()
-          if (!stillActive()) return false
-          const saved = await storage.prepareQueuedListMerge(accountId, merge, {
-            sourceRevision: preview.sourceRevision, targetRevision: preview.targetRevision,
-          })
-          if (!saved) { storage.listSyncLedger.cancel(accountId, operationId); continue }
-          prepared = saved
-        }
-        if (!stillActive()) return false
-        await applyCloudListMerge(connection, { ...expected, ...prepared.revisions }, source, target, new Map(merge.choices), operationId)
-      } catch (error) {
-        if (!(error instanceof ListMergeConflict)) throw error
-        if (!stillActive()) return false
-        await storage.finishQueuedListMerge(accountId, prepared)
-        storage.listSyncLedger.cancel(accountId, operationId)
-        setCompletionError('Не удалось объединить «' + expected.source.name + '» и «' + expected.target.name +
-          '»: списки изменились. Проверьте их и подтвердите объединение заново.')
-        setWorkspaceRevision(value => value + 1)
-        setCloudMappingRevision(value => value + 1)
-        continue
-      }
-      const before = await fetchCloudListMetadata(connection, accountId)
-      const entries: { item: Item; version: number }[] = []
-      for (let offset = 0; ; offset += 500) {
-        const page = await fetchRemoteItems(connection, target.remoteListId, false, { from: offset, to: offset + 499 })
-        entries.push(...page.map(({ id, name, quantity, unit, purchased, createdAt, version }) => ({
-          item: { id, name, quantity, unit, purchased, listId: target.localListId, createdAt: Date.parse(createdAt) }, version,
-        })))
-        if (page.length < 500) break
-      }
-      const metadata = await fetchCloudListMetadata(connection, accountId)
-      const revision = metadata.find(row => row.id === target.remoteListId)?.revision
-      if (revision === undefined || revision !== before.find(row => row.id === target.remoteListId)?.revision)
-        throw new Error('Список-получатель изменился во время обновления. Повторите синхронизацию.')
-      if (!stillActive()) return false
-      await storage.finishQueuedListMerge(accountId, prepared, entries)
-      if (!stillActive()) return false
-      storage.listSyncLedger.confirm(accountId, operationId, affected)
-      setCloudMetadata(metadata)
-      setCloudLists(metadata.map(row => ({ id: row.id, name: row.name })))
-      setCloudBindings(rows => Object.fromEntries(Object.entries(rows).filter(([, id]) => id !== source.remoteListId)))
-      setWorkspaceRevision(value => value + 1)
-      setCloudMappingRevision(value => value + 1)
-      } catch (error) {
-        if (stillActive()) storage.listSyncLedger.fail(accountId, operationId)
-        throw error
-      } finally {
-        if (!stillActive()) storage.listSyncLedger.cancel(accountId, operationId)
-      }
-    }
-    return true
-  }
-
   function processListOperations(accountId: string, onlyListId?: string): Promise<'retry' | void> | undefined {
     if (!client || activeAccount.current !== accountId || !navigator.onLine) return
     if(storage.scOrdinary)return onQueued()?.then(result=>result==='retry'?'retry':undefined)
@@ -1577,24 +1396,16 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
           }
         }
         if (!await syncLocalListChanges(accountId, client, stillActive, onlyListId,()=>{retry=true})) return
-        if (!await syncQueuedListMerges(accountId, client, stillActive, onlyListId)) return
         const draftIds = new Set((await storage.readAccountDraftLists(accountId)).map(draft => draft.id))
         const [requests, intents] = await Promise.all([
           storage.readAccountCompletionRequests(accountId),
           storage.readAccountCompletions(accountId),
         ])
         if(candidates){
-          const merges=await storage.readQueuedListMerges(accountId)
-          const rows=[
-            ...requests.filter(row=>(row.v2||row.draftProof)&&!draftIds.has(row.localListId)).map(row=>({
-              key:{accountId,kind:'completion' as const,operationId:row.operationId,localListId:row.localListId,remoteListId:row.remoteListId},
-              ids:[row.localListId],state:row.v2,
-            })),
-            ...merges.filter(row=>row.v2).map(row=>({
-              key:{accountId,kind:'merge' as const,operationId:row.operationId,...row.source},
-              ids:[row.source.localListId,row.target.localListId],state:row.v2!,
-            })),
-          ]
+          const rows=requests.filter(row=>(row.v2||row.draftProof)&&!draftIds.has(row.localListId)).map(row=>({
+            key:{accountId,kind:'completion' as const,operationId:row.operationId,localListId:row.localListId,remoteListId:row.remoteListId},
+            ids:[row.localListId],state:row.v2,
+          }))
           for(const {key,ids,state} of rows){
             if(onlyListId&&!ids.includes(onlyListId)||attempted.has(key.operationId)||state?.fence)continue
             const conflict=!state?.unknown&&!state?.command&&!!state?.receipt?.conflicts.length
