@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`. [SC-8.1 начата](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-candidate-20261204), кандидат `06f2d85` (только тесты/CI); проверить exact Integration 47256347260 и recovery 47256347121, шаги 77/78. Старый Hosted не подходит для 065; готовить новый до cutover. Lab 061, 8.2–8.4 не начаты.
+**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`. [SC-8.1 принята в изолированном объёме](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204), кандидат `06f2d85`, Integration 3/3 и recovery 76–78 success, финальный WebKit на 065 — 4/4. Далее SC-8.2: новый guarded Hosted и предконтроль. Lab 061, переключение/публикация отдельно.
 
 ## Открытые задачи и ограничения
 
