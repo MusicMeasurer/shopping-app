@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`, [SC-8.1 принята в изолированном объёме](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204) `06f2d85`. [SC-8.2 открыта](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-work-rehearsal-20261204), кандидат `c304d6f`. Синтетический резерв и restore 061 проверены в Work. До SC-8.3 нужны фактический backup/restore по защищённому каналу с независимым хранением, непрерывный барьер записи, контроль очередей и устройств, отдельное разрешение.
+**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`, [SC-8.1 принята в изолированном объёме](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204) `06f2d85`. [SC-8.2 открыта](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-alternatives-20261204), кандидат `c304d6f`. Синтетический резерв 061 и атомарная установка 062–065 проверены в Work. До SC-8.3 нужны фактический backup/restore по защищённому каналу с независимым хранением, непрерывный барьер записи, контроль очередей и устройств, отдельное разрешение.
 
 ## Открытые задачи и ограничения
 
