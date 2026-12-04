@@ -1,0 +1,39 @@
+name: SC-8.4 published preview HTTP verification
+on:
+  push:
+    branches: [diagnostics/sc83-write-fence-20261204]
+    paths:
+      - '.github/workflows/sc84-preview-http.yml'
+permissions: {}
+jobs:
+  public-http:
+    if: github.repository == 'MusicMeasurer/shopping-app' && github.ref == 'refs/heads/diagnostics/sc83-write-fence-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Confirm exact public revision and PWA scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://musicmeasurer.github.io/shopping-app-preview/integration
+          expected=0f142d68c2cb60d170cc3277566c5f815ed02287
+          actual="$(curl --fail --silent --show-error --max-time 12 --retry 2 "$base/revision.txt?v=$expected")"
+          test "$actual" = "$expected"
+          printf 'Verified revision: %s\n' "$actual"
+          curl --fail --silent --show-error --max-time 12 "$base/" -o "$RUNNER_TEMP/preview.html"
+          curl --fail --silent --show-error --max-time 12 "$base/manifest.webmanifest?v=$expected" -o "$RUNNER_TEMP/preview-manifest.json"
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])
+          m=json.loads((p/'preview-manifest.json').read_text())
+          scope='/shopping-app-preview/integration/'
+          assert all(m[key] == scope for key in ('id','start_url','scope'))
+          html=(p/'preview.html').read_text()
+          assets=re.findall(r'<script[^>]+src="([^"]+)"',html)
+          assert assets and all(url.startswith(scope) for url in assets)
+          for asset in assets:
+              with urllib.request.urlopen('https://musicmeasurer.github.io'+asset,timeout=12) as r:
+                  assert r.status==200 and r.read(1)
+          print('PASS preview index, manifest and entry assets')
+          PY
