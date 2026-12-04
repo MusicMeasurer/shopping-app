@@ -102,8 +102,12 @@ describe.skipIf(env.E4_SC_HOSTED!=='true')('managed SC protocol 3 on schema 065'
       await storage.saveAccountDraftList(aId,{id:listId,name:nameA,kind:'permanent',symbol:'🛒',createdAt:Date.now()})
       const item={id:itemId,listId,name:'SC fixture purchase',quantity:2,unit:'л',purchased:true,createdAt:Date.now()}
       await storage.saveScItemChanges(aId,[item])
+      // Fake IndexedDB can enqueue both operations in the same millisecond.
+      // Set the explicit test completion clock strictly after its own children.
+      const queued=await storage.readScQueue(aId)
+      const completionAt=Math.max(Date.now(),...queued.filter(w=>w.localListId===listId).map(w=>Date.parse(w.state.wire.changed_at)+1))
       await storage.queueScComposition({accountId:aId,localListId:listId,remoteListId:listId,name:nameA,
-        mode:'marked_only',operationId,createdAt:Date.now(),localKind:'permanent'},true,[item])
+        mode:'marked_only',operationId,createdAt:completionAt,localKind:'permanent'},true,[item])
       const attempts:unknown[]=[]
       let dropped=false
       const transport={
