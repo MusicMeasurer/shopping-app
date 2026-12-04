@@ -6,6 +6,8 @@
 
 SC-1–6 приняты в согласованном автоматическом объёме. SC-6 `f28fc1e`: локальные сборка, unit и WebKit, CI 3/3 и изолированная PostgreSQL прошли. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-accepted-20261204). Далее SC-7.
 
+SC-7 `6acec57`: локальная 065 и Integration прошли. Полная SQL-репетиция повторяется после тайм-аута установки WebKit. [Кандидат и испытания](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-candidate-20261204).
+
 ## 01.12 · SYNC-UI
 
 3/4.1/4.2/ФТ-16, A1–A5 приняты в проверенном объёме. 055/056 v2 активированы на полигоне, GC disabled; 4.3.4 принята после исправления COMMIT, exact Hosted 174f4d4 success, 8/8 fixtures закрыты. 5.1 принята; исторические доказательства и открытый остаток сохранены. [Полная исходная запись, архив перед сокращением](archive/2026-W49/DOCS_BEFORE_SYNC_SIMPLIFICATION_20261203/05_DEV_LOG.md#0112--sync-ui) (исходная ревизия 663ca378b49a9ba2a0de693aa7d372187dc3b08e, Git blob d4cef4a6fbcb025b701858710e41cfccf05d41a4, копия проверена по blob и полному содержимому). [Контракт и испытания](archive/2026-W49/SYNC_UI_43_CUTOVER.md).
