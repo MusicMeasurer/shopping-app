@@ -9,55 +9,57 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Probe PostgreSQL DNS, TCP and verified TLS without authentication
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import socket
-          import ssl
-          import struct
-          from concurrent.futures import ThreadPoolExecutor
-
-          targets = {
-              'direct': 'db.gmrqeubhotjpmtwokfeq.supabase.co',
-              'regional-candidate-0': 'aws-0-eu-west-3.pooler.supabase.com',
-              'regional-candidate-1': 'aws-1-eu-west-3.pooler.supabase.com',
-          }
-
-          def check(entry):
-              label, host = entry
-              try:
-                  addresses = socket.getaddrinfo(host, 5432, type=socket.SOCK_STREAM)
-              except socket.gaierror as err:
-                  return f'{label} DNS failed {err.errno}'
-              results = []
-              for family in dict.fromkeys(info[0] for info in addresses):
-                  addr = next(info[4] for info in addresses if info[0] == family)
-                  stage = 'TCP'
-                  try:
-                      with socket.socket(family, socket.SOCK_STREAM) as conn:
-                          conn.settimeout(7)
-                          conn.connect(addr)
-                          stage = 'PostgreSQL SSLRequest'
-                          conn.sendall(struct.pack('!II', 8, 80877103))
-                          response = conn.recv(1)
-                          if response != b'S':
-                              raise ValueError(f'not accepted: {response[:1]!r}')
-                          stage = 'TLS identity'
-                          with ssl.create_default_context().wrap_socket(conn, server_hostname=host) as tls:
-                              results.append(f'{family.name} DNS+TCP+TLS verified {tls.version()}')
-                  except (OSError, ValueError) as err:
-                      results.append(f'{family.name} DNS ok, {stage} failed: {err}')
-              return f'{label}: ' + ', '.join(results)
-
-          with ThreadPoolExecutor(max_workers=3) as executor:
-              for line in executor.map(check, targets.items()):
-                  print(line)
-          PY
-      - name: Verify PostgreSQL 17 tools and crypto availability
+      - name: Verify session pooler TLS chain and hostname with owner-supplied public CA
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm --network none postgres:17 bash -ec 'postgres --version; psql --version; pg_dump --version; pg_restore --version'
-          openssl version
-          gpg --version | head -n 2
+          python3 - <<'PY'
+          import hashlib
+          import socket
+          import ssl
+          import struct
+
+          host = 'aws-1-eu-west-3.pooler.supabase.com'
+          port = 5432
+          ca = """-----BEGIN CERTIFICATE-----
+          MIIDxDCCAqygAwIBAgIUbLxMod62P2ktCiAkxnKJwtE9VPYwDQYJKoZIhvcNAQEL
+          BQAwazELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5l
+          dyBDYXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJh
+          c2UgUm9vdCAyMDIxIENBMB4XDTIxMDQyODEwNTY1M1oXDTMxMDQyNjEwNTY1M1ow
+          azELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5ldyBD
+          YXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJhc2Ug
+          Um9vdCAyMDIxIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqQXW
+          QyHOB+qR2GJobCq/CBmQ40G0oDmCC3mzVnn8sv4XNeWtE5XcEL0uVih7Jo4Dkx1Q
+          DmGHBH1zDfgs2qXiLb6xpw/CKQPypZW1JssOTMIfQppNQ87K75Ya0p25Y3ePS2t2
+          GtvHxNjUV6kjOZjEn2yWEcBdpOVCUYBVFBNMB4YBHkNRDa/+S4uywAoaTWnCJLUi
+          cvTlHmMw6xSQQn1UfRQHk50DMCEJ7Cy1RxrZJrkXXRP3LqQL2ijJ6F4yMfh+Gyb4
+          O4XajoVj/+R4GwywKYrrS8PrSNtwxr5StlQO8zIQUSMiq26wM8mgELFlS/32Uclt
+          NaQ1xBRizkzpZct9DwIDAQABo2AwXjALBgNVHQ8EBAMCAQYwHQYDVR0OBBYEFKjX
+          uXY32CztkhImng4yJNUtaUYsMB8GA1UdIwQYMBaAFKjXuXY32CztkhImng4yJNUt
+          aUYsMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAB8spzNn+4VU
+          tVxbdMaX+39Z50sc7uATmus16jmmHjhIHz+l/9GlJ5KqAMOx26mPZgfzG7oneL2b
+          VW+WgYUkTT3XEPFWnTp2RJwQao8/tYPXWEJDc0WVQHrpmnWOFKU/d3MqBgBm5y+6
+          jB81TU/RG2rVerPDWP+1MMcNNy0491CTL5XQZ7JfDJJ9CCmXSdtTl4uUQnSuv/Qx
+          Cea13BX2ZgJc7Au30vihLhub52De4P/4gonKsNHYdbWjg7OWKwNv/zitGDVDB9Y2
+          CMTyZKG3XEu5Ghl1LEnI3QmEKsqaCLv12BnVjbkSeZsMnevJPs1Ye6TjjJwdik5P
+          o/bKiIz+Fq8=
+          -----END CERTIFICATE-----"""
+          expected = '807025ad50d4ed219d2c9c7d299c004f824eb00cf7f65afef607d07b72e6cafa'
+          actual = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca)).hexdigest()
+          if actual != expected:
+              raise RuntimeError('CA fingerprint mismatch')
+          print('Public CA fingerprint verified: ' + actual, flush=True)
+          context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+          context.minimum_version = ssl.TLSVersion.TLSv1_2
+          context.load_verify_locations(cadata=ca)
+          if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+              raise RuntimeError('Strict certificate verification required')
+          with socket.create_connection((host, port), timeout=10) as conn:
+              conn.settimeout(10)
+              conn.sendall(struct.pack('!II', 8, 80877103))
+              if conn.recv(1) != b'S':
+                  raise RuntimeError('PostgreSQL SSLRequest rejected')
+              with context.wrap_socket(conn, server_hostname=host) as tls:
+                  print('VERIFIED: ' + host + ':' + str(port) + ' ' + tls.version(), flush=True)
+                  print('Certificate chain and hostname verified; no authentication or SQL sent.', flush=True)
+          PY
