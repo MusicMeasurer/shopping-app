@@ -1,6 +1,6 @@
 # С чего начать работу над ShoppingApp
 
-**Задачи 3, 4.1, серверная 4.2, ФТ-16, A1–A5 и 4.3.4 приняты в проверенном автоматическом объёме.** 01.12 полигон атомарно переведён на v2; первый Hosted выявил дефект COMMIT, исправленный миграцией 056; повтор exact 174f4d4 успешен, cleanup подтверждена SQL. **5.1 закрыта; 5.2 опубликована, физическая приёмка открыта.** [Протокол перехода](archive/2026-W49/SYNC_UI_43_CUTOVER.md) · [Мини-план](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-mini-plan) · [История разработки](archive/2026-W49/DEVELOPMENT.md#sync-ui-43-connect-worker) · [Испытания](archive/2026-W49/TEST_RESULTS.md#sync-ui-43-integrated-candidate-results).
+**SYNC-UI 4.3.4 и 5.1 приняты в автоматическом объёме.** На полигоне опубликована 5.2; физическая приёмка открыта. [Переход и доказательства](archive/2026-W49/SYNC_UI_43_CUTOVER.md).
 
 ## Ветка и среды
 
@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`. [SC-8.1 принята в изолированном объёме](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204), кандидат `06f2d85`, Integration 3/3 и recovery 76–78 success, финальный WebKit на 065 — 4/4. [SC-8.2 открыта](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-2-preflight-20261204): кандидат `c304d6f` (только Hosted/CI), read-only lab 061 чист; exact CI 47273736207 success 3/3. [Бесплатный резерв: процедура и блокер](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-backup-20261204). Реальный backup/restore, непрерывный барьер и устройства открыты. Переключение/публикация отдельно.
+**SYNC-CORE:** [SC-7 принят](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) `6acec57`, [SC-8.1 принята в изолированном объёме](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204) `06f2d85`. [SC-8.2 открыта](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-work-rehearsal-20261204), кандидат `c304d6f`. Синтетический резерв и restore 061 проверены в Work. До SC-8.3 нужны фактический backup/restore по защищённому каналу с независимым хранением, непрерывный барьер записи, контроль очередей и устройств, отдельное разрешение.
 
 ## Открытые задачи и ограничения
 
