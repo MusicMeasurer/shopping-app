@@ -1,0 +1,37 @@
+name: SC-8.3 isolated SQL fence fixture
+on:
+  push:
+    branches: [diagnostics/sc83-write-fence-20261204]
+    paths:
+      - '.github/workflows/sc83-fence-fixture.yml'
+      - 'tests/diagnostics/sc83_gate_fixture.py'
+permissions:
+  contents: read
+jobs:
+  fence:
+    if: github.repository == 'MusicMeasurer/shopping-app' && github.ref == 'refs/heads/diagnostics/sc83-write-fence-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only-disposable
+          POSTGRES_DB: sc83_disposable
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sc83_disposable"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: '127.0.0.1'
+      PGPORT: '5432'
+      PGDATABASE: sc83_disposable
+      PGPASSWORD: ci-only-disposable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/diagnostics/sc83_gate_fixture.py
