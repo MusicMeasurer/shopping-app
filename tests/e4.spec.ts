@@ -1253,3 +1253,78 @@ test('SC-6: incoming updates keep the viewport and preserve editor intent withou
   await expect(page.getByRole('checkbox', { name: /Независимая покупка/ })).toBeVisible()
   await fixture.evaluate(f => f.db.close())
 })
+
+
+// Native iOS contact predictions are not exposed by desktop WebKit. These
+// assertions prove the shared purchase-entry DOM contract and actual writes;
+// physical keyboard acceptance remains separate.
+for (const mode of ['local', 'sc-account'] as const) {
+  test('SC-8.4.3.2: purchase entry stays independent of autofill forms in ' + mode, async ({ page }) => {
+    await page.goto('/shopping-app/')
+    const account = randomUUID()
+    let closeFixture: (() => Promise<void>) | undefined
+    if (mode === 'sc-account') {
+      const list = randomUUID()
+      const snapshot = { position: '1', lists: [{ id: list, owner_id: account, name: 'Существующий список',
+        kind: 'permanent', position: 0, revision: 1, symbol: '🛒' }], items: [] }
+      await page.exposeFunction('recoveryRpc', (method: string) => {
+        if (method !== 'snapshot_e4_account_changes') throw new Error('Unexpected RPC: ' + method)
+        return { data: snapshot, error: null }
+      })
+      await page.addScriptTag({ content: await buildRecoveryHarness() })
+      const db = await page.evaluateHandle(async accountId => {
+        const h = window.recovery, storage = h.createStorage('purchase-entry-' + accountId, true)
+        await h.pullSemanticAccountFeed(h.makeRecoverySqlClient(), storage, accountId, () => true, undefined, true)
+        await h.mountFeatureListApp(storage, accountId)
+        return storage
+      }, account)
+      closeFixture = async () => { await db.evaluate(storage => storage.close()) }
+    }
+    try {
+      const input = page.getByLabel('Что нужно купить? (можно несколько строк)')
+      const add = page.getByRole('button', { name: 'Добавить товар' })
+      const rail = page.getByRole('navigation', { name: 'Списки покупок' })
+      const old = mode === 'local' ? 'Продукты' : 'Существующий список'
+      const assertEntry = async () => {
+        await expect(input).toBeEnabled()
+        await expect(input).toHaveAttribute('autocomplete', 'off')
+        await expect(input).toHaveAttribute('autocorrect', 'on')
+        await expect(input).toHaveAttribute('autocapitalize', 'sentences')
+        await expect(input).toHaveAttribute('inputmode', 'text')
+        expect(await input.evaluate((node: HTMLTextAreaElement) => ({
+          tag: node.tagName, form: node.form !== null, name: node.name, id: node.id, spellcheck: node.spellcheck,
+        }))).toEqual({ tag: 'TEXTAREA', form: false, name: '', id: '', spellcheck: true })
+        await expect(add).toHaveAttribute('type', 'button')
+      }
+      await rail.getByRole('button', { name: old, exact: true }).click()
+      await assertEntry()
+      await input.fill('Молоко')
+      await add.click()
+      await expect(page.getByRole('checkbox', { name: 'Молоко', exact: true })).toHaveCount(1)
+      const created = await createDefaultList(page)
+      await assertEntry()
+      await expect(add).toBeDisabled()
+      await input.fill('Чай')
+      await input.press('End')
+      await input.press('Enter')
+      await expect(input).toHaveValue('Чай\n')
+      await expect(page.getByRole('checkbox', { name: 'Чай', exact: true })).toHaveCount(0)
+      await input.fill('Чай\nХлеб')
+      await add.click()
+      await expect(page.getByRole('checkbox', { name: 'Чай', exact: true })).toHaveCount(1)
+      await expect(page.getByRole('checkbox', { name: 'Хлеб', exact: true })).toHaveCount(1)
+      await expect(input).toHaveValue('')
+      await assertEntry()
+      await rail.getByRole('button', { name: old, exact: true }).click()
+      await assertEntry()
+      await expect(page.getByRole('checkbox', { name: 'Молоко', exact: true })).toHaveCount(1)
+      await rail.getByRole('button', { name: created, exact: true }).click()
+      await assertEntry()
+      await input.fill('Кофе')
+      await add.focus()
+      await add.press('Enter')
+      await expect(page.getByRole('checkbox', { name: 'Кофе', exact: true })).toHaveCount(1)
+      await expect(input).toHaveValue('')
+    } finally { await closeFixture?.() }
+  })
+}

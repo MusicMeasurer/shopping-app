@@ -1568,8 +1568,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       aria-expanded={menuTarget?.id === row.id && menuTarget.source === source} aria-haspopup="menu"
       onClick={event => toggleListMenu(row.id, source, event.currentTarget)}>⋯</button>
   }
-  async function submit(event: FormEvent) {
-    event.preventDefault()
+  async function submitPurchase() {
     if (!list || activeListLocked) return
     if (!canWriteItems(active)) return
     shopping.clearError()
@@ -1869,7 +1868,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
 
       {activeListLocked && <p role="status">Обычные действия недоступны до завершения операции или её безопасной отмены. <button type="button" onClick={()=>setSyncEntry({listId:active})}>Открыть синхронизацию</button></p>}
       {list && !canWriteItems(active) && <p role="status">Облачный список доступен для просмотра. Добавление товаров станет доступно после подтверждённой привязки к локальному хранилищу.</p>}
-      <form onSubmit={submit}><div className="input-row"><textarea id="item-name" name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck inputMode="text" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={shopping.loading || shopping.busy || activeListLocked}/><button className="add" disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
+      {/* Purchase entry is not a native submitted form or a contact field. Keep native text prediction. */}
+      <div><div className="input-row"><textarea autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck inputMode="text" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={shopping.loading || shopping.busy || activeListLocked}/><button type="button" className="add" onClick={() => void submitPurchase()} disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
             <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 6h9M4 12h7M4 18h5M17 5v14m-3-3 3 3 3-3"/>
             </svg>
@@ -1880,7 +1880,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
               <option value="quantity-asc">По количеству: по возрастанию</option>
               <option value="quantity-desc">По количеству: по убыванию</option>
             </select>
-          </label>}</div>{itemInputError && <p className="field-error" role="alert">{itemInputError}</p>}{itemNotice && <p className="field-error" role="status">{itemNotice}</p>}</form>
+          </label>}</div>{itemInputError && <p className="field-error" role="alert">{itemInputError}</p>}{itemNotice && <p className="field-error" role="status">{itemNotice}</p>}</div>
       {shopping.readError && !editingItem && <div role="alert" className="error">{shopping.readError}<button onClick={() => void shopping.reload()} disabled={shopping.busy || shopping.loading}>Повторить загрузку</button></div>}
       {writeNotice && !editingItem && <div role="alert" className="item-write-notice">{writeNotice}</div>}
       {listConflicts.length > 0 && <ul className="item-conflicts" aria-label="Конфликты удаления">
