@@ -9,7 +9,7 @@ export function workspaceScrollPosition(): Point {
   return locked ? { x: locked.x, y: locked.y } : { x: window.scrollX, y: window.scrollY }
 }
 
-function updateBackground() {
+export function refreshWorkspaceScroll() {
   if (!locked) return
   const root = document.documentElement
   const viewport = window.visualViewport
@@ -21,7 +21,7 @@ export function scrollWorkspaceTo(x: number, y: number) {
   if (locked) {
     locked.x = x
     locked.y = y
-    updateBackground()
+    refreshWorkspaceScroll()
   } else window.scrollTo({ left: x, top: y, behavior: 'instant' })
 }
 
@@ -30,10 +30,13 @@ export function lockWorkspaceScroll(): () => void {
   if (!locked) {
     locked = { ...workspaceScrollPosition(), users: 0 }
     root.style.setProperty('--workspace-background-width', root.clientWidth + 'px')
-    updateBackground()
+    refreshWorkspaceScroll()
     root.setAttribute('data-workspace-scroll-locked', '')
-    window.visualViewport?.addEventListener('resize', updateBackground)
-    window.visualViewport?.addEventListener('scroll', updateBackground)
+    // Resolve the fixed background layout before native modal focus/top-layer
+    // changes; do not defer it to a separate rendering frame.
+    document.body.getBoundingClientRect()
+    window.visualViewport?.addEventListener('resize', refreshWorkspaceScroll)
+    window.visualViewport?.addEventListener('scroll', refreshWorkspaceScroll)
   }
   locked.users++
   let released = false
@@ -43,8 +46,8 @@ export function lockWorkspaceScroll(): () => void {
     if (--locked.users > 0) return
     const { x, y } = locked
     locked = undefined
-    window.visualViewport?.removeEventListener('resize', updateBackground)
-    window.visualViewport?.removeEventListener('scroll', updateBackground)
+    window.visualViewport?.removeEventListener('resize', refreshWorkspaceScroll)
+    window.visualViewport?.removeEventListener('scroll', refreshWorkspaceScroll)
     root.removeAttribute('data-workspace-scroll-locked')
     root.style.removeProperty('--workspace-background-width')
     root.style.removeProperty('--workspace-background-top')

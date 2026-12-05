@@ -235,6 +235,36 @@ html[data-workspace-scroll-locked] body{position:fixed;top:var(--workspace-backg
   border:1px solid #e1e6dd;border-radius:22px;color:inherit;background:white;
 }
 .workspace-dialog::backdrop{background:#17281f88}
+
+/* Opt-in motion tokens: geometry and keyboard events are deliberately not
+   animated. Exit is a short inert visual only, after native close. */
+.workspace-motion,.workspace-motion-exit-backdrop{
+  --motion-enter:170ms;--motion-exit:130ms;--motion-press:90ms;
+  --motion-ease:cubic-bezier(.2,.7,.3,1)
+}
+@keyframes workspace-motion-enter{from{opacity:0;transform:scale(.98)}to{opacity:1;transform:none}}
+@keyframes workspace-motion-exit{from{opacity:1}to{opacity:0;transform:scale(.99)}}
+@keyframes workspace-motion-backdrop-in{from{opacity:0}to{opacity:1}}
+@keyframes workspace-motion-backdrop-out{from{opacity:1}to{opacity:0}}
+.workspace-motion[open]{transform-origin:top center;animation:workspace-motion-enter var(--motion-enter) var(--motion-ease)}
+.workspace-motion[open]::backdrop{animation:workspace-motion-backdrop-in var(--motion-enter) var(--motion-ease)}
+.workspace-motion button:not(:disabled){transition:transform var(--motion-press) var(--motion-ease)}
+.workspace-motion button:not(:disabled):active{transform:scale(.97)}
+.workspace-motion[data-motion-exit]:not([open]){
+  display:block;z-index:111;pointer-events:none;transform-origin:top center;
+  animation:workspace-motion-exit var(--motion-exit) ease-in both
+}
+.workspace-motion-exit-backdrop{
+  position:fixed;inset:0;z-index:110;pointer-events:none;background:#17281f88;
+  animation:workspace-motion-backdrop-out var(--motion-exit) ease-in both
+}
+html:has(dialog[open]) :is(.workspace-motion[data-motion-exit]:not([open]),.workspace-motion-exit-backdrop){display:none}
+@media(prefers-reduced-motion:reduce){
+  .workspace-motion[open],.workspace-motion[open]::backdrop{animation:none}
+  .workspace-motion button:not(:disabled){transition:none}
+  .workspace-motion button:not(:disabled):active{transform:none}
+  .workspace-motion[data-motion-exit]:not([open]),.workspace-motion-exit-backdrop{display:none;animation:none}
+}
 .workspace-dialog .dialog-buttons{flex-wrap:wrap}
 .workspace-dialog.e4-editor:has(.item-editor-actions){scroll-padding-bottom:60px}
 .item-editor-actions{position:sticky;bottom:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;

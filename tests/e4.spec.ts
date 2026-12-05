@@ -717,6 +717,58 @@ test('iPhone WebKit: common modal freezes and restores a scrolled workspace acro
   await expect(page.getByRole('checkbox', { name: 'Несохранённая правка' })).toHaveCount(0)
 })
 
+test('iPhone WebKit: editor motion is opt-in, exit is inert and reduced motion closes immediately', async ({ page }) => {
+  await page.goto('/shopping-app/')
+  await page.getByPlaceholder('Добавьте покупку').fill('Чай 2 шт.')
+  await page.getByRole('button', { name: 'Добавить товар' }).click()
+  const edit = page.getByRole('button', { name: 'Изменить Чай', exact: true })
+  const panel = page.locator('dialog.workspace-motion')
+  const editor = page.getByRole('dialog', { name: 'Редактирование товара' })
+  await edit.click()
+  await expect(editor).toBeVisible()
+  await expect(panel).toHaveCSS('animation-name', 'workspace-motion-enter')
+  await expect(editor.getByRole('heading', { name: 'Изменить товар' })).toBeFocused()
+  await expect(editor.getByRole('button', { name: 'Отмена', exact: true })).toHaveCSS('transition-duration', '0.09s')
+  await editor.getByLabel('Название').fill('Отменённая правка')
+  // Observe the actual native close before the short decorative exit can end.
+  const exit = await panel.evaluate((node: HTMLDialogElement) => new Promise<{
+    inert: boolean; hidden: string | null; pointerEvents: string; unlocked: boolean; animation: string
+  }>((resolve, reject) => {
+    const timeout = window.setTimeout(() => { observer.disconnect(); reject(new Error('Native dialog did not close')) }, 2000)
+    const observer = new MutationObserver(() => {
+      if (node.open) return
+      observer.disconnect()
+      window.clearTimeout(timeout)
+      const style = getComputedStyle(node)
+      resolve({ inert: node.inert, hidden: node.getAttribute('aria-hidden'), pointerEvents: style.pointerEvents,
+        unlocked: !document.documentElement.hasAttribute('data-workspace-scroll-locked'), animation: style.animationName })
+    })
+    observer.observe(node, { attributes: true, attributeFilter: ['open'] })
+    Array.from(node.querySelectorAll('button')).find(button => button.textContent === 'Отмена')!.click()
+  }))
+  expect(exit).toEqual({ inert: true, hidden: 'true', pointerEvents: 'none', unlocked: true, animation: 'workspace-motion-exit' })
+  await expect(editor).toHaveCount(0)
+  await expect(page.getByRole('checkbox', { name: 'Чай · 2 шт.' })).toBeVisible()
+  await expect(panel).not.toHaveAttribute('data-motion-exit', '')
+  await expect(panel.getByLabel('Название')).toHaveCount(0)
+
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await edit.click()
+  await expect(editor).toBeVisible()
+  await expect(panel).toHaveCSS('animation-name', 'none')
+  await expect(editor.getByRole('button', { name: 'Отмена', exact: true })).toHaveCSS('transition-duration', '0s')
+  await editor.getByLabel('Количество', { exact: true }).fill('3')
+  await editor.getByRole('button', { name: 'Сохранить', exact: true }).click()
+  await expect(editor).toHaveCount(0)
+  await expect(panel).not.toHaveAttribute('data-motion-exit', '')
+  await expect(page.getByRole('checkbox', { name: 'Чай · 3 шт.' })).toBeVisible()
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click()
+  const settings = page.getByRole('dialog', { name: 'Настройки приложения' })
+  await expect(settings).toBeVisible()
+  await expect(settings).not.toHaveClass(/workspace-motion/)
+  await settings.getByRole('button', { name: 'Отмена', exact: true }).click()
+})
+
 test('iPhone: one name per list and per batch, with independent list sorting', async ({ page }) => {
   await page.goto('/shopping-app/')
   const input = page.getByLabel('Что нужно купить?')

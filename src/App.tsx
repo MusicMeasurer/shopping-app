@@ -906,6 +906,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const [itemInputError, setItemInputError] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const itemEditorHeading = useRef<HTMLHeadingElement>(null)
+  const [editorExitMotion, setEditorExitMotion] = useState(false)
   // Capture real selections, never the temporary recovery state.
   useEffect(() => {
     if (semanticEnabled && accountId && activeContextAvailable && !showArchive &&
@@ -952,7 +953,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       }
       editorWrite.current=Promise.resolve(undefined)
       editorBase.current=undefined
-      shopping.clearError();setEditorError('');setEditingId(null)
+      shopping.clearError();setEditorError('');setEditorExitMotion(true);setEditingId(null)
     }catch(error){setEditorError((error as Error).message)}
   }
   async function resolveRecoveredEditor(draft:AccountEditorDraft,save:boolean){
@@ -986,7 +987,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     restoredEditor.current=storedEditor.id
     editorBase.current={id:storedEditor.id,item,listId:storedEditor.listId,original:storedEditor.original}
     editorWrite.current=Promise.resolve(storedEditor)
-    setEditingId(item.id);setEditingName(storedEditor.name)
+    setEditorExitMotion(false);setEditingId(item.id);setEditingName(storedEditor.name)
     setEditingQuantity(storedEditor.quantity);setEditingUnit(storedEditor.unit)
   },[storedEditor,active,editingId,shopping.items,showArchive])
   const [writeNotice, setWriteNotice] = useState('')
@@ -1358,7 +1359,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     (semanticOrigin.itemId ? semanticOrigin.itemId === editingId :
       semanticOrigin.listId === (cloudBoundLists[active] ?? active)))
   const clearLostEditor = useCallback(() => {
-    setEditingId(null); setEditingName(''); setEditingQuantity(''); setEditingUnit('')
+    setEditorExitMotion(false);setEditingId(null); setEditingName(''); setEditingQuantity(''); setEditingUnit('')
     setMenuTarget(null); setRenaming(null); setDraftRename(undefined)
     setDeleteListId(null); setCompletionListId(null); setPurchaseArchive(null)
     setNameConflict(undefined)
@@ -1599,7 +1600,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         if(accountId&&draft)await storage.discardAccountEditorDraft(accountId,draft,false)
         editorBase.current=undefined
         editorWrite.current=Promise.resolve(undefined)
-        setEditingId(null);setEditingName('');setEditingQuantity('');setEditingUnit('')
+        setEditorExitMotion(true);setEditingId(null);setEditingName('');setEditingQuantity('');setEditingUnit('')
         setSemanticRefresh(value=>value+1)
       }
     }catch(error){setEditorError((error as Error).message)}
@@ -1925,7 +1926,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
               shopping.clearError();setEditorError('')
               const listId=cloudBoundLists[item.listId]
               editorBase.current=listId?{id:crypto.randomUUID(),item,listId}:undefined
-              setEditingId(item.id);setEditingName(item.name);setEditingQuantity(item.quantity?.toString()??'');setEditingUnit(item.unit??'')
+              setEditorExitMotion(false);setEditingId(item.id);setEditingName(item.name);setEditingQuantity(item.quantity?.toString()??'');setEditingUnit(item.unit??'')
             }}
             className="e4-small item-pencil">✎</button>
           {state ? <SyncIndicator item state={state} since={state==='success'?sync?.since:undefined} name={item.name}
@@ -1948,7 +1949,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           await onResolveItemName(decision)
         } else if (!await shopping.resolveName(decision)) throw new Error('Local item changed')
       }}/>}
-    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} onDismiss={() => { if(!shopping.busy)void closeEditor() }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event=>updateEditor({name:event.target.value,quantity:editingQuantity,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event=>updateEditor({name:editingName,quantity:event.target.value,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event=>updateEditor({name:editingName,quantity:editingQuantity,unit:event.target.value})} disabled={shopping.busy}/>
+    <WorkspaceDialog key={JSON.stringify([workspaceKey, active])} className="e4-editor" label="Редактирование товара"
+      initialFocusRef={itemEditorHeading} motion open={!!(!showArchive && editingItem && !activeListLocked)}
+      motionExit={editorExitMotion && editingId===null && !showArchive && !activeListLocked &&
+        !semanticPending && !semanticPresented && !recoveredEditor}
+      onDismiss={() => { if(!shopping.busy)void closeEditor() }}>
+      {!showArchive && editingItem && !activeListLocked && <><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event=>updateEditor({name:event.target.value,quantity:editingQuantity,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event=>updateEditor({name:editingName,quantity:event.target.value,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event=>updateEditor({name:editingName,quantity:editingQuantity,unit:event.target.value})} disabled={shopping.busy}/>
       <div className="item-unit-options" role="group" aria-label="Быстрый выбор единицы измерения">
         {['шт.', 'уп.'].map(unit => <button type="button" key={unit} aria-pressed={editingUnit === unit}
           disabled={shopping.busy} onClick={()=>updateEditor({name:editingName,quantity:editingQuantity,unit})}>{unit}</button>)}
@@ -1957,7 +1963,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         <button type="submit" disabled={shopping.loading || shopping.busy || itemSyncLocked(editingItem, true) || !editingName.trim()}>Сохранить</button>
         <button type="button" onClick={()=>void closeEditor()} disabled={shopping.busy}>Отмена</button>
       </div>
-    </form></WorkspaceDialog>}
+    </form></>}
+    </WorkspaceDialog>
     {recoveredEditor && !semanticPending && !semanticPresented && <WorkspaceDialog label="Несохранённые изменения товара" className="create-dialog" onDismiss={()=>{}}>
       <h2>Несохранённые изменения товара</h2>
       <p>Остались несохранённые изменения товара «{recoveredEditor.name}»{recoveredEditor.quantity&&
