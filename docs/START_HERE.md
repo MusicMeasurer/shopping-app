@@ -6,7 +6,7 @@
 
 | Контур | Подтверждённое состояние |
 |---|---|
-| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), `463e9f1` — пилот 3.3 опубликован, физ. приёмка открыта. |
+| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), `463e9f1` — 3.3 отложена; приоритет синхронизации. |
 | Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), **463e9f1**, lab 065/feed v2/writer v3/GC disabled, IDB26. [Публикация](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-preview-20261205). |
 | Production | [Основная PWA](https://musicmeasurer.github.io/shopping-app/), исходники в main, БД **shoppingapp-security-lab**. Последнее зафиксированное изменение БД по инциденту A — 20261127223717, восстановлена видимость tombstones. Работоспособность восстановлена по сообщению пользователя. Повторный сбой и сценарии проверки открыты. Релиз и изменение рабочей БД требуют отдельного поручения. [Инцидент и остаток](archive/2026-W48/INCIDENTS.md#log-320-h3) · [инструкция 5](04_WORK_INSTRUCTIONS.md#инструкция-5--подготовка-выпуска). |
 
@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** SC-1–8.3 приняты; [SC-8.4: опубликована `463e9f1`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-preview-20261205), lab 065/feed v2/writer v3, IDB26, GC disabled. [Физический прогон](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-physical-summary-20261205): тесты 1–2, 3.1/3.4–3.8 приняты. [3.2 принята физически; 3.3 — остаточные рывки](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-ui-physical-20261205). [3.3: пилот `463e9f1` принят автоматически](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-auto-20261205); [физ. пилот 3.3](08_IPHONE_ACCEPTANCE.md#sc8-4-editor-motion-iphone-20261205); AUTH/PROFILE/RECOVERY — [аудит](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-sync-runtime-audit-20261205), [локальный режим](01_REQUIREMENTS.md#local-mode-deletion-check-20261205). SC-8.4 не закрыта; production неизменён.
+**SYNC-CORE:** SC-1–8.3 приняты; [SC-8.4: опубликована `463e9f1`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-preview-20261205), lab 065/feed v2/writer v3, IDB26, GC disabled. [Физический прогон](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-physical-summary-20261205): тесты 1–2, 3.1/3.4–3.8 приняты. [3.2 принята физически; 3.3 — остаточные рывки](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-ui-physical-20261205). [3.3: пилот не устранил дефект, отложено](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-deferred-20261205); приоритет AUTH/PROFILE/RECOVERY — [аудит](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-sync-runtime-audit-20261205), [локальный режим](01_REQUIREMENTS.md#local-mode-deletion-check-20261205). SC-8.4 не закрыта; production неизменён.
 
 ## Открытые задачи и ограничения
 
