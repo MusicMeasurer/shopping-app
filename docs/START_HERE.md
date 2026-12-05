@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** SC-1–8.3 приняты автоматически; [переход 065, Hosted и CI](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204). [SC-8.4: опубликована `0f142d6`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-preview-20261205), writer v3, IDB26, GC disabled; [три задания физической приёмки](08_IPHONE_ACCEPTANCE.md#sc8-4-iphone-20261205) открыты. Полный резерв полигона исключён владельцем; production не изменён.
+**SYNC-CORE:** SC-1–8.3 приняты автоматически; [переход 065, Hosted и CI](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204). [SC-8.4: опубликована `0f142d6`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-preview-20261205), writer v3, IDB26, GC disabled; [Физическая приёмка](08_IPHONE_ACCEPTANCE.md#sc8-4-iphone-20261205): тест 1 принят по сообщению владельца; [AUTH/EXIT — timeout](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-1-signout-timeout-20261205), повтор выхода и тесты 2–3 открыты. Полный резерв полигона исключён владельцем; production не изменён.
 
 ## Открытые задачи и ограничения
 
