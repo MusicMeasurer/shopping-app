@@ -766,7 +766,8 @@ test('iPhone WebKit: editor motion is opt-in, exit is inert and reduced motion c
   const settings = page.getByRole('dialog', { name: 'Настройки приложения' })
   await expect(settings).toBeVisible()
   await expect(settings).not.toHaveClass(/workspace-motion/)
-  await settings.getByRole('button', { name: 'Отмена', exact: true }).click()
+  await settings.getByRole('button', { name: 'Закрыть', exact: true }).click()
+  await expect(settings).toHaveCount(0)
 })
 
 test('iPhone: one name per list and per batch, with independent list sorting', async ({ page }) => {
