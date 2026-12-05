@@ -21,7 +21,7 @@
 
 **5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
-**SYNC-CORE:** SC-1–8.3 приняты; [SC-8.4: опубликована `0f142d6`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-preview-20261205), lab 065/feed v2/writer v3, IDB26, GC disabled. [Физическая приёмка](08_IPHONE_ACCEPTANCE.md#sc8-4-iphone-20261205): тест 1, 3.1/3.4 приняты; [3.2/3.3 и AUTH/RECOVERY открыты](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-3-physical-findings-20261205), 3.5 частично, тест 2 и 3.6–3.8 без итога. [Локальный режим](01_REQUIREMENTS.md#local-mode-deletion-check-20261205) — новое требование. Production неизменён.
+**SYNC-CORE:** SC-1–8.3 приняты; [SC-8.4: опубликована `0f142d6`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-preview-20261205), lab 065/feed v2/writer v3, IDB26, GC disabled. [Физический прогон завершён с замечаниями](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-physical-summary-20261205): тесты 1–2, 3.1/3.4/3.6–3.8 приняты, обмен восстановлен; 3.2/3.3 и AUTH/PROFILE/RECOVERY открыты. [Локальный режим](01_REQUIREMENTS.md#local-mode-deletion-check-20261205). Далее пакет исправлений по отдельному поручению; SC-8.4 не закрыта. Production неизменён.
 
 ## Открытые задачи и ограничения
 
