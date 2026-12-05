@@ -1080,11 +1080,12 @@ test('SYNC-UI: new durable work interrupts confirmed success and remains accessi
     await page.getByRole('button',{name:'Синхронизация',exact:true}).click()
     await expect(dialog.getByText('Все данные синхронизированы',{exact:true})).toBeVisible()
     // Inject a late submission callback, not a physical tap through the modal.
-    // The real React handler, durable queue and ledger must publish the new work.
+    // Exercise the real purchase-entry button now that submission is form-free.
+    // The durable queue and ledger must still publish the new work.
     await page.evaluate(() => {
-      const field = document.getElementById('item-name') as HTMLTextAreaElement | null
-      if (!field?.form) throw new Error('Item form unavailable')
-      field.form.requestSubmit()
+      const add = document.querySelector<HTMLButtonElement>('button[aria-label="Добавить товар"]')
+      if (!add || add.disabled) throw new Error('Purchase action unavailable')
+      add.click()
     })
     await expect(dialog.getByRole('group',{name:'Ожидающие операции'})).toContainText('Новая операция во время успеха')
     await expect.poll(()=>writes.length).toBeGreaterThan(0)
