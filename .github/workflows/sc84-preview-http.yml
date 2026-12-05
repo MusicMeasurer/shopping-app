@@ -16,7 +16,7 @@ jobs:
         run: |
           set -euo pipefail
           base=https://musicmeasurer.github.io/shopping-app-preview/integration
-          expected=0f142d68c2cb60d170cc3277566c5f815ed02287
+          expected=bd881bdfec5ccf8266cf00e9b5e50b8d6495f464
           actual="$(curl --fail --silent --show-error --max-time 12 --retry 2 "$base/revision.txt?v=$expected")"
           test "$actual" = "$expected"
           printf 'Verified revision: %s\n' "$actual"
