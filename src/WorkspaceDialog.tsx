@@ -1,19 +1,19 @@
 import { useLayoutEffect, useRef, type ComponentProps, type ReactNode, type RefObject } from 'react'
+import { lockWorkspaceScroll } from './workspace-scroll'
 
-export function WorkspaceDialog({ label, className, onDismiss, children, initialFocusRef, restoreBackgroundScroll = false, ...inputHandlers }: {
+export function WorkspaceDialog({ label, className, onDismiss, children, initialFocusRef, ...inputHandlers }: {
   label: string
   className: string
   onDismiss: () => void
   children: ReactNode
   initialFocusRef?: RefObject<HTMLElement | null>
-  restoreBackgroundScroll?: boolean
 } & Pick<ComponentProps<'dialog'>, 'onKeyDownCapture' | 'onPointerDownCapture'>) {
   const ref = useRef<HTMLDialogElement>(null)
 
   useLayoutEffect(() => {
     const dialog = ref.current!
     const viewport = window.visualViewport
-    const background = restoreBackgroundScroll ? { x: window.scrollX, y: window.scrollY } : undefined
+    const releaseBackground = lockWorkspaceScroll()
     let viewportFrame = 0
     function updateViewport() {
       if (!viewport) return
@@ -38,13 +38,9 @@ export function WorkspaceDialog({ label, className, onDismiss, children, initial
       viewport?.removeEventListener('scroll', scheduleViewportUpdate)
       cancelAnimationFrame(viewportFrame)
       dialog.close()
-      if (background) requestAnimationFrame(() => {
-        if (!document.querySelector('dialog[open]') &&
-            (window.scrollX !== background.x || window.scrollY !== background.y))
-          window.scrollTo({ left: background.x, top: background.y, behavior: 'instant' })
-      })
+      releaseBackground()
     }
-  }, [initialFocusRef, restoreBackgroundScroll])
+  }, [initialFocusRef])
 
   return <dialog {...inputHandlers} ref={ref} className={`workspace-dialog ${className}`} aria-label={label}
     onCancel={event => { event.preventDefault(); onDismiss() }}

@@ -23,6 +23,7 @@ import { ListIndicators, type CloudStatus } from './ListIndicators'
 import { version } from '../package.json'
 import { ListHeading } from './ListHeading'
 import { WorkspaceDialog } from './WorkspaceDialog'
+import { scrollWorkspaceTo, workspaceScrollPosition } from './workspace-scroll'
 import { WorkspaceViewport } from './WorkspaceViewport'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
 import { SyncIndicator, SyncIndicatorIcon, type DisplaySyncIndicatorState } from './SyncIndicator'
@@ -878,7 +879,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     if (!semanticEnabled || !activeVisible || showArchive || semanticPending || semanticPresented || semanticNavigation) return
     const rail = listRail.current
     const capture = () => {
-      lastLiveViewport.current = { x: window.scrollX, y: window.scrollY, rail: rail?.scrollLeft ?? 0 }
+      lastLiveViewport.current = { ...workspaceScrollPosition(), rail: rail?.scrollLeft ?? 0 }
     }
     capture()
     window.addEventListener('scroll', capture, { passive: true })
@@ -1472,7 +1473,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const target = pendingViewport.current
     if (!target || semanticNavigation || semanticPending || semanticPresented || shopping.loading) return
     pendingViewport.current = null
-    window.scrollTo(target.x, target.y)
+    scrollWorkspaceTo(target.x, target.y)
     if (listRail.current) listRail.current.scrollLeft = target.rail
   }, [semanticNavigation, semanticPending, semanticPresented, active, shopping.loading])
   const editingItem = recoveredEditor ? undefined : rows.find(item => item.id === editingId)
@@ -1947,7 +1948,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
           await onResolveItemName(decision)
         } else if (!await shopping.resolveName(decision)) throw new Error('Local item changed')
       }}/>}
-    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} restoreBackgroundScroll={accountId === null || localCopy} onDismiss={() => { if(!shopping.busy)void closeEditor() }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event=>updateEditor({name:event.target.value,quantity:editingQuantity,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event=>updateEditor({name:editingName,quantity:event.target.value,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event=>updateEditor({name:editingName,quantity:editingQuantity,unit:event.target.value})} disabled={shopping.busy}/>
+    {!showArchive && editingItem && !activeListLocked && <WorkspaceDialog className="e4-editor" label="Редактирование товара" initialFocusRef={itemEditorHeading} onDismiss={() => { if(!shopping.busy)void closeEditor() }}><h2 ref={itemEditorHeading} tabIndex={-1}>Изменить товар</h2><form onSubmit={event => void saveEdit(event, editingItem)}><label htmlFor={`edit-${editingItem.id}`}>Название</label><input id={`edit-${editingItem.id}`} name="shopping-item" autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck value={editingName} maxLength={120} onChange={event=>updateEditor({name:event.target.value,quantity:editingQuantity,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`quantity-${editingItem.id}`}>Количество</label><input id={`quantity-${editingItem.id}`} type="number" min="0.001" step="any" value={editingQuantity} onChange={event=>updateEditor({name:editingName,quantity:event.target.value,unit:editingUnit})} disabled={shopping.busy}/><label htmlFor={`unit-${editingItem.id}`}>Единица измерения</label><input id={`unit-${editingItem.id}`} autoCapitalize="none" maxLength={30} value={editingUnit} onChange={event=>updateEditor({name:editingName,quantity:editingQuantity,unit:event.target.value})} disabled={shopping.busy}/>
       <div className="item-unit-options" role="group" aria-label="Быстрый выбор единицы измерения">
         {['шт.', 'уп.'].map(unit => <button type="button" key={unit} aria-pressed={editingUnit === unit}
           disabled={shopping.busy} onClick={()=>updateEditor({name:editingName,quantity:editingQuantity,unit})}>{unit}</button>)}

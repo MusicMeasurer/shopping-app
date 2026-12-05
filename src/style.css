@@ -224,7 +224,8 @@ section[aria-label="Облачные списки"] li > button {
 }
 
 /* Match the list-creation overlay and stay inside the visible area above the keyboard. */
-html:has(.workspace-dialog[open]){overflow:hidden}
+html[data-workspace-scroll-locked]{overflow:hidden;overscroll-behavior:none}
+html[data-workspace-scroll-locked] body{position:fixed;top:var(--workspace-background-top);left:var(--workspace-background-left);width:var(--workspace-background-width);overscroll-behavior:none}
 .shopping-e4 .workspace-dialog,.profile-transfer-dialog,.profile-name-dialog{
   position:fixed;inset:var(--visible-top,0px) 0 auto;margin:0 auto;
   top:calc(var(--visible-top,0px) + 12px);

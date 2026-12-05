@@ -1,5 +1,6 @@
 import { Component, createRef, type ComponentProps, type ReactNode } from 'react'
 import { anchorCandidates, anchoredOffset, type AxisAnchor } from './domain/viewport-anchor'
+import { workspaceScrollPosition } from './workspace-scroll'
 
 type Props = Omit<ComponentProps<'main'>, 'ref' | 'children'> & {
   scope: string
@@ -54,7 +55,7 @@ export class WorkspaceViewport extends Component<Props, Record<string, never>, S
     const top = window.visualViewport?.offsetTop ?? 0
     const height = window.visualViewport?.height ?? window.innerHeight
     return {
-      x: window.scrollX, y: window.scrollY,
+      ...workspaceScrollPosition(),
       vertical: anchorCandidates(positions(root, '[data-item-id]', 'data-item-id'), top, top + height),
       rail: rail && rect ? { node: rail, offset: rail.scrollLeft,
         anchors: anchorCandidates(positions(rail, '[data-list-id]', 'data-list-id', true),
