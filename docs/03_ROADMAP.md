@@ -463,3 +463,6 @@
 
 
 **07.12 · AR-2 кандидат:** exact `e3812ef`, unit/build 626/6, SC Hosted 1/1; браузерные jobs exact ещё не завершены. [Реализация и проверки](archive/2026-W50/DEVELOPMENT.md#ar2-candidate-20261207). AR-3 не начат; опубликованная сборка и БД не менялись.
+
+
+**07.12 · AR-2 принят:** exact `e3812ef`, CI 3/3 (626 unit / 6 skips, WebKit 53/53 и 26/26), SC Hosted 1/1. [Итог](archive/2026-W50/DEVELOPMENT.md#ar2-accepted-20261207). Далее AR-3. Публикация и БД не менялись.
