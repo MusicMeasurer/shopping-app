@@ -10,7 +10,7 @@ const outcomes = ['start','ok','error','timeout','rejected','cancelled','skipped
 const codes = ['session_not_found','refresh_token_not_found','refresh_token_already_used','bad_jwt',
   'request_timeout','unexpected_failure','PGRST202','P0002','42501','23505','57014'] as const
 const reasons = ['offline', 'hidden', 'busy', 'profile-not-ready', 'inactive', 'healthy-idle',
-  'temporary-session', 'session-invalid', 'scope-changed', 'write-failed', 'retry-delay'] as const
+  'temporary-session', 'session-invalid', 'scope-changed', 'write-failed', 'read-failed', 'retry-delay'] as const
 type Stage = typeof stages[number]
 type Outcome = typeof outcomes[number]
 type Fields = { reason?: typeof reasons[number]; delayMs?: number; span?: number; elapsedMs?: number; count?: number; pending?: boolean; status?: number; code?: typeof codes[number] }

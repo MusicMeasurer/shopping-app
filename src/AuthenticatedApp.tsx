@@ -40,7 +40,7 @@ import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { createAuthController } from './data/auth-controller'
-import { createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, type SyncPullOutcome } from './data/sync-recovery'
+import { createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
 import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionIdentity } from './data/verified-account'
@@ -149,7 +149,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const requestCloudRefresh = useRef<((invalidate?: boolean) => Promise<SyncPullOutcome> | undefined) | undefined>(undefined)
   const pullRunningFor = useRef<string | null>(null)
   const deferredCloudRefresh = useRef<string | null>(null)
-  const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean) => void) | undefined>(undefined)
+  const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean, reasons?: number) => void) | undefined>(undefined)
   const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
   const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
   const lastCloudCheck = useRef<{ accountId: string; at: number } | undefined>(undefined)
@@ -431,10 +431,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const nextActiveAccount = foreground && !localBrowsingRef.current && readyAccount === currentAccount ? currentAccount : null
   if (activeAccount.current !== nextActiveAccount) scopeGeneration.current++
   activeAccount.current = nextActiveAccount
-  const automaticFlushRunning = useRef(new Map<string, Promise<'done' | 'retry' | 'error' | 'cancelled'>>())
+  type FlushOutcome = 'done' | 'changed' | 'retry' | 'error' | 'cancelled'
+  const automaticFlushRunning = useRef(new Map<string, { generation: number; task: Promise<FlushOutcome> }>())
   const flushRequested = useRef(new Map<string, number>())
-  async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string){
-    if(!await admitScPush(storage,accountId,stillActive,()=>verifiedAccountId(connection),!!(onlyListId||onlyItemId)))return false
+  async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string,
+    verify:()=>Promise<string|null>=()=>verifiedAccountId(connection)){
+    if(!await admitScPush(storage,accountId,stillActive,verify,!!(onlyListId||onlyItemId)))return false
     let reconciled=false
     try{
       if(!onlyListId&&!onlyItemId){
@@ -458,17 +460,19 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }
   }
 
-  const onQueued = useCallback((): Promise<'done' | 'retry' | 'error' | 'cancelled'> | undefined => {
-    storage.listSyncLedger.changed()
-    setSyncQueueRevision(revision => revision + 1)
+  const flushQueued = useCallback((notify = true, verify?: () => Promise<string | null>): Promise<FlushOutcome> | undefined => {
+    if (notify) {
+      storage.listSyncLedger.changed()
+      setSyncQueueRevision(revision => revision + 1)
+    }
     if (!client || !currentAccount || readyAccount !== currentAccount || !navigator.onLine || !foreground || localBrowsingRef.current) return
     const accountId = currentAccount
     const generation = scopeGeneration.current
     const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation
     const running = automaticFlushRunning.current.get(accountId)
     if (running) {
-      flushRequested.current.set(accountId, generation)
-      return running
+      if (notify || running.generation !== generation) flushRequested.current.set(accountId, generation)
+      return running.task
     }
     flushRequested.current.delete(accountId)
     setPushState({ account: accountId, status: 'syncing' })
@@ -476,16 +480,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const finishPush = beginSync('push')
     let pushOutcome: 'ok' | 'error' | 'cancelled' = 'cancelled'
     let retryable = false
+    let changed = false
     const task = (async () => {
       try {
         if (!stillActive()) return
         if(storage.scOrdinary){
-          const changed=await flushScWorkspace(accountId,client,()=>stillActive())
+          changed=await flushScWorkspace(accountId,client,()=>stillActive(),undefined,undefined,verify)
           if(stillActive()){
             pushOutcome='ok'
             setSyncError('')
             setPushState({account:accountId,status:'done'})
-            if(changed)setCloudMappingRevision(v=>v+1)
           }
           return
         }
@@ -552,20 +556,31 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           setPushState({ account: accountId, status: 'error' })
         }
       } finally { finishPush(pushOutcome) }
-    })().then(async (): Promise<'done' | 'retry' | 'error' | 'cancelled'> => {
+    })().then(async (): Promise<FlushOutcome> => {
       automaticFlushRunning.current.delete(accountId)
       const requested = flushRequested.current.get(accountId)
       flushRequested.current.delete(accountId)
       // A fresh activation may have joined this old worker. Only the fresh
       // scope may request another pass, using its current callback.
       if (requested === scopeGeneration.current && activeAccount.current === accountId)
-        return await latestRecovery.current.onQueued() ?? 'cancelled'
+        return await latestRecovery.current.flushQueued(false) ?? 'cancelled'
       if (retryable && stillActive()) scheduleRecoveryRetry.current?.()
-      return !stillActive() ? 'cancelled' : pushOutcome === 'ok' ? 'done' : retryable ? 'retry' : pushOutcome
+      return !stillActive() ? 'cancelled' : pushOutcome === 'ok' ? changed ? 'changed' : 'done' : retryable ? 'retry' : pushOutcome
     })
-    automaticFlushRunning.current.set(accountId, task)
+    automaticFlushRunning.current.set(accountId, { generation, task })
     return task
   }, [client, currentAccount, readyAccount, storage, foreground])
+
+  const onQueued = useCallback((): Promise<FlushOutcome> | undefined => {
+    if (!storage.scOrdinary) return flushQueued()
+    // Ordinary edits only publish a durable-work hint. The recovery owner
+    // selects Push and any required follow-up Pull, never a second full cycle.
+    storage.listSyncLedger.changed()
+    setSyncQueueRevision(revision => revision + 1)
+    if (client && currentAccount && readyAccount === currentAccount && foreground &&
+        navigator.onLine && !localBrowsingRef.current)
+      requestRecovery.current?.(false, false, syncReasons.push)
+  }, [client, currentAccount, readyAccount, storage, foreground, flushQueued])
 
   // Subscriptions are effects, not render-time side effects. React StrictMode
   // may mount, dispose and mount again during development.
@@ -819,7 +834,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       return task
     }
     requestCloudRefresh.current = (invalidate = true) => refresh('changed', invalidate)
-    const stopWatching = watchCloudListChanges(client, accountId, () => void refresh('changed'))
+    const stopWatching = watchCloudListChanges(client, accountId, () => {
+      if (disposed || activeAccount.current !== accountId) return
+      if (requestRecovery.current) requestRecovery.current(false, false, syncReasons.pull)
+      else deferredCloudRefresh.current = accountId
+    })
     // Ready-workspace recovery is the initial read owner; watcher hints
     // are genuine invalidations rather than a second readiness read.
     return () => {
@@ -833,7 +852,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   }, [client, currentAccount, readyAccount, storage, foreground])
 
   useEffect(() => {
-    if (cloudMappingRevision > 0) requestCloudRefresh.current?.()
+    if (cloudMappingRevision > 0) requestRecovery.current?.(false, false, syncReasons.pull)
   }, [cloudMappingRevision])
 
   async function loadCloudMetadata() {
@@ -1724,7 +1743,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   async function recoverCloudCompletions() {
     if (currentAccount) await processListOperations(currentAccount)
   }
-  function loadCloudArchive(refresh = false): Promise<void> | undefined {
+  function loadCloudArchive(refresh = false, verify?: () => Promise<string | null>): Promise<void> | undefined {
     if (!client || !currentAccount || activeAccount.current !== currentAccount) return
     const accountId = currentAccount
     const generation = scopeGeneration.current
@@ -1741,7 +1760,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const task = (async () => {
     try {
       // Verify the active identity; never show snapshots from an old account.
-      if (await verifiedAccountId(client) !== currentAccount) throw new Error('Аккаунт не подтверждён')
+      if (await (verify ?? (() => verifiedAccountId(client)))() !== currentAccount) throw new Error('Аккаунт не подтверждён')
       if (!stillActive()) return
       const snapshots = await fetchCloudArchive(client)
       if (!stillActive()) return
@@ -1789,18 +1808,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     return () => { cancelled = true }
   }, [offlineAccount, readyAccount, storage])
 
-  useEffect(() => {
-    if (currentAccount && readyAccount === currentAccount && foreground) void loadCloudArchive()
-    // Refresh once when this account's workspace is ready.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentAccount, readyAccount, foreground])
-
-  // Resume, reconnect and explicit retry all wake the same account-scoped owner.
+  // Resume, reconnect, queue and feed hints wake the same account-scoped owner.
   const recoveryContext = {
     currentAccount, offlineAccount, readyAccount, workspaceAccount, busy, signOutError,
     booting: deletion.booting, pushState, pullState, recoveryState, cloudArchiveError,
     cloudArchives, completionError, listOperations,
-    onQueued, processListOperations, loadCloudArchive,
+    flushQueued, processListOperations, loadCloudArchive,
   }
   const latestRecovery = useRef(recoveryContext)
   latestRecovery.current = recoveryContext
@@ -1809,7 +1822,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const account = workspaceAccount
     const stillCurrent = () => latestRecovery.current.workspaceAccount === account &&
       !latestRecovery.current.busy && !latestRecovery.current.signOutError && !latestRecovery.current.booting
-    const runner = createSyncRecovery(async (force, isCurrent) => {
+    const runner = createSyncRecovery(async (force, isCurrent, reasons, takeQueued) => {
       const state = latestRecovery.current
       const status = controller.status()
       if (state.workspaceAccount !== account || state.signOutError ||
@@ -1832,13 +1845,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         return 'paused'
       }
       const valid = () => isCurrent() && stillCurrent()
+      const generation = scopeGeneration.current
+      const full = force || !!(reasons & syncReasons.full) || checkingSavedSession || preparingProfile
       const finish = beginSync('recovery')
-      setRecoveryState({ account, status: 'checking' })
+      if (full) setRecoveryState({ account, status: 'checking' })
       setDismissedSyncError(false)
       try {
-        const confirmed = checkingSavedSession
+        let proof: (() => boolean) | undefined
+        const confirmed = !full ? true : checkingSavedSession
           ? (await controller.initialize(), controller.status() === 'account')
-          : await controller.recheckSession(account, valid)
+          : await controller.recheckSession(account, valid, value => { proof = value })
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!confirmed) {
           if (!navigator.onLine || document.visibilityState !== 'visible') {
@@ -1864,43 +1880,53 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           finish('deferred', { reason: 'profile-not-ready' })
           return 'paused'
         }
-        const canSync = () => valid() && activeAccount.current === account &&
+        const canSync = () => valid() && activeAccount.current === account && scopeGeneration.current === generation &&
           navigator.onLine && document.visibilityState === 'visible'
-        setRecoveryState({ account, status: 'syncing' })
-        let sent = canSync() ? await latestRecovery.current.onQueued() : undefined
-        const listWork = canSync() && !storage.scOrdinary ? await traceSync('list-work', async () => latestRecovery.current.processListOperations(account)) : undefined
+        // Reuse a server-confirmed proof only for admission inside this cycle.
+        // Transfer-specific and post-archive checks remain independent.
+        let cycleOpen = true
+        const verify = async () => canSync() && cycleOpen && proof?.() ? account
+          : canSync() && client ? verifiedAccountId(client) : null
+        if (full) setRecoveryState({ account, status: 'syncing' })
+        try {
+        const queuedPush = takeQueued(syncReasons.push)
+        const needPush = full || !!((reasons | queuedPush) & syncReasons.push)
+        let sent = canSync() && needPush ? await latestRecovery.current.flushQueued(false, verify) : undefined
+        const listWork = canSync() && needPush && !storage.scOrdinary
+          ? await traceSync('list-work', async () => latestRecovery.current.processListOperations(account)) : undefined
         const push = automaticFlushRunning.current.get(account)
         if (canSync() && push) {
-          const trailing = await push
+          const trailing = await push.task
           if (sent !== 'retry' && sent !== 'error') sent = trailing
         }
-        const pulled = canSync() ? await requestCloudRefresh.current?.(false) : undefined
-        if (canSync()) {
+        const queuedPull = takeQueued(syncReasons.pull | (full ? syncReasons.full : 0))
+        const needPull = full || sent === 'changed' || !!((reasons | queuedPull) & syncReasons.pull)
+        const pulled = canSync() && needPull ? await requestCloudRefresh.current?.(false) : undefined
+        if (canSync() && full) {
           const latest = latestRecovery.current
-          // Recovery reads join an in-flight archive read. Only an actual
-          // archive mutation invalidates a read that has already started.
           if (force || latest.cloudArchiveError || latest.cloudArchives === null)
-            void latest.loadCloudArchive()
+            void latest.loadCloudArchive(false, verify)
         }
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!canSync()) {
           deferredCloudRefresh.current = account
-          setRecoveryState(undefined)
+          if (full) setRecoveryState(undefined)
           finish('deferred', { reason: navigator.onLine ? 'hidden' : 'offline' })
           return 'paused'
         }
         if (listWork === 'retry' || sent === 'retry' || sent === 'error') {
-          setRecoveryState({ account, status: 'error' })
+          if (full) setRecoveryState({ account, status: 'error' })
           finish('error', { reason: 'write-failed' })
           return listWork === 'retry' || sent === 'retry' ? 'retry' : undefined
         }
-        if (pulled !== 'done') {
-          setRecoveryState({ account, status: 'error' })
+        if (needPull && pulled !== 'done') {
+          if (full) setRecoveryState({ account, status: 'error' })
           finish('error', { reason: 'read-failed' })
           return pulled === 'error' ? undefined : 'retry'
         }
-        setRecoveryState({ account, status: 'done' })
+        if (full) setRecoveryState({ account, status: 'done' })
         finish('ok')
+        } finally { cycleOpen = false }
       } catch {
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         setRecoveryState({ account, status: 'error' })
@@ -1908,14 +1934,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         return 'retry'
       }
     }, delayMs => markSync('recovery', 'waiting', { reason: 'retry-delay', delayMs }))
-    const request = (force: boolean, workspaceReady = false) => {
+    const request = (force: boolean, workspaceReady = false, reasons: number = syncReasons.full) => {
       const state = latestRecovery.current
       const last = lastCloudCheck.current
       const unhealthy = !account || state.pushState?.account !== account || state.pushState.status !== 'done' ||
         state.pullState?.account !== account || state.pullState.status !== 'done' ||
         (state.recoveryState?.account === account && state.recoveryState.status !== 'done') ||
         !!state.cloudArchiveError || !!state.completionError
-      if (shouldRecoverSync({
+      if (reasons !== syncReasons.full || shouldRecoverSync({
         force, unhealthy: unhealthy || workspaceReady,
         pending: pendingRecoveryWork.current?.account === account && !!pendingRecoveryWork.current?.runnable,
         working: runner.running() || (!!account && (automaticFlushRunning.current.has(account) ||
@@ -1925,7 +1951,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         now: Date.now(),
       })) {
         markSync('request', runner.running() ? 'queued' : 'start')
-        runner.request(force)
+        runner.request(force, reasons)
       } else markSync('request', 'skipped', { reason: 'healthy-idle' })
     }
     requestRecovery.current = request

@@ -24,59 +24,80 @@ export function isRetryableSyncFailure(cause:unknown):boolean {
 const retryDelays = [5_000, 15_000, 30_000, 60_000]
 type RecoveryResult = 'retry' | 'paused' | void
 
-/** One active recovery, one coalesced request, and one foreground retry timer. */
+export const syncReasons = { full: 1, push: 2, pull: 4 } as const
+type RecoveryRequest = { force: boolean; reasons: number }
+function merge(a: RecoveryRequest | undefined, b: RecoveryRequest): RecoveryRequest {
+  return { force: !!a?.force || b.force, reasons: (a?.reasons ?? 0) | b.reasons }
+}
+
+/** One active recovery, one coalesced request, and one foreground retry timer.
+ * The runner may consume new non-forced hints before their stage starts;
+ * hints arriving during/after that stage are retained for the next pass. */
 export function createSyncRecovery(
-  run: (force: boolean, isCurrent: () => boolean) => Promise<RecoveryResult>,
+  run: (force: boolean, isCurrent: () => boolean, reasons: number, takeQueued: (mask: number) => number) => Promise<RecoveryResult>,
   onRetryScheduled: (delayMs: number) => void = () => {},
 ) {
   let disposed = false
   let running = false
-  let queued: boolean | undefined
-  let paused: boolean | undefined
+  let queued: RecoveryRequest | undefined
+  let paused: RecoveryRequest | undefined
   let failures = 0
   let timer: ReturnType<typeof setTimeout> | undefined
-  let scheduledForce = false
-  function scheduleRetry(force: boolean) {
+  let scheduled: RecoveryRequest | undefined
+  function takeQueued(mask: number) {
+    if (!queued || queued.force) return 0
+    const taken = queued.reasons & mask
+    const remaining = queued.reasons & ~mask
+    queued = remaining ? { force: false, reasons: remaining } : undefined
+    return taken
+  }
+  function scheduleRetry(next: RecoveryRequest) {
     if (disposed) return
-    if (timer !== undefined) { scheduledForce ||= force; return }
-    scheduledForce = force
+    scheduled = merge(scheduled, next)
+    if (timer !== undefined) return
     const delay = retryDelays[Math.min(failures++, retryDelays.length - 1)]
     onRetryScheduled(delay)
-    timer = setTimeout(() => request(scheduledForce), delay)
+    timer = setTimeout(() => {
+      const wake = scheduled
+      if (wake) request(wake.force, wake.reasons)
+    }, delay)
   }
-  function request(force: boolean) {
+  function request(force: boolean, reasons: number = syncReasons.full) {
     if (disposed) return
-    force = force || paused === true || (timer !== undefined && scheduledForce)
+    let next = merge(paused, { force, reasons })
+    if (scheduled) next = merge(scheduled, next)
     clearTimeout(timer)
     timer = undefined
     paused = undefined
+    scheduled = undefined
     if (running) {
-      queued = force || queued === true
+      queued = merge(queued, next)
       return
     }
     running = true
     void (async () => {
-      let next: boolean | undefined = force
+      let work: RecoveryRequest | undefined = next
       try {
-        while (!disposed && next !== undefined) {
+        while (!disposed && work !== undefined) {
           queued = undefined
           let result: RecoveryResult
-          try { result = await run(next, () => !disposed) } catch { result = 'retry' }
+          try { result = await run(work.force, () => !disposed, work.reasons, takeQueued) } catch { result = 'retry' }
           if (disposed) break
-          if (result === 'paused' && queued !== undefined) {
-            next = next || queued
+          const trailing = queued as RecoveryRequest | undefined
+          if (result === 'paused' && trailing) {
+            work = merge(work, trailing)
             continue
           }
           if (result === 'paused') {
-            paused = next || queued === true
+            paused = work
             break
           }
           if (result === 'retry') {
-            scheduleRetry(next || queued === true)
+            scheduleRetry(merge(trailing, work))
             break
           }
           failures = 0
-          next = queued
+          work = trailing
         }
       } finally {
         running = false
@@ -85,19 +106,21 @@ export function createSyncRecovery(
   }
   return {
     request,
-    retry() { if (!running) scheduleRetry(false) },
+    retry() { if (!running) scheduleRetry({ force: false, reasons: syncReasons.full }) },
     running: () => running,
     waiting: () => paused !== undefined || timer !== undefined,
     suspend() {
-      if (timer !== undefined) paused = scheduledForce || paused === true
+      if (scheduled) paused = merge(paused, scheduled)
       clearTimeout(timer)
       timer = undefined
+      scheduled = undefined
     },
     dispose() {
       disposed = true
       clearTimeout(timer)
       queued = undefined
       paused = undefined
+      scheduled = undefined
     },
   }
 }

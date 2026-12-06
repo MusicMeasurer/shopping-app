@@ -633,3 +633,29 @@ it('AR-2 leaves automatic Auth dormant and fences a verification on suspension',
   expect(verify).toHaveBeenCalledOnce()
   controller.dispose()
 })
+
+it('hands off a verified admission only while the same auth and caller scope are current', async () => {
+  vi.useFakeTimers()
+  try {
+    const fresh = { ...session, expires_at: Date.now() / 1000 + 60 }
+    const fake = fakeClient(fresh)
+    const verify = vi.fn(async () => id)
+    const controller = createAuthController(fake.client, () => {}, undefined, verify)
+    let current = true
+    let proof: (() => boolean) | undefined
+    expect(await controller.recheckSession(id, () => current, value => { proof = value })).toBe(true)
+    expect(proof?.()).toBe(true)
+    expect(verify).toHaveBeenCalledOnce()
+    current = false
+    expect(proof?.()).toBe(false)
+    current = true
+    fake.notify('TOKEN_REFRESHED', { ...fresh, access_token: 'new-token' })
+    expect(proof?.()).toBe(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await controller.recheckSession(id, () => current, value => { proof = value })).toBe(true)
+    expect(proof?.()).toBe(true)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(proof?.()).toBe(false)
+    controller.dispose()
+  } finally { vi.useRealTimers() }
+})

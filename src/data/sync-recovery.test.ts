@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createSyncPullRequests, createSyncRecovery, shouldRecoverSync, type ResumeConditions, type SyncPullOutcome } from './sync-recovery'
+import { createSyncPullRequests, createSyncRecovery, shouldRecoverSync, syncReasons, type ResumeConditions, type SyncPullOutcome } from './sync-recovery'
 
 const healthy: ResumeConditions = {
   force: false, unhealthy: false, pending: false, working: false, deferred: false,
@@ -124,4 +124,41 @@ describe('pull request ownership', () => {
     expect(await first).toBe('cancelled')
     expect(run).toHaveBeenCalledOnce()
   })
+})
+
+it('merges queue and feed hints before their stage but retains a hint arriving during the read', async () => {
+  const seen: number[] = []
+  let resumeAuth!: () => void
+  let resumePull!: () => void
+  const runner = createSyncRecovery(async (_force, _current, reasons, takeQueued) => {
+    seen.push(reasons)
+    if (seen.length !== 1) return
+    await new Promise<void>(resolve => { resumeAuth = resolve })
+    expect(takeQueued(syncReasons.push | syncReasons.pull)).toBe(syncReasons.push | syncReasons.pull)
+    await new Promise<void>(resolve => { resumePull = resolve })
+  })
+  runner.request(false)
+  runner.request(false, syncReasons.push)
+  runner.request(false, syncReasons.pull)
+  resumeAuth()
+  await vi.waitFor(() => expect(resumePull).toBeTypeOf('function'))
+  runner.request(false, syncReasons.pull)
+  resumePull()
+  await vi.waitFor(() => expect(runner.running()).toBe(false))
+  expect(seen).toEqual([syncReasons.full, syncReasons.pull])
+})
+it('never consumes a forced manual request as an incidental feed hint', async () => {
+  let release!: () => void
+  const seen: boolean[] = []
+  const runner = createSyncRecovery(async (force, _current, _reasons, takeQueued) => {
+    seen.push(force)
+    if (seen.length !== 1) return
+    await new Promise<void>(resolve => { release = resolve })
+    expect(takeQueued(syncReasons.full | syncReasons.pull)).toBe(0)
+  })
+  runner.request(false, syncReasons.pull)
+  runner.request(true)
+  release()
+  await vi.waitFor(() => expect(runner.running()).toBe(false))
+  expect(seen).toEqual([false, true])
 })

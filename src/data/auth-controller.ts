@@ -218,8 +218,10 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
   // verified the expected account. A retained workspace is not that proof.
   // Bound the whole check, including SDK storage-lock waits; late results
   // cannot publish a view or authorize queue processing.
-  async function recheckSession(expectedAccountId: string, isCurrent: () => boolean = () => true): Promise<boolean> {
+  async function recheckSession(expectedAccountId: string, isCurrent: () => boolean = () => true,
+    onProof?: (stillVerified: () => boolean) => void): Promise<boolean> {
     const finish = beginSync('session')
+    let proof: (() => boolean) | undefined
     let expired = false
     let timeout: ReturnType<typeof setTimeout> | undefined
     const valid = () => !expired && active && !signingOut && !intentionallySignedOut && !guard?.isPending() && isCurrent()
@@ -243,6 +245,14 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
         const confirmed = await resolveSession(data.session, startedAt, valid)
         if (!valid()) return false
         if (generation !== startedAt) continue
+        if (confirmed === expectedAccountId && verifyIdentity && data.session?.expires_at !== undefined) {
+          // A short-lived admission proof, never a stored authorization cache.
+          // It is bound to the exact observed session generation and caller scope.
+          const until = Math.min(data.session.expires_at * 1000, Date.now() + sessionTimeoutMs)
+          proof = () => active && automatic && !signingOut && !intentionallySignedOut && !guard?.isPending() &&
+            generation === startedAt && view.status === 'account' && view.accountId === expectedAccountId &&
+            Date.now() < until && isCurrent()
+        }
         return confirmed === expectedAccountId
       }
       return false
@@ -256,6 +266,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
         }, sessionTimeoutMs) }),
       ])
       finish(expired ? 'timeout' : result ? 'ok' : 'rejected')
+      if (result && proof?.()) onProof?.(proof)
       return result
     } catch {
       finish('error')
