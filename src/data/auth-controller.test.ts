@@ -609,3 +609,27 @@ it('rejects a revoked refresh session and ignores stale SDK notifications after 
   expect(controller.status()).toBe('account')
   controller.dispose()
 })
+
+it('AR-2 leaves automatic Auth dormant and fences a verification on suspension', async () => {
+  const fake = fakeClient(session)
+  const subscribe = vi.spyOn(fake.client, 'onAuthStateChange')
+  const views: AuthView[] = []
+  let resolve!: (account: string) => void
+  const verify = vi.fn(() => new Promise<string>(r => { resolve = r }))
+  const controller = createAuthController(fake.client, view => views.push(view), undefined, verify,
+    undefined, undefined, { automatic: false, initialView: { status:'guest' } })
+  expect(subscribe).not.toHaveBeenCalled()
+  expect(fake.client.getSession).not.toHaveBeenCalled()
+  controller.setAutomatic(true)
+  expect(subscribe).toHaveBeenCalledOnce()
+  const pending = controller.initialize()
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce())
+  controller.setAutomatic(false)
+  expect(fake.unsubscribe).toHaveBeenCalledOnce()
+  resolve(id)
+  await pending
+  expect(views.some(view => view.status === 'account')).toBe(false)
+  fake.notify('TOKEN_REFRESHED', session)
+  expect(verify).toHaveBeenCalledOnce()
+  controller.dispose()
+})

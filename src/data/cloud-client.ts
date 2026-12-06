@@ -64,14 +64,17 @@ export function createCloudClient(
   url: string | undefined = import.meta.env.VITE_SUPABASE_URL,
   key: string | undefined = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
   mode: 'workspace' | 'email-code' | 'installation' = 'workspace',
+  managed?: { permits: () => boolean },
 ): SupabaseClient | null {
   const config = parseCloudConfig(url, key)
   if (!config) return null
+  const bounded = fetchWithCloudTimeout(new URL(config.url).origin, globalThis.fetch.bind(globalThis))
   return createClient(config.url, config.publishableKey, {
-    global: { fetch: fetchWithCloudTimeout(new URL(config.url).origin, globalThis.fetch.bind(globalThis)) },
+    global: { fetch: managed ? (input, init) => managed.permits() ? bounded(input, init)
+      : Promise.reject(new TypeError('Cloud workspace suspended')) : bounded },
     auth: {
       persistSession: mode === 'workspace',
-      autoRefreshToken: mode === 'workspace',
+      autoRefreshToken: mode === 'workspace' && !managed,
       detectSessionInUrl: mode === 'workspace',
       ...(mode !== 'workspace' ? { storageKey: 'shopping-auth-' + mode + '-' + crypto.randomUUID() } : {}),
     },
@@ -81,4 +84,73 @@ export function createCloudClient(
 /** Email confirmation and password recovery use a throwaway, in-memory session. */
 export function createAccountEmailClient() {
   return createCloudClient(undefined, undefined, 'email-code')
+}
+
+/** A single persisted workspace client, constructed only on first permitted
+ * cloud use. Supabase itself registers an INITIAL_SESSION subscriber during
+ * construction, so skipAutoInitialize alone is not a cold-local guarantee.
+ * The proxy exposes the SDK methods bound to that one instance. */
+type WorkspaceLifecycle = { active(value: boolean): void; explicit(): () => void }
+const workspaceLifecycles = new WeakMap<SupabaseClient, WorkspaceLifecycle>()
+const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
+
+export function createDeferredWorkspaceClient(
+  url: string | undefined = import.meta.env.VITE_SUPABASE_URL,
+  key: string | undefined = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+): SupabaseClient | null {
+  const config = parseCloudConfig(url, key)
+  if (!config) return null
+  let sdk: SupabaseClient | undefined
+  let ready: Promise<unknown> | undefined
+  let active = false, explicit = 0, revision = 0
+  const permits = () => visible() && (active || explicit > 0)
+  function applyRefresh() {
+    const current = ++revision, instance = sdk
+    if (!instance) return
+    if (!active || !visible()) {
+      // Remove the SDK visibility handler as well as its timer. Do not sign
+      // out, discard the persisted session, or recreate the Auth client.
+      void instance.auth.stopAutoRefresh().catch(() => {})
+      instance.realtime.disconnect()
+    }
+    void ready?.then(async () => {
+      if (current !== revision) return
+      if (active && visible()) await instance.auth.startAutoRefresh()
+      else await instance.auth.stopAutoRefresh()
+      // startAutoRefresh itself is asynchronous; an intervening suspension
+      // must not leave the ticker armed.
+      if (current !== revision && (!active || !visible())) await instance.auth.stopAutoRefresh()
+    }).catch(() => {})
+  }
+  const proxy = new Proxy({} as SupabaseClient, {
+    get(_target, property) {
+      if (!sdk) {
+        if (!permits()) throw new Error('Cloud workspace is not activated')
+        sdk = createCloudClient(config.url, config.publishableKey, 'workspace', { permits })!
+        ready = sdk.auth.initialize()
+        applyRefresh()
+      }
+      const value = Reflect.get(sdk, property, sdk)
+      return typeof value === 'function' ? value.bind(sdk) : value
+    },
+  })
+  workspaceLifecycles.set(proxy, {
+    active(value) {
+      if (active === value) return
+      active = value
+      applyRefresh()
+    },
+    explicit() {
+      explicit++
+      let released = false
+      return () => { if (!released) { released = true; explicit-- } }
+    },
+  })
+  return proxy
+}
+export function setWorkspaceCloudActive(client: SupabaseClient | null, active: boolean) {
+  if (client) workspaceLifecycles.get(client)?.active(active)
+}
+export function beginWorkspaceCloudAction(client: SupabaseClient | null): () => void {
+  return client ? workspaceLifecycles.get(client)?.explicit() ?? (() => {}) : () => {}
 }

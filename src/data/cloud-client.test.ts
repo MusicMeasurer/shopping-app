@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createCloudClient, fetchWithCloudTimeout } from './cloud-client'
+import { createCloudClient, createDeferredWorkspaceClient, fetchWithCloudTimeout } from './cloud-client'
 import { exportAuthStages } from './auth-flow-diagnostics'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -76,4 +76,15 @@ it('distinguishes a deadline before headers from an HTTP success without reading
     expect(raw).not.toContain('private')
     expect(raw).not.toContain('supabase.co')
   } finally { spy.mockRestore() }
+})
+
+it('AR-2 creates no SDK or transport before a permitted workspace action', () => {
+  const fetcher = vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch', fetcher)
+  const client = createDeferredWorkspaceClient('https://example.supabase.co','sb_publishable_test')
+  expect(client).not.toBeNull()
+  expect(fetcher).not.toHaveBeenCalled()
+  expect(() => client!.auth).toThrow('not activated')
+  expect(fetcher).not.toHaveBeenCalled()
+  expect(createDeferredWorkspaceClient(undefined,undefined)).toBeNull()
 })

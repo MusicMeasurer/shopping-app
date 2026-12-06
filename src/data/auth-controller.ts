@@ -20,7 +20,7 @@ export interface AuthClient {
  * Adapter around Supabase Auth. No user ID may be supplied by the UI.
  * An auth event is only a local UI signal; Supabase RLS remains authoritative.
  */
-export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate) => Promise<string | null>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void) {
+export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate) => Promise<string | null>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void, options: { automatic?: boolean; initialView?: AuthView } = {}) {
   let active = true
   let generation = 0
   let pendingSignOut: ReturnType<AuthClient['signOut']> | undefined
@@ -37,7 +37,9 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     pendingRead = { generation, task }
     return task
   }
-  let view: AuthView = { status: 'checking' }
+  let view: AuthView = options.initialView ?? { status: 'checking' }
+  let automatic = options.automatic !== false
+  let subscription: { unsubscribe(): void } | undefined
   // Share only a currently pending verification of the exact candidate in
   // this controller generation. No positive/negative result cache. Each
   // caller still independently checks its generation, guard and deadline.
@@ -108,9 +110,10 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       if (valid() && !sameAccount) await restoreLocal(session, valid, true)
     }
   }
-  const subscription = client.onAuthStateChange((event, session) => {
+  function subscribe() {
+    subscription = client.onAuthStateChange((event, session) => {
     markAuthStage(event === 'SIGNED_OUT' || event === 'USER_DELETED' ? 'auth_event_signed_out' : 'auth_event')
-    if (signingOut || guard?.isPending() || intentionallySignedOut) return
+    if (!automatic || !active || signingOut || guard?.isPending() || intentionallySignedOut) return
     if (event === 'INITIAL_SESSION' && verifyIdentity && initialization) return
     generation++
     if (event === 'SIGNED_OUT' || event === 'USER_DELETED') {
@@ -118,10 +121,20 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       emit(transitionAuthView(view, { type: 'SIGNED_OUT' }))
     } else {
       const startedAt = generation
-      if (verifyIdentity) setTimeout(() => { void resolveSession(session, startedAt) }, 0)
+      if (verifyIdentity) setTimeout(() => { if (automatic && active && generation === startedAt) void resolveSession(session, startedAt) }, 0)
       else void resolveSession(session, startedAt)
     }
-  }).data.subscription
+    }).data.subscription
+  }
+  if (automatic) subscribe()
+  function setAutomatic(enabled: boolean) {
+    if (!active || automatic === enabled) return
+    automatic = enabled
+    generation++
+    pendingIdentity = undefined
+    if (enabled) subscribe()
+    else { subscription?.unsubscribe(); subscription = undefined }
+  }
 
   function initialize() {
     markAuthStage('initialize')
@@ -255,6 +268,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
 
   return {
     initialize,
+    setAutomatic,
     status: () => view.status,
     confirmSession,
     recheckSession,
@@ -327,7 +341,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     dispose() {
       active = false
       pendingIdentity = undefined
-      subscription.unsubscribe()
+      subscription?.unsubscribe()
     },
   }
 }
