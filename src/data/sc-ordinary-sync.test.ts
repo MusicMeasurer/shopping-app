@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto'
 import { describe,it,expect,vi } from 'vitest'
 import { createStorage } from './storage'
+import { createItem } from '../domain/shopping'
 import { cloudAwareItemStore } from './cloud-aware-item-store'
 import { admitScPush, flushScOrdinary } from './sc-ordinary-sync'
 import { ScUpdateRequired, type ScCommand } from './sc-ordinary-contract'
@@ -222,6 +223,22 @@ describe('AR-1 SC Push admission',()=>{
       const wrong=vi.fn(async()=>uuid())
       await expect(admitScPush(f.db,f.account,()=>true,wrong)).rejects.toThrow('Account changed')
     }finally{await f.db.close()}
+  })
+  it('admits archive-only transfers even without ordinary queue work',async()=>{
+    const account=uuid(),db=createStorage('ar1-archive-'+uuid(),true)
+    try{
+      const source=await db.migrateLegacyGuestToProfile()
+      await db.markGuestCutoverReady()
+      await db.saveProfileItem(source,createItem('groceries','Чай'))
+      await db.completeProfileList(source,'groceries',uuid(),Date.now())
+      const {activeProfileId:target}=await db.ensureVerifiedAccountProfile(account)
+      await db.deleteLocalProfile(source,source,{archiveCount:1,hasMarked:false,target:{id:target,accountId:account}})
+      expect(await db.readScQueue(account)).toEqual([])
+      expect(await db.readGuestImports(account)).toMatchObject([{archiveOnly:true,lists:[],items:[]}])
+      const verify=vi.fn(async()=>account)
+      expect(await admitScPush(db,account,()=>true,verify)).toBe(true)
+      expect(verify).toHaveBeenCalledOnce()
+    }finally{await db.close()}
   })
   it('does not verify after scope loss during local read and does not admit a late proof',async()=>{
     let active=true
