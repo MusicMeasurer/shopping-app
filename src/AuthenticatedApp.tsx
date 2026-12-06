@@ -681,7 +681,6 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const accountId = currentAccount
     let disposed = false
     const pulledRevisions = new Map<string, number>()
-    let pullFailed = false
     const reads = createSyncPullRequests(read)
     function refresh(mode: 'all' | 'changed' = 'all', invalidate = true) {
       if (!client || disposed || !navigator.onLine || localBrowsingRef.current) return
@@ -707,7 +706,6 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       let imported = 0
       let failed = false
       let retryable = false
-      let pulling = false
       const started = performance.now()
       let stage = 'session'
       let requests = 0
@@ -724,6 +722,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const beforeFeed=await storage.readAccountFeedPosition(accountId)
         if (!stillActive()) return
         if (beforeFeed !== undefined || storage.scOrdinary) {
+          setPullState({ account: accountId, status: 'syncing' })
           const pulled=await (storage.scOrdinary?serializeAccountItemFlush(storage,accountId,()=>pullSemanticAccountFeed(client,storage,accountId,stillActive,()=>requests++,true)):pullAccountFeed(client, storage, accountId, stillActive, () => requests++))
           if(storage.scOrdinary&&!pulled)throw new ScUpdateRequired()
           if (!stillActive()) return
@@ -737,7 +736,6 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           setWorkspaceRevision(value => value + 1)
           if(!storage.scOrdinary&&recheckWork.current?.accountId===accountId&&recheckWork.current.pending&&
             await storage.readAccountFeedPosition(accountId)!==beforeFeed&&stillActive())void processListOperations(accountId)
-          pulling = true
           return
         }
         stage = 'session'
@@ -762,7 +760,6 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           (mode === 'all' || pulledRevisions.get(row.id) !== row.revision))
         if (!stillActive() || !toPull.length) return
         stage = 'list-items'
-        pulling = true
         setPullState({ account: accountId, status: 'syncing' })
         setDismissedSyncError(false)
         for (const row of toPull) {
@@ -818,8 +815,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             lastCloudCheck.current = { accountId, at: Date.now() }
           }
         }
-        if (stillActive() && (pulling || failed || pullFailed || mode === 'all')) {
-          pullFailed = failed
+        if (stillActive()) {
           setPullState({ account: accountId, status: failed ? 'error' : 'done' })
           if (imported > 0) setWorkspaceRevision(value => value + 1)
           if (failed) setCloudRefreshStatus(imported > 0
@@ -829,7 +825,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         }
       }
       })().then(() => outcome).finally(() => {
-        if (stillActive() && pullRunningFor.current === accountId) pullRunningFor.current = null
+        if (!disposed && pullRunningFor.current === accountId) pullRunningFor.current = null
       })
       return task
     }
@@ -1822,7 +1818,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const account = workspaceAccount
     const stillCurrent = () => latestRecovery.current.workspaceAccount === account &&
       !latestRecovery.current.busy && !latestRecovery.current.signOutError && !latestRecovery.current.booting
-    const runner = createSyncRecovery(async (force, isCurrent, reasons, takeQueued) => {
+    let archiveRequestedGeneration: number | undefined
+    const runner = createSyncRecovery(async (force, isCurrent, reasons, takeQueued, retain) => {
       const state = latestRecovery.current
       const status = controller.status()
       if (state.workspaceAccount !== account || state.signOutError ||
@@ -1845,7 +1842,6 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         return 'paused'
       }
       const valid = () => isCurrent() && stillCurrent()
-      const generation = scopeGeneration.current
       const full = force || !!(reasons & syncReasons.full) || checkingSavedSession || preparingProfile
       const finish = beginSync('recovery')
       if (full) setRecoveryState({ account, status: 'checking' })
@@ -1880,6 +1876,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           finish('deferred', { reason: 'profile-not-ready' })
           return 'paused'
         }
+        // A ready transition can occur during the Auth check. Bind the work
+        // generation only after both identity and durable readiness agree.
+        const generation = scopeGeneration.current
         const canSync = () => valid() && activeAccount.current === account && scopeGeneration.current === generation &&
           navigator.onLine && document.visibilityState === 'visible'
         // Reuse a server-confirmed proof only for admission inside this cycle.
@@ -1901,11 +1900,20 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         }
         const queuedPull = takeQueued(syncReasons.pull | (full ? syncReasons.full : 0))
         const needPull = full || sent === 'changed' || !!((reasons | queuedPull) & syncReasons.pull)
+        if (needPull) retain(syncReasons.pull)
         const pulled = canSync() && needPull ? await requestCloudRefresh.current?.(false) : undefined
         if (canSync() && full) {
+          // A cached offline archive is not the first cloud read of this
+          // generation; preserve the readiness read without a second owner.
           const latest = latestRecovery.current
-          if (force || latest.cloudArchiveError || latest.cloudArchives === null)
+          if (archiveRequestedGeneration !== generation || force || latest.cloudArchiveError || latest.cloudArchives === null) {
+            archiveRequestedGeneration = generation
             void latest.loadCloudArchive(false, verify)
+          }
+          // Non-forced lifecycle wakes in the same live generation are
+          // already covered by this successful Pull; actual feed/queue
+          // hints and forced reconnect/manual requests remain queued.
+          if (pulled === 'done') takeQueued(syncReasons.full)
         }
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!canSync()) {
@@ -1917,7 +1925,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (listWork === 'retry' || sent === 'retry' || sent === 'error') {
           if (full) setRecoveryState({ account, status: 'error' })
           finish('error', { reason: 'write-failed' })
-          return listWork === 'retry' || sent === 'retry' ? 'retry' : undefined
+          return listWork === 'retry' || sent === 'retry' || (needPull && pulled !== 'done' && pulled !== 'error') ? 'retry' : undefined
         }
         if (needPull && pulled !== 'done') {
           if (full) setRecoveryState({ account, status: 'error' })

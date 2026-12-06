@@ -34,7 +34,7 @@ function merge(a: RecoveryRequest | undefined, b: RecoveryRequest): RecoveryRequ
  * The runner may consume new non-forced hints before their stage starts;
  * hints arriving during/after that stage are retained for the next pass. */
 export function createSyncRecovery(
-  run: (force: boolean, isCurrent: () => boolean, reasons: number, takeQueued: (mask: number) => number) => Promise<RecoveryResult>,
+  run: (force: boolean, isCurrent: () => boolean, reasons: number, takeQueued: (mask: number) => number, retain: (mask: number) => void) => Promise<RecoveryResult>,
   onRetryScheduled: (delayMs: number) => void = () => {},
 ) {
   let disposed = false
@@ -44,9 +44,12 @@ export function createSyncRecovery(
   let failures = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let scheduled: RecoveryRequest | undefined
+  let retained = 0
+  function retain(mask: number) { retained |= mask }
   function takeQueued(mask: number) {
     if (!queued || queued.force) return 0
     const taken = queued.reasons & mask
+    retain(taken)
     const remaining = queued.reasons & ~mask
     queued = remaining ? { force: false, reasons: remaining } : undefined
     return taken
@@ -80,10 +83,12 @@ export function createSyncRecovery(
       try {
         while (!disposed && work !== undefined) {
           queued = undefined
+          retained = 0
           let result: RecoveryResult
-          try { result = await run(work.force, () => !disposed, work.reasons, takeQueued) } catch { result = 'retry' }
+          try { result = await run(work.force, () => !disposed, work.reasons, takeQueued, retain) } catch { result = 'retry' }
           if (disposed) break
           const trailing = queued as RecoveryRequest | undefined
+          work = { ...work, reasons: work.reasons | retained }
           if (result === 'paused' && trailing) {
             work = merge(work, trailing)
             continue

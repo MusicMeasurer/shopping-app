@@ -1315,3 +1315,33 @@ test('AR-2 cold local restart with a saved session makes no cloud requests until
   await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
   expect(calls.slice(before).some(call => call.path === '/auth/v1/user')).toBe(true)
 })
+
+test('AR-3 repeated lifecycle wakes join a held recovery pull without a redundant read', async ({page}) => {
+  await page.clock.install()
+  await openItemSyncFixture(page)
+  const sync = page.locator('.profile-menu-trigger [data-sync]')
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await page.clock.runFor(400)
+  let pulls = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route(`**${fixturePath}/rest/v1/rpc/pull_e4_account_changes**`, async route => {
+    pulls++
+    if (pulls === 1) await gate
+    await route.fallback()
+  })
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await expect.poll(() => pulls,{timeout:REMOTE_UPDATE_TIMEOUT}).toBe(1)
+    await expect(sync).toHaveAttribute('data-sync','syncing')
+    for (let i=0;i<5;i++) {
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await page.clock.runFor(25)
+    }
+    expect(pulls).toBe(1)
+    release()
+    await expect(sync).toHaveAttribute('data-sync','synced',{timeout:REMOTE_UPDATE_TIMEOUT})
+    await page.clock.runFor(400)
+    expect(pulls).toBe(1)
+  } finally { release() }
+})

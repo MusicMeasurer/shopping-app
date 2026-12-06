@@ -162,3 +162,27 @@ it('never consumes a forced manual request as an incidental feed hint', async ()
   await vi.waitFor(() => expect(runner.running()).toBe(false))
   expect(seen).toEqual([false, true])
 })
+
+it('retains accepted and implicit read reasons through a failed or paused pass', async () => {
+  vi.useFakeTimers()
+  try {
+    let release!: () => void
+    const seen: number[] = []
+    const runner = createSyncRecovery(async (_force, _current, reasons, takeQueued, retain) => {
+      seen.push(reasons)
+      if (seen.length === 1) {
+        await new Promise<void>(resolve => { release = resolve })
+        expect(takeQueued(syncReasons.pull)).toBe(syncReasons.pull)
+        retain(syncReasons.push)
+        return 'retry'
+      }
+    })
+    runner.request(false, syncReasons.push)
+    runner.request(false, syncReasons.pull)
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(seen).toEqual([syncReasons.push, syncReasons.push | syncReasons.pull])
+    runner.dispose()
+  } finally { vi.useRealTimers() }
+})
