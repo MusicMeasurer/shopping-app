@@ -132,8 +132,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const [loadedArchive, setLoadedArchive] = useState<{ accountId: string; snapshots: CloudArchiveCompletion[] } | null>(null)
   const [cloudArchiveError, setCloudArchiveError] = useState('')
   const [cloudArchiveBusy, setCloudArchiveBusy] = useState(false)
-  const archiveWorkers = useRef(new Map<string, Promise<void>>())
-  const archiveRefreshRequested = useRef(new Set<string>())
+  const archiveWorkers = useRef(new Map<string, { generation: number; task: Promise<void> }>())
+  const archiveRefreshRequested = useRef(new Map<string, number>())
   const [completionNotice, setCompletionNotice] = useState<(ListActionMessage & { accountId: string })>()
   const [completionError, setCompletionError] = useState('')
   const [completionPreflight, setCompletionPreflight] = useState('')
@@ -511,7 +511,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           }
           return
         }
+        if (!stillActive()) return
         if (await verifiedAccountId(client) !== accountId) throw new Error('Account could not be verified')
+        if (!stillActive()) return
         do {
           if (await storage.readAccountFeedPosition(accountId) !== undefined) {
             await flushAccountBatch(storage, client, accountId, () => stillActive(),
@@ -668,7 +670,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const pulledRevisions = new Map<string, number>()
     let pullFailed = false
     function refresh(mode: 'all' | 'changed' = 'all'): Promise<void> | undefined {
-      if (!client || disposed || !navigator.onLine) return
+      if (!client || disposed || !navigator.onLine || localBrowsingRef.current) return
       if (document.visibilityState === 'hidden') {
         deferredCloudRefresh.current = accountId
         return
@@ -700,6 +702,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const stillActive = () => !disposed && activeAccount.current === accountId
         stage = 'account-feed'
         const beforeFeed=await storage.readAccountFeedPosition(accountId)
+        if (!stillActive()) return
         if (beforeFeed !== undefined || storage.scOrdinary) {
           const pulled=await (storage.scOrdinary?serializeAccountItemFlush(storage,accountId,()=>pullSemanticAccountFeed(client,storage,accountId,stillActive,()=>requests++,true)):pullAccountFeed(client, storage, accountId, stillActive, () => requests++))
           if(storage.scOrdinary&&!pulled)throw new ScUpdateRequired()
@@ -723,6 +726,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const [mappings, completions, merges] = await Promise.all([
           storage.readAccountListMappings(accountId), storage.readAccountCompletions(accountId), storage.readQueuedListMerges(accountId),
         ])
+        if (!stillActive()) return
         stage = 'list-index'
         const owned = await fetchCloudListMetadata(client, accountId)
         const mappingsByRemoteId = new Map(mappings.map(mapping => [mapping.remoteListId, mapping]))
@@ -1442,7 +1446,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const running = completionWorkers.current.get(accountId)
     if (running) return onlyListId ? running.then(() => processListOperations(accountId, onlyListId)) : running
     setCompletionBusy(true)
-    const stillActive = () => activeAccount.current === accountId
+    const generation = scopeGeneration.current
+    const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation
     let createdDrafts = false
     let retry = false
     const task = (async (): Promise<void> => {
@@ -1722,8 +1727,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation
     const running = archiveWorkers.current.get(accountId)
     if (running) {
-      if (refresh || !cloudArchives) archiveRefreshRequested.current.add(accountId)
-      return running
+      if (refresh || running.generation !== generation) archiveRefreshRequested.current.set(accountId, generation)
+      return running.task
     }
     setCloudArchiveBusy(true)
     setCloudArchiveError('')
@@ -1750,13 +1755,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     } finally { finishArchive(archiveOutcome) }
     })().finally((): void | Promise<void> => {
       archiveWorkers.current.delete(accountId)
-      const requested = archiveRefreshRequested.current.delete(accountId)
+      const requested = archiveRefreshRequested.current.get(accountId)
+      archiveRefreshRequested.current.delete(accountId)
       if (activeAccount.current === accountId) {
         setCloudArchiveBusy(false)
-        if (requested) return latestRecovery.current.loadCloudArchive()
+        if (requested === scopeGeneration.current) return latestRecovery.current.loadCloudArchive()
       }
     })
-    archiveWorkers.current.set(accountId, task)
+    archiveWorkers.current.set(accountId, { generation, task })
     return task
   }
   useEffect(() => {

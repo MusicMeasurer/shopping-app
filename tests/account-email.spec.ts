@@ -1279,6 +1279,15 @@ test('AR-2 cold local restart with a saved session makes no cloud requests until
   await page.getByLabel('Что нужно купить?',{exact:false}).fill('Локальная покупка AR-2')
   await page.getByRole('button',{name:'Добавить товар'}).click()
   await expect(page.getByRole('checkbox',{name:'Локальная покупка AR-2'})).toBeVisible()
+  const warmBefore = calls.length
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('online'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))
+  })
+  await page.clock.install()
+  await page.clock.runFor(65000)
+  expect(calls.slice(warmBefore)).toEqual([])
   // Force a cold document without the old sessionStorage preference.
   // Expire only this synthetic fixture's cached token to expose an SDK
   // initialization/refresh that would otherwise be invisible on startup.
@@ -1299,11 +1308,10 @@ test('AR-2 cold local restart with a saved session makes no cloud requests until
     document.dispatchEvent(new Event('visibilitychange'))
     window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))
   })
-  await page.clock.install()
   await page.clock.runFor(65000)
   expect(calls.slice(before)).toEqual([])
   await profile.click()
-  await page.getByRole('group',{name:'Локальные профили'}).getByRole('button',{name:'Локальная копия аккаунта '+email,exact:true}).click()
+  await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
   await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
   expect(calls.slice(before).some(call => call.path === '/auth/v1/user')).toBe(true)
 })
