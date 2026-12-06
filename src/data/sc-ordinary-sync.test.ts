@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto'
 import { describe,it,expect,vi } from 'vitest'
 import { createStorage } from './storage'
 import { cloudAwareItemStore } from './cloud-aware-item-store'
-import { flushScOrdinary } from './sc-ordinary-sync'
+import { admitScPush, flushScOrdinary } from './sc-ordinary-sync'
 import { ScUpdateRequired, type ScCommand } from './sc-ordinary-contract'
 
 const uuid=()=>crypto.randomUUID()
@@ -203,4 +203,44 @@ it('SC-6: editor saves its changed fields and a no-op does not hold a different 
       expect.objectContaining({ id: other.id, listId: otherList, name: other.name }),
     ]))
   } finally { await f.db.close() }
+})
+
+describe('AR-1 SC Push admission',()=>{
+  it('does not verify an empty account; checks queued and claimed work only for its owner',async()=>{
+    const f=await setup()
+    try{
+      const verify=vi.fn(async()=>f.account)
+      expect(await admitScPush(f.db,f.account,()=>true,verify)).toBe(false)
+      expect(verify).not.toHaveBeenCalled()
+      await f.db.saveScItemChanges(f.account,[f.base])
+      expect(await admitScPush(f.db,uuid(),()=>true,verify)).toBe(false)
+      expect(verify).not.toHaveBeenCalled()
+      expect(await admitScPush(f.db,f.account,()=>true,verify)).toBe(true)
+      await f.db.claimScBatch(f.account,new Set(),undefined,undefined,()=>true)
+      expect(await admitScPush(f.db,f.account,()=>true,verify)).toBe(true)
+      expect(verify).toHaveBeenCalledTimes(2)
+      const wrong=vi.fn(async()=>uuid())
+      await expect(admitScPush(f.db,f.account,()=>true,wrong)).rejects.toThrow('Account changed')
+    }finally{await f.db.close()}
+  })
+  it('does not verify after scope loss during local read and does not admit a late proof',async()=>{
+    let active=true
+    const storage={hasAccountSyncWork:vi.fn(async()=>{active=false;return true})}
+    const verify=vi.fn(async()=>{active=false;return 'account'})
+    expect(await admitScPush(storage,'account',()=>active,verify)).toBe(false)
+    expect(verify).not.toHaveBeenCalled()
+    active=true
+    storage.hasAccountSyncWork.mockResolvedValue(true)
+    expect(await admitScPush(storage,'account',()=>active,verify)).toBe(false)
+    expect(verify).toHaveBeenCalledOnce()
+  })
+  it('keeps explicit scoped retry admission and propagates local read failure',async()=>{
+    const storage={hasAccountSyncWork:vi.fn(async()=>false)}
+    const verify=vi.fn(async()=> 'account')
+    expect(await admitScPush(storage,'account',()=>true,verify,true)).toBe(true)
+    expect(storage.hasAccountSyncWork).not.toHaveBeenCalled()
+    storage.hasAccountSyncWork.mockRejectedValueOnce(new Error('storage unavailable'))
+    await expect(admitScPush(storage,'account',()=>true,verify)).rejects.toThrow('storage unavailable')
+    expect(verify).toHaveBeenCalledOnce()
+  })
 })

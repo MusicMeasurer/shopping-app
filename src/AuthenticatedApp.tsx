@@ -1,4 +1,4 @@
-import { flushScOrdinary } from './data/sc-ordinary-sync'
+import { admitScPush, flushScOrdinary } from './data/sc-ordinary-sync'
 import { ScUpdateRequired } from './data/sc-ordinary-contract'
 import { createLateOperationActions, reconsiderLateItemDelete } from './data/late-operation-review'
 import { enqueueCandidateCompletion, primeListIntentOrigin } from './data/list-intent-enqueue'
@@ -393,9 +393,7 @@ export function AuthenticatedApp({ storage, client }: { storage: Storage; client
   const automaticFlushRunning = useRef(new Map<string, Promise<'done' | 'retry' | 'error' | 'cancelled'>>())
   const flushRequested = useRef(new Set<string>())
   async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string){
-    if(!stillActive())return false
-    if(await verifiedAccountId(connection)!==accountId)throw new Error('Account changed')
-    if(!stillActive())return false
+    if(!await admitScPush(storage,accountId,stillActive,()=>verifiedAccountId(connection),!!(onlyListId||onlyItemId)))return false
     let reconciled=false
     try{
       if(!onlyListId&&!onlyItemId){

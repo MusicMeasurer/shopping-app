@@ -5,6 +5,20 @@ import { serializeAccountItemFlush } from './account-sync'
 import { parseAccountFeedSnapshot, type AccountFeedChange } from './account-feed'
 import { parseScBatch, ScUpdateRequired, type ScClaim, type ScReceipt } from './sc-ordinary-contract'
 
+/** Empty automatic Push is a local no-op. Explicit scoped retry keeps its
+ * existing admission checks. Recheck scope after every asynchronous boundary;
+ * the caller's coalesced follow-up handles work queued during the read. */
+export async function admitScPush(storage:Pick<Storage,'hasAccountSyncWork'>,accountId:string,
+  isActive:()=>boolean,verify:()=>Promise<string|null>,scoped=false):Promise<boolean>{
+  if(!isActive())return false
+  if(!scoped&&!await storage.hasAccountSyncWork(accountId))return false
+  if(!isActive())return false
+  const verified=await verify()
+  if(!isActive())return false
+  if(verified!==accountId)throw new Error('Account changed')
+  return true
+}
+
 /** One ordinary sender for list creation, metadata and purchases. The
  * IndexedDB claim freezes the exact command before transport. No legacy
  * reconciliation or cancellation RPC is used in this mode. */
