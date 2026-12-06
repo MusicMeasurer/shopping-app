@@ -198,7 +198,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
       setRegistry(next)
       setGuestProfile(next.activeProfileId)
       closeMenu()
-      if (row.cloudAccountId && accountMenu) accountMenu.onOpenLinked(row)
+      if (row.cloudAccountId && accountMenu) accountMenu.onOpenLinked(row, guestProfile ?? undefined)
       else accountMenu?.onSelectLocal()
     } catch { setProfileActionError('Не удалось переключить локальный профиль.') }
     finally { setProfileBusy(false) }

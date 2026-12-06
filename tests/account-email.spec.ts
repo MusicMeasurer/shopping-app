@@ -1261,3 +1261,49 @@ test('SYNC-UI 5.2 shares the active archive read during recovery without extendi
     releaseArchive()
   }
 })
+
+test('AR-2 cold local restart with a saved session makes no cloud requests until explicit activation', async ({page}) => {
+  const calls = await mockCloud(page)
+  await page.goto('/shopping-app/')
+  const profile = page.locator('.profile-menu-trigger')
+  await profile.click()
+  await page.getByLabel('Email', {exact:true}).fill(email)
+  await page.getByLabel('Пароль', {exact:true}).fill(password)
+  await page.getByRole('button', {name:'Войти',exact:true}).click()
+  await page.getByRole('button', {name:'Не синхронизировать',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced')
+  await profile.click()
+  await page.getByRole('button', {name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Локальная покупка AR-2')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Локальная покупка AR-2'})).toBeVisible()
+  // Force a cold document without the old sessionStorage preference.
+  // Expire only this synthetic fixture's cached token to expose an SDK
+  // initialization/refresh that would otherwise be invisible on startup.
+  await page.evaluate(() => {
+    sessionStorage.removeItem('shopping-show-local-workspace')
+    for (const key of Object.keys(localStorage)) {
+      if (!key.includes('auth-token')) continue
+      const value = JSON.parse(localStorage.getItem(key)!)
+      if (value?.access_token) localStorage.setItem(key,JSON.stringify({...value,expires_at:1}))
+    }
+  })
+  const before = calls.length
+  await page.reload()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await expect(page.getByRole('checkbox',{name:'Локальная покупка AR-2'})).toBeVisible()
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('online'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))
+  })
+  await page.clock.install()
+  await page.clock.runFor(65000)
+  expect(calls.slice(before)).toEqual([])
+  await profile.click()
+  await page.getByRole('button',{name:new RegExp(email.replace('.', '\\.'))}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
+  expect(calls.slice(before).some(call => call.path === '/auth/v1/user')).toBe(true)
+})
