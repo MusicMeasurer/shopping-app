@@ -10,13 +10,16 @@ export interface LocalProfile {
   lastActivatedAt?: number
   lastCloudActivatedAt?: number
 }
+export type WorkspaceMode = 'local' | 'cloud'
 export interface LocalProfileRegistry {
   profiles: LocalProfile[]
   activeProfileId: string
+  /** Optional for registries written by pre-AR-2 clients. Never an authorization proof. */
+  workspaceMode?: WorkspaceMode
 }
 export function initializeProfiles(id: string, createdAt: number): LocalProfileRegistry {
   if (!id.trim() || !Number.isFinite(createdAt)) throw new Error('Valid local profile identity required')
-  return { profiles: [{ id, cloudAccountId: null, createdAt }], activeProfileId: id }
+  return { profiles: [{ id, cloudAccountId: null, createdAt }], activeProfileId: id, workspaceMode: 'local' }
 }
 export function activeProfile(registry: LocalProfileRegistry): LocalProfile {
   const profile = registry.profiles.find(p => p.id === registry.activeProfileId)
@@ -27,7 +30,15 @@ export function switchProfile(registry: LocalProfileRegistry, profileId: string,
   if (!registry.profiles.some(p => p.id === profileId)) throw new Error('Unknown local profile')
   const profiles = activatedAt === undefined ? registry.profiles : registry.profiles.map(p => p.id === profileId
     ? { ...p, lastActivatedAt: activatedAt } : p)
-  return { ...registry, profiles, activeProfileId: profileId }
+  return { ...registry, profiles, activeProfileId: profileId, workspaceMode: 'local' }
+}
+
+/** Restore only explicit intent; a cloud binding alone does not grant cloud mode. */
+export function restoredWorkspaceMode(registry: LocalProfileRegistry | null, legacyMode?: string | null): WorkspaceMode {
+  const profile = registry?.profiles.find(p => p.id === registry.activeProfileId)
+  if (!profile?.cloudAccountId) return 'local'
+  return registry?.workspaceMode === 'cloud' || (registry?.workspaceMode === undefined && legacyMode === 'no')
+    ? 'cloud' : 'local'
 }
 
 /** Cloud activation takes priority over local activity. Old registries fall back to creation time. */
@@ -69,14 +80,15 @@ export function addProfile(registry: LocalProfileRegistry, profile: LocalProfile
   if (!Number.isFinite(profile.createdAt)) throw new Error('Valid profile creation timestamp required')
   if (profile.cloudAccountId !== null && !profile.cloudAccountId.trim()) throw new Error('Valid cloud account identity required')
   if (profile.cloudAccountId && registry.profiles.some(p => p.cloudAccountId === profile.cloudAccountId)) throw new Error('Duplicate cloud account')
-  return { profiles: [...registry.profiles, profile], activeProfileId: profile.id }
+  return { ...registry, profiles: [...registry.profiles, profile], activeProfileId: profile.id, workspaceMode: 'local' }
 }
 /** Metadata-only removal. The caller must confirm and safely purge scoped data first. */
 export function removeProfileMetadata(registry: LocalProfileRegistry, profileId: string): LocalProfileRegistry {
   if (!registry.profiles.some(p => p.id === profileId)) throw new Error('Unknown local profile')
   const profiles = registry.profiles.filter(p => p.id !== profileId)
   if (!profiles.length) throw new Error('Cannot remove the last local profile')
-  return { profiles, activeProfileId: registry.activeProfileId === profileId ? profiles[0].id : registry.activeProfileId }
+  return { ...registry, profiles, activeProfileId: registry.activeProfileId === profileId ? profiles[0].id : registry.activeProfileId,
+    workspaceMode: registry.activeProfileId === profileId ? 'local' : registry.workspaceMode }
 }
 
 export function profileName(profile: LocalProfile, index: number): string {

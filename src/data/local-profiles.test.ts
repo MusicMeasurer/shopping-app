@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeProfile, addProfile, bindProfile, defaultArchiveRecipient, initializeProfiles, removeProfileMetadata, switchProfile } from './local-profiles'
+import { activeProfile, addProfile, bindProfile, defaultArchiveRecipient, initializeProfiles, removeProfileMetadata, restoredWorkspaceMode, switchProfile } from './local-profiles'
 
 describe('local profile model', () => {
   it('creates an offline profile before any cloud account exists', () => {
@@ -65,4 +65,17 @@ describe('archive recipient preference', () => {
     expect(next.profiles[0].lastActivatedAt).toBe(100)
     expect(both.profiles[0].lastActivatedAt).toBeUndefined()
   })
+})
+
+it('restores explicit mode, never infers it from a binding alone', () => {
+  const linked = addProfile(initializeProfiles('local', 1), { id: 'linked', cloudAccountId: 'account', createdAt: 2 })
+  const { workspaceMode: _mode, ...legacy } = linked
+  expect(restoredWorkspaceMode(legacy)).toBe('local')
+  expect(restoredWorkspaceMode(legacy,'yes')).toBe('local')
+  expect(restoredWorkspaceMode(legacy,'no')).toBe('cloud')
+  expect(restoredWorkspaceMode(linked,'no')).toBe('local')
+  expect(restoredWorkspaceMode({ ...linked, workspaceMode:'cloud' })).toBe('cloud')
+  expect(restoredWorkspaceMode(switchProfile({ ...linked, workspaceMode:'cloud' },'local'))).toBe('local')
+  expect(restoredWorkspaceMode(removeProfileMetadata({ ...linked, workspaceMode:'cloud' },'linked'))).toBe('local')
+  expect(restoredWorkspaceMode(null,'no')).toBe('local')
 })

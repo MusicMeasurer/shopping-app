@@ -12,7 +12,7 @@ import { newSemanticState, rememberContext, rememberOwnOperation, storeSemanticB
 import type { ReconciledSyncContext } from './sync-event-fate'
 import { mergeItemEdit, recordEditTimes, type EditTimes, type ItemDeletionConflict } from './item-conflict'
 import { openDB, type DBSchema, type IDBPObjectStore } from 'idb'
-import { MAX_LOCAL_PROFILES, profileName, addProfile, bindProfile, initializeProfiles, switchProfile, removeProfileMetadata, type LocalProfileRegistry } from './local-profiles'
+import { MAX_LOCAL_PROFILES, profileName, addProfile, bindProfile, initializeProfiles, switchProfile, removeProfileMetadata, restoredWorkspaceMode, type LocalProfileRegistry, type WorkspaceMode } from './local-profiles'
 import { hasItemName, itemNameKey, matchingNamePair, sameItemSnapshot } from '../domain/item-names'
 import { ItemSaveError } from './item-save-error'
 import { lists as defaultLists, type Item } from '../domain/shopping'
@@ -930,6 +930,45 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     async readLocalProfiles(): Promise<LocalProfileRegistry | null> {
       return (await (await database).get('localProfileRegistry', 'device'))?.registry ?? null
     },
+    /** Persist the selected mode in the same record as activeProfileId. Older
+     * registries may use the explicit sessionStorage preference once; a saved
+     * cloud binding or token by itself does not imply cloud intent. */
+    async restoreWorkspaceSelection(legacyMode?: string | null): Promise<{ mode: WorkspaceMode; accountId: string | null }> {
+      const tx = (await database).transaction(['localProfileRegistry','accountDeletions'], 'readwrite')
+      const store = tx.objectStore('localProfileRegistry')
+      const saved = await store.get('device')
+      const registry = saved?.registry
+      const profile = registry?.profiles.find(row => row.id === registry.activeProfileId)
+      const account = profile?.cloudAccountId ?? null
+      const mode = account && await tx.objectStore('accountDeletions').get(account)
+        ? 'local' : restoredWorkspaceMode(registry ?? null, legacyMode)
+      if (saved && saved.registry.workspaceMode !== mode)
+        await store.put({ ...saved, registry: { ...saved.registry, workspaceMode: mode } })
+      await tx.done
+      return { mode, accountId: mode === 'cloud' ? account : null }
+    },
+    /** No Auth or network: record local intent without changing the selected profile. */
+    async selectLocalWorkspace(): Promise<void> {
+      const tx = (await database).transaction('localProfileRegistry','readwrite')
+      const saved = await tx.store.get('device')
+      if (saved && saved.registry.workspaceMode !== 'local')
+        await tx.store.put({ ...saved, registry: { ...saved.registry, workspaceMode: 'local' } })
+      await tx.done
+    },
+    /** Record explicit cloud activation of an existing local binding. This is
+     * only intent; the caller must independently verify Auth before sending. */
+    async selectSavedCloudWorkspace(profileId: string, accountId: string): Promise<void> {
+      const tx = (await database).transaction(['localProfileRegistry','accountDeletions'],'readwrite')
+      const store = tx.objectStore('localProfileRegistry')
+      const saved = await store.get('device')
+      if (!saved?.registry.profiles.some(row => row.id === profileId && row.cloudAccountId === accountId) ||
+          await tx.objectStore('accountDeletions').get(accountId)) {
+        await tx.done
+        throw new Error('Cloud workspace binding is unavailable')
+      }
+      await store.put({ ...saved, registry: { ...switchProfile(saved.registry,profileId,Date.now()), workspaceMode: 'cloud' } })
+      await tx.done
+    },
     /** Copy legacy guest data into its original local profile, atomically and idempotently.
      * Legacy stores are deliberately retained for rollback and older clients.
      * This method does not activate profile-scoped writes in the UI.
@@ -1273,7 +1312,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         let registry = existing ? { ...current.registry, activeProfileId: existing.id }
           : addProfile(current.registry, { id: crypto.randomUUID(), cloudAccountId: verifiedAccountId, createdAt: Date.now() }, options.sourceProfileId)
         const activatedAt = Date.now()
-        registry = { ...registry, profiles: registry.profiles.map(p => p.cloudAccountId === verifiedAccountId
+        registry = { ...registry, workspaceMode: 'cloud', profiles: registry.profiles.map(p => p.cloudAccountId === verifiedAccountId
           ? { ...p, login: options.login?.trim() || p.login, lastActivatedAt: activatedAt, lastCloudActivatedAt: activatedAt } : p) }
         await tx.objectStore('localProfileRegistry').put({ key: 'device', registry })
         await done
