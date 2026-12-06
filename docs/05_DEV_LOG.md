@@ -8,7 +8,7 @@ SC-1–6 приняты в согласованном автоматическо
 
 SC-7 `6acec57` и SC-8.1 `06f2d85` приняты в изолированном объёме. [SC-7](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [SC-8.1](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204).
 
-SC-8.2: синтетический резерв/restore и TLS/JIT подтверждены; полный резерв полигона отменён владельцем. [Подготовка](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-backup-driver-20261204). [SC-8.3 принята](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204), 065/v3 writer. [05.12 · SC-8.4](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-deferred-20261205): `463e9f1`/IDB26; 3.2 принята, 3.3 отложена; [AR-1–7](archive/2026-W50/DEVELOPMENT.md#ar-plan-20261207).
+SC-8.2: синтетический резерв/restore и TLS/JIT подтверждены; полный резерв полигона отменён владельцем. [Подготовка](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-backup-driver-20261204). [SC-8.3 принята](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204), 065/v3 writer. [05.12 · SC-8.4](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-deferred-20261205): `463e9f1`/IDB26; 3.2 принята, 3.3 отложена; [AR-1 кандидат](archive/2026-W50/DEVELOPMENT.md#ar1-candidate-20261207).
 
 ## 01.12 · SYNC-UI
 
