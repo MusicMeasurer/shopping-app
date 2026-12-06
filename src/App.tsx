@@ -188,10 +188,6 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
         return
       } finally { setProfileBusy(false) }
     }
-    if (row.cloudAccountId && row.cloudAccountId === accountMenu?.sessionAccount) {
-      accountMenu.onOpenLinked(row, guestProfile ?? undefined)
-      return
-    }
     setProfileBusy(true)
     try {
       const next = await storage.switchLocalProfile(row.id)

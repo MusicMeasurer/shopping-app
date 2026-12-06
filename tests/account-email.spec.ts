@@ -1303,7 +1303,7 @@ test('AR-2 cold local restart with a saved session makes no cloud requests until
   await page.clock.runFor(65000)
   expect(calls.slice(before)).toEqual([])
   await profile.click()
-  await page.getByRole('button',{name:new RegExp(email.replace('.', '\\.'))}).click()
+  await page.getByRole('group',{name:'Локальные профили'}).getByRole('button',{name:'Локальная копия аккаунта '+email,exact:true}).click()
   await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
   expect(calls.slice(before).some(call => call.path === '/auth/v1/user')).toBe(true)
 })

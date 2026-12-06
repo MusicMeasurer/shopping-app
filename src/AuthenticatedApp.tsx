@@ -64,6 +64,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const expectedAccount = useRef(initialAccount)
   const verifiedSessionAccount = useRef<string | null>(null)
   const explicitActions = useRef(0)
+  const scopeGeneration = useRef(0)
+  const [linkedLoginRequired, setLinkedLoginRequired] = useState<string | null>(null)
   const [foreground, setForeground] = useState(() => document.visibilityState === 'visible')
   const permitsCloud = useCallback(() => document.visibilityState === 'visible' &&
     (!localBrowsingRef.current || explicitActions.current > 0), [])
@@ -87,6 +89,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   function selectLocalBrowsing(value: boolean) {
     localBrowsingRef.current = value
     if (value) {
+      scopeGeneration.current++
       activeAccount.current = null
       expectedAccount.current = null
       controller?.setAutomatic(false)
@@ -99,7 +102,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   useEffect(() => {
     const update = () => {
       const shown = document.visibilityState === 'visible'
-      if (!shown) { activeAccount.current = null; controller?.setAutomatic(false) }
+      if (!shown) { scopeGeneration.current++; activeAccount.current = null; controller?.setAutomatic(false) }
       setWorkspaceCloudActive(client, !localBrowsingRef.current && shown)
       setForeground(shown)
     }
@@ -283,7 +286,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       }).catch(() => { if (!cancelled) setProfileError('Локальный профиль не подтверждён. Доступ заблокирован.') })
       return () => { cancelled = true }
     }
-    if (!currentAccount || !foreground) return
+    if (!currentAccount || !foreground || readyCloudAccount === currentAccount) return
     let cancelled = false
     setReadyAccount(null)
     setProfileError('')
@@ -425,9 +428,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const activeAccount = useRef<string | null>(null)
   // A verified session is not enough: the account workspace must have a
   // durable local profile before any background sync or refresh may run.
-  activeAccount.current = foreground && !localBrowsingRef.current && readyAccount === currentAccount ? currentAccount : null
+  const nextActiveAccount = foreground && !localBrowsingRef.current && readyAccount === currentAccount ? currentAccount : null
+  if (activeAccount.current !== nextActiveAccount) scopeGeneration.current++
+  activeAccount.current = nextActiveAccount
   const automaticFlushRunning = useRef(new Map<string, Promise<'done' | 'retry' | 'error' | 'cancelled'>>())
-  const flushRequested = useRef(new Set<string>())
+  const flushRequested = useRef(new Map<string, number>())
   async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string){
     if(!await admitScPush(storage,accountId,stillActive,()=>verifiedAccountId(connection),!!(onlyListId||onlyItemId)))return false
     let reconciled=false
@@ -458,9 +463,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     setSyncQueueRevision(revision => revision + 1)
     if (!client || !currentAccount || readyAccount !== currentAccount || !navigator.onLine || !foreground || localBrowsingRef.current) return
     const accountId = currentAccount
+    const generation = scopeGeneration.current
+    const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation
     const running = automaticFlushRunning.current.get(accountId)
     if (running) {
-      flushRequested.current.add(accountId)
+      flushRequested.current.set(accountId, generation)
       return running
     }
     flushRequested.current.delete(accountId)
@@ -471,10 +478,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     let retryable = false
     const task = (async () => {
       try {
-        if (activeAccount.current !== accountId) return
+        if (!stillActive()) return
         if(storage.scOrdinary){
-          const changed=await flushScWorkspace(accountId,client,()=>activeAccount.current===accountId)
-          if(activeAccount.current===accountId){
+          const changed=await flushScWorkspace(accountId,client,()=>stillActive())
+          if(stillActive()){
             pushOutcome='ok'
             setSyncError('')
             setPushState({account:accountId,status:'done'})
@@ -484,12 +491,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         }
         if ((await storage.readGuestImports(accountId)).some(batch => batch.archiveOnly)) {
           await syncGuestImports(storage, client, accountId, async () => {
-            if (activeAccount.current !== accountId) return false
+            if (!stillActive()) return false
             if (await verifiedAccountId(client) !== accountId) throw new Error('Account could not be verified')
-            return activeAccount.current === accountId
+            return stillActive()
           }, 'archive')
           const snapshots = await storage.readAccountArchive(accountId)
-          if (activeAccount.current !== accountId) return
+          if (!stillActive()) return
           if (snapshots) setLoadedArchive({ accountId, snapshots })
           setSyncQueueRevision(revision => revision + 1)
           setSyncError('')
@@ -497,7 +504,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const pendingCount = (await storage.readAccountPending(accountId)).length
         markSync('queue', 'ok', { count: pendingCount })
         if (!pendingCount) {
-          if (activeAccount.current === accountId) {
+          if (stillActive()) {
             pushOutcome = 'ok'
             setSyncError('')
             setPushState({ account: accountId, status: 'done' })
@@ -507,7 +514,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (await verifiedAccountId(client) !== accountId) throw new Error('Account could not be verified')
         do {
           if (await storage.readAccountFeedPosition(accountId) !== undefined) {
-            await flushAccountBatch(storage, client, accountId, () => activeAccount.current === accountId,
+            await flushAccountBatch(storage, client, accountId, () => stillActive(),
               () => setWorkspaceRevision(value => value + 1),undefined,undefined,listIntentCandidateEnabled)
             continue
           }
@@ -515,21 +522,21 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             storage.readAccountListMappings(accountId),
             fetchOwnedCloudLists(client, accountId),
           ])
-          if (activeAccount.current !== accountId) return
+          if (!stillActive()) return
           const ownedIds = new Set(owned.map(row => row.id))
           for (const mapping of mappings) {
-          if (activeAccount.current !== accountId) return
+          if (!stillActive()) return
           if (!ownedIds.has(mapping.remoteListId)) continue
           await createAccountSync(storage, client, {
             accountId, localListId: mapping.localListId as ListId,
             remoteListId: mapping.remoteListId,
-            isActive: () => activeAccount.current === accountId,
+            isActive: () => stillActive(),
             onReconciled: () => setWorkspaceRevision(value => value + 1),
             v2Removal:listIntentCandidateEnabled,
           }).flush()
           }
-        } while (flushRequested.current.delete(accountId) && activeAccount.current === accountId)
-        if (activeAccount.current === accountId) {
+        } while (stillActive() && flushRequested.current.get(accountId) === generation && flushRequested.current.delete(accountId))
+        if (stillActive()) {
           pushOutcome = 'ok'
           setCloudMappingRevision(value => value + 1)
           setSyncError('')
@@ -538,17 +545,21 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       } catch (cause) {
         retryable = !(cause instanceof ScUpdateRequired)&&isRetryableSyncFailure(cause)
         pushOutcome = 'error'
-        if (activeAccount.current === accountId) {
+        if (stillActive()) {
           setSyncError(cause instanceof ScUpdateRequired?cause.message:'Не удалось отправить изменения. Повторите синхронизацию.')
           setPushState({ account: accountId, status: 'error' })
         }
       } finally { finishPush(pushOutcome) }
     })().then(async (): Promise<'done' | 'retry' | 'error' | 'cancelled'> => {
       automaticFlushRunning.current.delete(accountId)
-      const requested = flushRequested.current.delete(accountId)
-      if (requested && activeAccount.current === accountId) return await onQueued() ?? 'cancelled'
-      if (retryable && activeAccount.current === accountId) scheduleRecoveryRetry.current?.()
-      return pushOutcome === 'ok' ? 'done' : retryable ? 'retry' : pushOutcome
+      const requested = flushRequested.current.get(accountId)
+      flushRequested.current.delete(accountId)
+      // A fresh activation may have joined this old worker. Only the fresh
+      // scope may request another pass, using its current callback.
+      if (requested === scopeGeneration.current && activeAccount.current === accountId)
+        return await latestRecovery.current.onQueued() ?? 'cancelled'
+      if (retryable && stillActive()) scheduleRecoveryRetry.current?.()
+      return !stillActive() ? 'cancelled' : pushOutcome === 'ok' ? 'done' : retryable ? 'retry' : pushOutcome
     })
     automaticFlushRunning.current.set(accountId, task)
     return task
@@ -578,6 +589,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }, nextView => {
       setView(nextView)
       if (nextView.status === 'guest') {
+        scopeGeneration.current++
+        activeAccount.current = null
         verifiedSessionAccount.current = null
         setSignOutError('')
         if (!localBrowsingRef.current) {
@@ -590,6 +603,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       }
       if (nextView.status === 'account') {
         verifiedSessionAccount.current = nextView.accountId
+        setLinkedLoginRequired(null)
         setSessionInvalid(false)
       }
     }, guard, async session => {
@@ -1118,6 +1132,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     offerTransfer.current = false
     setPassword('')
     setError('')
+    setLinkedLoginRequired(null)
     selectLocalBrowsing(true)
     setAccountDialogOpen(false)
   }
@@ -1142,6 +1157,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           selectLocalBrowsing(false)
           return
         }
+        setLinkedLoginRequired(account)
         setEmail(profile.login ?? '')
         setAccountDialogOpen(true)
         return
@@ -1702,9 +1718,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   function loadCloudArchive(refresh = false): Promise<void> | undefined {
     if (!client || !currentAccount || activeAccount.current !== currentAccount) return
     const accountId = currentAccount
+    const generation = scopeGeneration.current
+    const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation
     const running = archiveWorkers.current.get(accountId)
     if (running) {
-      if (refresh) archiveRefreshRequested.current.add(accountId)
+      if (refresh || !cloudArchives) archiveRefreshRequested.current.add(accountId)
       return running
     }
     setCloudArchiveBusy(true)
@@ -1715,17 +1733,19 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     try {
       // Verify the active identity; never show snapshots from an old account.
       if (await verifiedAccountId(client) !== currentAccount) throw new Error('Аккаунт не подтверждён')
+      if (!stillActive()) return
       const snapshots = await fetchCloudArchive(client)
+      if (!stillActive()) return
       if (await verifiedAccountId(client) !== currentAccount) throw new Error('Аккаунт изменился')
-      if (activeAccount.current !== currentAccount) return
+      if (!stillActive()) return
       const cached = await storage.cacheAccountArchive(currentAccount, snapshots)
-      if (cached && activeAccount.current === currentAccount) {
+      if (cached && stillActive()) {
         archiveOutcome = 'ok'
         setLoadedArchive({ accountId: currentAccount, snapshots: cached })
       }
     } catch (err) {
       archiveOutcome = 'error'
-      if (activeAccount.current === currentAccount)
+      if (stillActive())
         setCloudArchiveError(err instanceof Error ? err.message : 'Не удалось загрузить архив')
     } finally { finishArchive(archiveOutcome) }
     })().finally((): void | Promise<void> => {
@@ -1733,7 +1753,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const requested = archiveRefreshRequested.current.delete(accountId)
       if (activeAccount.current === accountId) {
         setCloudArchiveBusy(false)
-        if (requested) return loadCloudArchive()
+        if (requested) return latestRecovery.current.loadCloudArchive()
       }
     })
     archiveWorkers.current.set(accountId, task)
@@ -2086,7 +2106,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const key = account + ':' + listId + (itemId ? ':' + itemId : '')
     if (cardRetries.current.has(key)) return
     cardRetries.current.add(key)
-    const stillActive = () => activeAccount.current === account
+    const generation = scopeGeneration.current
+    const stillActive = () => activeAccount.current === account && scopeGeneration.current === generation
     try {
       if (!stillActive() || await verifiedAccountId(client) !== account || !stillActive()) return
       if(storage.scOrdinary){
@@ -2136,10 +2157,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       checkDeleted={async account => await deletionApi.status(account, await storage.readInstallationIdentity()) === 'deleted'}
       onClose={() => setDeleteDialogAccount(null)}
       onDeleted={account => {
+        scopeGeneration.current++
         activeAccount.current = null
+        // Finish only this explicitly confirmed deletion, even if the UI
+        // switches to local before the existing acknowledgment completes.
+        const release = beginCloudAction()
         setDeleteDialogAccount(null)
         setDeletionNotice(true)
-        void deletion.remove(account)
+        void deletion.remove(account).finally(release)
       }} />}
     {(deletionNotice || accountWasDeleted || deletion.activeRemoved) && <p role="status">Облачный аккаунт удалён.
       <button type="button" onClick={() => { setAccountDialogOpen(true); setDeletionNotice(false); deletion.clearActiveRemoved() }}>Выбрать другой профиль</button>
@@ -2291,7 +2316,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         </div>) : <>
           {profile?.cloudAccountId && profile.cloudAccountId !== sessionAccount && !sessionInvalid &&
             <button type="button" disabled={busy || !controller} onClick={() => void openLinkedWorkspace(profile)}>Открыть сохранённый аккаунт</button>}
-          {(!profile?.cloudAccountId || profile.cloudAccountId !== sessionAccount) &&
+          {(!profile?.cloudAccountId || profile.cloudAccountId !== sessionAccount || linkedLoginRequired === profile.cloudAccountId) &&
           <form className="profile-login" onSubmit={event => void signIn(event, profile)}>
             {profile?.cloudAccountId ?
               <input type="hidden" name="username" autoComplete="username" value={profile.login ?? ''} /> : <>
