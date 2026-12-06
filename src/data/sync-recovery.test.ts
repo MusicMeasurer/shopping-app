@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createSyncRecovery, shouldRecoverSync, type ResumeConditions } from './sync-recovery'
+import { createSyncPullRequests, createSyncRecovery, shouldRecoverSync, type ResumeConditions, type SyncPullOutcome } from './sync-recovery'
 
 const healthy: ResumeConditions = {
   force: false, unhealthy: false, pending: false, working: false, deferred: false,
@@ -80,4 +80,48 @@ it('retains a forced reconnect deferred by profile readiness until the next life
   await vi.waitFor(() => expect(runner.running()).toBe(false))
   expect(run.mock.calls.map(([force]) => force)).toEqual([true, true])
   runner.dispose()
+})
+
+describe('pull request ownership', () => {
+  function deferredRead() {
+    let finish!: (value: SyncPullOutcome) => void
+    const promise = new Promise<SyncPullOutcome>(resolve => { finish = resolve })
+    return { promise, finish }
+  }
+  it('joins the same pull without scheduling another read', async () => {
+    const read = deferredRead()
+    const run = vi.fn(() => read.promise)
+    const requests = createSyncPullRequests(run)
+    const first = requests.request('changed')
+    expect(requests.request('changed', false)).toBe(first)
+    read.finish('done')
+    expect(await first).toBe('done')
+    expect(run).toHaveBeenCalledOnce()
+  })
+  it('retains new invalidations and the strongest mode, and reports the trailing outcome', async () => {
+    const a = deferredRead(), b = deferredRead()
+    const run = vi.fn<(mode: 'all' | 'changed') => Promise<SyncPullOutcome>>()
+      .mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    const requests = createSyncPullRequests(run)
+    const first = requests.request('changed')
+    requests.request('changed')
+    requests.request('all')
+    requests.request('changed')
+    a.finish('done')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls).toEqual([['changed'], ['all']])
+    b.finish('retry')
+    expect(await first).toBe('retry')
+  })
+  it('does not execute a queued read after disposal', async () => {
+    const a = deferredRead()
+    const run = vi.fn(() => a.promise)
+    const requests = createSyncPullRequests(run)
+    const first = requests.request('changed')
+    requests.request('all')
+    requests.dispose()
+    a.finish('done')
+    expect(await first).toBe('cancelled')
+    expect(run).toHaveBeenCalledOnce()
+  })
 })

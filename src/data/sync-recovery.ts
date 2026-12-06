@@ -101,3 +101,37 @@ export function createSyncRecovery(
     },
   }
 }
+
+export type SyncPullOutcome = 'done' | 'retry' | 'error' | 'cancelled'
+type PullMode = 'all' | 'changed'
+
+/** Joining a read is not an invalidation. An actual new server/write hint
+ * retains one trailing read (with the strongest mode) until observed. */
+export function createSyncPullRequests(run: (mode: PullMode) => Promise<SyncPullOutcome> | undefined) {
+  let running: Promise<SyncPullOutcome> | undefined
+  let queued: PullMode | undefined
+  let disposed = false
+  function request(mode: PullMode, invalidate = true): Promise<SyncPullOutcome> | undefined {
+    if (disposed) return
+    if (running) {
+      if (invalidate && (mode === 'all' || !queued)) queued = mode
+      return running
+    }
+    const first = run(mode)
+    if (!first) return
+    const task = first.then(async outcome => {
+      running = undefined
+      if (disposed) return 'cancelled' as const
+      const next = queued
+      queued = undefined
+      return next ? await request(next) ?? outcome : outcome
+    }, cause => {
+      running = undefined
+      queued = undefined
+      throw cause
+    })
+    running = task
+    return task
+  }
+  return { request, dispose() { disposed = true; queued = undefined } }
+}

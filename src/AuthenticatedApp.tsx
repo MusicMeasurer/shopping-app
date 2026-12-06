@@ -40,7 +40,7 @@ import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { createAuthController } from './data/auth-controller'
-import { createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync } from './data/sync-recovery'
+import { createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
 import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionIdentity } from './data/verified-account'
@@ -146,7 +146,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const [deletionReview, setDeletionReview] = useState<{ accountId: string; localListId: ListId; remoteListId: string; items: { id: string; name: string }[] } | null>(null)
   const [workspaceRevision, setWorkspaceRevision] = useState(0)
   const [cloudMappingRevision, setCloudMappingRevision] = useState(0)
-  const requestCloudRefresh = useRef<(() => Promise<void> | undefined) | undefined>(undefined)
+  const requestCloudRefresh = useRef<((invalidate?: boolean) => Promise<SyncPullOutcome> | undefined) | undefined>(undefined)
   const pullRunningFor = useRef<string | null>(null)
   const deferredCloudRefresh = useRef<string | null>(null)
   const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean) => void) | undefined>(undefined)
@@ -665,27 +665,33 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     if (!client || !currentAccount || readyAccount !== currentAccount || !foreground) return
     const accountId = currentAccount
     let disposed = false
-    let running: Promise<void> | undefined
-    let queued: 'all' | 'changed' | undefined
     const pulledRevisions = new Map<string, number>()
     let pullFailed = false
-    function refresh(mode: 'all' | 'changed' = 'all'): Promise<void> | undefined {
+    const reads = createSyncPullRequests(read)
+    function refresh(mode: 'all' | 'changed' = 'all', invalidate = true) {
+      if (!client || disposed || !navigator.onLine || localBrowsingRef.current) return
+      if (document.visibilityState === 'hidden') {
+        deferredCloudRefresh.current = accountId
+        return
+      }
+      return reads.request(mode, invalidate)
+    }
+    function read(mode: 'all' | 'changed'): Promise<SyncPullOutcome> | undefined {
       if (!client || disposed || !navigator.onLine || localBrowsingRef.current) return
       if (document.visibilityState === 'hidden') {
         deferredCloudRefresh.current = accountId
         return
       }
       deferredCloudRefresh.current = null
-      if (running) {
-        if (mode === 'all' || !queued) queued = mode
-        return running
-      }
-      queued = undefined
+      const generation = scopeGeneration.current
+      const stillActive = () => !disposed && activeAccount.current === accountId && scopeGeneration.current === generation
       pullRunningFor.current = accountId
       const finishPull = beginSync('pull')
+      let outcome: SyncPullOutcome = 'cancelled'
       const task = (async () => {
       let imported = 0
       let failed = false
+      let retryable = false
       let pulling = false
       const started = performance.now()
       let stage = 'session'
@@ -698,8 +704,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         })
       }
       try {
-        if (activeAccount.current !== accountId) return
-        const stillActive = () => !disposed && activeAccount.current === accountId
+        if (!stillActive()) return
         stage = 'account-feed'
         const beforeFeed=await storage.readAccountFeedPosition(accountId)
         if (!stillActive()) return
@@ -776,28 +781,29 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             }
             // Keep processing other bound lists, but never import conflicting
             // items from this list or hide the error from the account owner.
-            if (disposed || activeAccount.current !== accountId) return
+            if (!stillActive()) return
             pulledRevisions.delete(row.id)
             reportFailure(cause)
             failed = true
           }
         }
       } catch (cause) {
-        if (!disposed && activeAccount.current === accountId) {
+        if (stillActive()) {
           reportFailure(cause)
-          if (storage.scOrdinary && !(cause instanceof ScUpdateRequired) && isRetryableSyncFailure(cause))
-            scheduleRecoveryRetry.current?.()
+          retryable = storage.scOrdinary && !(cause instanceof ScUpdateRequired) && isRetryableSyncFailure(cause)
+          if (retryable) scheduleRecoveryRetry.current?.()
         }
         failed = true
       } finally {
-        finishPull(disposed || activeAccount.current !== accountId ? 'cancelled' : failed ? 'error' : 'ok', { count: requests })
-        if (!disposed && activeAccount.current === accountId) {
+        outcome = !stillActive() ? 'cancelled' : failed ? retryable ? 'retry' : 'error' : 'done'
+        finishPull(outcome === 'done' ? 'ok' : outcome === 'cancelled' ? 'cancelled' : 'error', { count: requests })
+        if (stillActive()) {
           if (failed) lastCloudCheck.current = undefined
           else {
             lastCloudCheck.current = { accountId, at: Date.now() }
           }
         }
-        if (!disposed && activeAccount.current === accountId && (pulling || failed || pullFailed || mode === 'all')) {
+        if (stillActive() && (pulling || failed || pullFailed || mode === 'all')) {
           pullFailed = failed
           setPullState({ account: accountId, status: failed ? 'error' : 'done' })
           if (imported > 0) setWorkspaceRevision(value => value + 1)
@@ -807,20 +813,18 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           else setCloudRefreshStatus(imported > 0 ? 'Обновлено покупок из облака: ' + imported : '')
         }
       }
-      })().finally((): void | Promise<void> => {
-        running = undefined
-        if (disposed) return
-        if (pullRunningFor.current === accountId) pullRunningFor.current = null
-        if (queued) return refresh(queued)
+      })().then(() => outcome).finally(() => {
+        if (stillActive() && pullRunningFor.current === accountId) pullRunningFor.current = null
       })
-      running = task
       return task
     }
-    requestCloudRefresh.current = () => refresh('changed')
+    requestCloudRefresh.current = (invalidate = true) => refresh('changed', invalidate)
     const stopWatching = watchCloudListChanges(client, accountId, () => void refresh('changed'))
-    void refresh()
+    // Ready-workspace recovery is the initial read owner; watcher hints
+    // are genuine invalidations rather than a second readiness read.
     return () => {
       disposed = true
+      reads.dispose()
       requestCloudRefresh.current = undefined
       if (pullRunningFor.current === accountId) pullRunningFor.current = null
       if (deferredCloudRefresh.current === accountId) deferredCloudRefresh.current = null
@@ -1870,7 +1874,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           const trailing = await push
           if (sent !== 'retry' && sent !== 'error') sent = trailing
         }
-        if (canSync()) await requestCloudRefresh.current?.()
+        const pulled = canSync() ? await requestCloudRefresh.current?.(false) : undefined
         if (canSync()) {
           const latest = latestRecovery.current
           // Recovery reads join an in-flight archive read. Only an actual
@@ -1889,6 +1893,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           setRecoveryState({ account, status: 'error' })
           finish('error', { reason: 'write-failed' })
           return listWork === 'retry' || sent === 'retry' ? 'retry' : undefined
+        }
+        if (pulled !== 'done') {
+          setRecoveryState({ account, status: 'error' })
+          finish('error', { reason: 'read-failed' })
+          return pulled === 'error' ? undefined : 'retry'
         }
         setRecoveryState({ account, status: 'done' })
         finish('ok')
