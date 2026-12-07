@@ -329,9 +329,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         ? await storage.readLocalProfiles() : undefined
       const restoredProfile = savedRegistry?.workspaceMode === 'cloud' ? savedRegistry.profiles.find(p =>
         p.id === savedRegistry.activeProfileId && p.cloudAccountId === currentAccount) : undefined
-      let reused = !!(startup && restoredProfile &&
-        !(await storage.readGuestImports(currentAccount)).length && navigator.onLine && preparationCurrent() &&
+      const noImports = !!restoredProfile && !(await storage.readGuestImports(currentAccount)).length
+      let reused = !!(startup && restoredProfile && noImports && navigator.onLine && preparationCurrent() &&
         await startup.matchesSession() && preparationCurrent())
+      markAuthStage('startup_reuse', {code: reused ? 'accepted' : !startup ? 'no_proof' : !restoredProfile ? 'selection' : !noImports ? 'imports' : !preparationCurrent() ? 'scope' : 'session'})
       if (!preparationActive()) return
       if (!reused) await verifyAccount()
       if (!preparationActive()) return
@@ -350,7 +351,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       let identity = reused && startup && preparationCurrent() && await startup.matchesSession() && preparationCurrent()
         ? startup.user : undefined
       if (!preparationActive()) return
-      if (!identity) { reused = false; identity = await freshUser() }
+      if (!identity) { if (reused) markAuthStage('startup_reuse', {code:'user_fallback'}); reused = false; identity = await freshUser() }
       if (!preparationActive()) return
       let registeredAt: number | undefined
       if (deletionApi) {
@@ -402,6 +403,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         // only if the exact original token remains current after it.
         if (registeredAt === undefined || !navigator.onLine || !await startup.matchesSession() || !preparationCurrent() ||
             source && offerTransfer.current || pending.length) {
+          markAuthStage('startup_reuse', {code:'binding_fallback'})
           reused = false
           if (!preparationCurrent()) return
           await verifyAccount()
@@ -485,9 +487,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           (current, matchesSession) => { handoff.proof = {current, matchesSession} })
         const proof = handoff.proof
         if (!confirmed || !preparationCurrent()) throw new Error('Account verification changed')
-        if (proof && await proof.matchesSession() && preparationCurrent())
+        if (proof && await proof.matchesSession() && preparationCurrent()) {
+          markAuthStage('startup_handoff', {code:'prepared'})
           preparedRecoveryProof.current = {account: currentAccount, generation: readyGeneration, proof}
-        else await verifyAccount()
+        } else { markAuthStage('startup_handoff', {code:'not_prepared'}); await verifyAccount() }
       } else if (preparationActive()) await verifyAccount()
       if (preparationActive()) {
         offerTransfer.current = false
@@ -1998,9 +2001,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           if (!force && !preparingProfile && handoff && account === handoff.account &&
               activeAccount.current === account && scopeGeneration.current === handoff.generation &&
               handoff.proof.current() && await handoff.proof.matchesSession() && valid()) {
+            markAuthStage('startup_handoff', {code:'consumed'})
             proof = handoff.proof.current
             confirmed = true
-          } else if (valid()) confirmed = await controller.recheckSession(account, valid, value => { proof = value })
+          } else if (valid()) {
+            if (handoff) markAuthStage('startup_handoff', {code:'rejected'})
+            confirmed = await controller.recheckSession(account, valid, value => { proof = value })
+          }
         }
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!confirmed) {

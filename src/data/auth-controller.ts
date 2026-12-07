@@ -8,6 +8,9 @@ import { invalidSession, withSessionDeadline, withSessionBudget, SessionTimeout,
 const signOutTimeoutMs = 12_000
 type Identity = string | VerifiedUser | null
 const identityId = (value: Identity) => typeof value === 'string' ? value : value?.id ?? null
+const snapshotSession = (session: SessionCandidate): SessionCandidate => ({
+  user: {id: session.user.id}, access_token: session.access_token, expires_at: session.expires_at,
+})
 export type SessionProof = { current: () => boolean; matchesSession: () => Promise<boolean> }
 export type StartupIdentity = SessionProof & { user: VerifiedUser }
 export interface AuthClient {
@@ -87,7 +90,8 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     const epoch = proofEpoch, startedIntent = intent
     const account = accountIdFromSessionCandidate(session)
     const end = performance.now() + sessionTimeoutMs
-    const expiry = (session.expires_at ?? 0) * 1000
+    const token = session.access_token, expiresAt = session.expires_at
+    const expiry = (expiresAt ?? 0) * 1000
     let closed = false
     const current = () => {
       if (!closed && (!active || !automatic || signingOut || intentionallySignedOut || guard?.isPending() ||
@@ -101,7 +105,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       try {
         const { data, error } = await readSession(current)
         const matches = current() && !error && accountIdFromSessionCandidate(data.session) === account &&
-          data.session?.access_token === session.access_token && data.session?.expires_at === session.expires_at
+          data.session?.access_token === token && data.session?.expires_at === expiresAt
         if (!matches) closed = true
         return matches
       } catch { closed = true; return false }
@@ -149,6 +153,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       return
     }
     const candidate = accountIdFromSessionCandidate(session)
+    if (candidate) session = snapshotSession(session)
     if (!verifyIdentity) {
       emit(transitionAuthView(view, { type: 'SESSION_RESOLVED', session }))
       return candidate ?? undefined
@@ -164,6 +169,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
         if (startupEligible && view.status === 'offline-account' && view.accountId === candidate && typeof identity === 'object' && identity) {
           startupIdentity = { ...makeProof(session, startedAt), user: identity }
           startupEligible = false
+          markAuthStage('startup_proof', {code: session.expires_at === undefined ? 'issued_no_expiry' : 'issued'})
         }
         emit(transitionAuthView(view, { type: 'SESSION_RESOLVED', session }))
         return verifiedId
@@ -218,6 +224,11 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     }
     if (!active || signingOut || intentionallySignedOut) return Promise.resolve()
     if (initialization?.generation === generation) return initialization.task
+    // A second initialization wake may arrive before React consumes the
+    // initial result. The one-shot proof is still checked against the exact
+    // current SDK session before profile preparation; don't revoke it merely
+    // for a duplicate wake of the same startup.
+    if (startupIdentity?.current()) return Promise.resolve()
     proofEpoch++
     const startedAt = generation
     const valid = () => active && generation === startedAt && !signingOut && !guard?.isPending()
@@ -337,16 +348,17 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
           if (valid() && accountIdFromSessionCandidate(data.session)) void initialize()
           return false
         }
-        const confirmed = await resolveSession(data.session, startedAt, valid, onTimeout).catch(cause => {
+        const candidateSession = data.session && snapshotSession(data.session)
+        const confirmed = await resolveSession(candidateSession, startedAt, valid, onTimeout).catch(cause => {
           if (valid() && generation !== startedAt) return undefined
           throw cause
         })
         if (!valid()) return false
         if (generation !== startedAt) continue
-        if (confirmed === expectedAccountId && verifyIdentity && data.session?.expires_at !== undefined) {
+        if (confirmed === expectedAccountId && verifyIdentity && candidateSession?.expires_at !== undefined) {
           // A short-lived admission proof, never a stored authorization cache.
           // It is bound to the exact observed session generation and caller scope.
-          proof = makeProof(data.session, startedAt, isCurrent)
+          proof = makeProof(candidateSession, startedAt, isCurrent)
         }
         return confirmed === expectedAccountId
       }
@@ -369,7 +381,9 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       const identity = startupIdentity
       startupIdentity = undefined
       startupEligible = false
-      return identity?.user.id === account && identity.current() ? identity : undefined
+      const usable = identity?.user.id === account && identity.current()
+      markAuthStage('startup_proof', {code: usable ? 'taken' : identity ? 'invalid' : 'absent'})
+      return usable ? identity : undefined
     },
     setAutomatic,
     status: () => view.status,

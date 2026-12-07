@@ -13,7 +13,7 @@ const allowedStages = [
   'profile_open_ready', 'profile_open_failed', 'merge_sync_start',
   'merge_sync_complete', 'merge_sync_failed', 'signout_requested',
   'signout_local_requested', 'signout_sdk_success', 'signout_sdk_error', 'signout_timeout', 'signout_failed',
-  'identity_joined', 'fetch_start', 'fetch_headers', 'fetch_timeout', 'fetch_aborted', 'fetch_failed',
+  'startup_proof', 'startup_reuse', 'startup_handoff', 'identity_joined', 'fetch_start', 'fetch_headers', 'fetch_timeout', 'fetch_aborted', 'fetch_failed',
 ] as const
 
 export type AuthStage = typeof allowedStages[number]
