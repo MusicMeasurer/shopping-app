@@ -2,7 +2,7 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-[AR-10.1 частично](archive/2026-W50/DEVELOPMENT.md#ar101-checkpoint-20261207): 5eb1b284, CI 3/3.
+[AR-10.1 частично](archive/2026-W50/DEVELOPMENT.md#ar101-readiness-20261208): 53bdb8d, CI 3/3.
 
 ## 07.12 · AR-9
 

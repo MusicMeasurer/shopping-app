@@ -388,3 +388,11 @@ HTTP считался от начала сценария до 650 мс зати�
 ### Граница следующего этапа
 
 [План установленной PWA iPhone](../../08_IPHONE_ACCEPTANCE.md#ar94-iphone-20261207). Публикация кандидата отдельно. На управляемом полигоне 463e9f1, 065/feed v2/writer v3, IndexedDB 26, GC disabled; 066 и новый worker ожидают отдельных решений. Production без изменений.
+
+
+<a name="ar101-readiness-ci-20261208"></a>
+
+## 08.12 · AR-10.1 — CI промежуточной реализации
+
+- Exact [3992904e](https://github.com/MusicMeasurer/shopping-app/commit/3992904e814a9c3908355bf7259484f94158a46f), [CI 47913387793](https://github.com/MusicMeasurer/shopping-app/actions/runs/47913387793): unit/build job 146956595857 success, 672 passed / 6 skips; E4 WebKit job 146956595869 success, 53/53; account-email job 146956595426 failure, 34/35. Единственный отказ tests/account-email.spec.ts:251 — прежнее ожидание полноэкранного alert «Не удалось безопасно открыть» при ошибке подготовки уже связанной копии. Новый контракт сохраняет UI; тест заменён наблюдением unavailable, retry только в SyncWorkspace и выбором исходного локального профиля. Ошибка и исходный прогон не аннулированы. Hosted 47913387761 skipped.
+- Exact [53bdb8d](https://github.com/MusicMeasurer/shopping-app/commit/53bdb8d484359bc83c3921086821738a83e8370e), [CI 47914221667](https://github.com/MusicMeasurer/shopping-app/actions/runs/47914221667): unit/build 146959577575 success, 673 passed / 6 штатных skips; E4 WebKit 146959578033 success, 53/53; account-email 146959577967 success, 37/37. Новые проверки offline cold + matching linked 0 HTTP и локального добавления за 65s, cold held Pull и post-Pull verification без смены DOM input, scoped local candidate without server proof, AR-6 UI deadline и истёкший Auth budget; старые отрицательные сценарии и холодный legacy HTTP guard сохранены. SC HTTP benchmark не запускался. [Hosted 47914221483](https://github.com/MusicMeasurer/shopping-app/actions/runs/47914221483) skipped; не зачтён. Локально Git DNS недоступен, PostgreSQL отсутствует. Это CI mock/legacy и unit, не физический iPhone/SC Hosted. Остаток [в DEVELOPMENT](DEVELOPMENT.md#ar101-readiness-20261208).
