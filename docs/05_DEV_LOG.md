@@ -4,7 +4,7 @@
 
 ## 07.12 · AR-9
 
-[AR-9.1 аудит](archive/2026-W50/DEVELOPMENT.md#ar91-audit-20261207) завершён на c08099a, далее AR-9.2. [Серверный обмен](02_ARCHITECTURE.md#server-exchange-20261207).
+[AR-9.1 аудит](archive/2026-W50/DEVELOPMENT.md#ar91-audit-20261207) на c08099a; [AR-9.2 принята](archive/2026-W50/DEVELOPMENT.md#ar92-accepted-20261207) на d00facf: 36 трасс, выбор профиля 12→7 HTTP/7→3 Auth, CI 3/3, Hosted/isolated эквивалентны; далее AR-9.3. [Серверный обмен](02_ARCHITECTURE.md#server-exchange-20261207).
 
 ## 04.12 · SYNC-CORE
 
