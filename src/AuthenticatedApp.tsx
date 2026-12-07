@@ -44,7 +44,7 @@ import { createAuthController, type PreparationIdentity, type SessionProof } fro
 import { coversReadinessPull, createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type PreparedPull, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
-import { createOperationAdmission, invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, SessionTimeout, SessionInterrupted } from './data/verified-account'
+import { createOperationAdmission, invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, SessionTimeout, SessionInterrupted, sessionTimeoutMs } from './data/verified-account'
 import type { AuthView } from './data/auth-view'
 import { accountIdFromSessionCandidate, type SessionCandidate } from './data/auth-scope'
 
@@ -92,18 +92,34 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const deletion = useAccountDeletion(accountDeletionEnabled ? client : null, storage, permitsCloud)
   const { check: checkDeletedAccount, checkStatus: checkDeletionStatus, markConfirmed: markDeletionConfirmed,
     watch: watchDeletion, api: deletionApi } = deletion
-  const deletionActivation = useRef<{ account: string; task: Promise<boolean> } | undefined>(undefined)
+  type DeletionActivation = { account: string; task: Promise<boolean>; current: () => boolean; settled: boolean }
+  const deletionActivation = useRef<DeletionActivation | undefined>(undefined)
   const checkActivation = useCallback((account: string, current: () => boolean = () => true) => {
-    if (deletionActivation.current?.account === account) return deletionActivation.current.task
-    const task = checkDeletionStatus(account, current).then(status => {
-      // Do not let an expired activation probe authorize a later SDK read.
-      // A late positive deletion proof still cleans its own UUID in the hook.
-      if (!current() && deletionActivation.current?.task === task) deletionActivation.current = undefined
+    const previous = deletionActivation.current
+    if (previous?.account === account && (previous.settled || previous.current())) return previous.task
+    // Installation status belongs to the selected UUID and activation,
+    // not to a particular Auth token. An SDK refresh may supersede an Auth
+    // generation without invalidating this same bounded installation probe.
+    // The caller still enforces its own Auth deadline before reading/sending.
+    const selected = !localBrowsingRef.current && expectedAccount.current === account
+    const generation = scopeGeneration.current, action = archiveActionGeneration.current
+    const until = performance.now() + sessionTimeoutMs
+    const probeCurrent = selected ? () => !localBrowsingRef.current && expectedAccount.current === account &&
+      scopeGeneration.current === generation && archiveActionGeneration.current === action &&
+      permitsCloud() && navigator.onLine && performance.now() < until : current
+    const task = checkDeletionStatus(account, probeCurrent).then(status => {
+      // A late confirmed deletion can still clean its own UUID in the hook;
+      // an expired or superseded probe cannot cover a fresh activation.
+      const probe = deletionActivation.current
+      if (probe?.task === task) {
+        if (probeCurrent()) probe.settled = true
+        else deletionActivation.current = undefined
+      }
       return status === 'deleted'
     })
-    deletionActivation.current = { account, task }
+    deletionActivation.current = { account, task, current: probeCurrent, settled: false }
     return task
-  }, [checkDeletionStatus])
+  }, [checkDeletionStatus, permitsCloud])
   const [deleteDialogAccount, setDeleteDialogAccount] = useState<string | null>(null)
   const [deletionNotice, setDeletionNotice] = useState(false)
   const [controller, setController] = useState<Controller | null>(null)
@@ -1464,7 +1480,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             throw new Error('Не удалось подтвердить удаление прежнего аккаунта. Его локальные данные сохранены. Повторите вход позже.')
         }
         assertCurrent()
-        const checkedActivation = deletionActivation.current as { account: string; task: Promise<boolean> } | undefined
+        const checkedActivation = deletionActivation.current as DeletionActivation | undefined
         selectLocalBrowsing(true)
         if (checkedActivation?.account === newAccount) deletionActivation.current = checkedActivation
         if (previousAccount && previousAccount !== data.user.id.toLowerCase()) {
