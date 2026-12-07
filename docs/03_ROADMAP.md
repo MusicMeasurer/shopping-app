@@ -466,3 +466,6 @@
 
 
 **07.12 · AR-2 принят:** exact `e3812ef`, CI 3/3 (626 unit / 6 skips, WebKit 53/53 и 26/26), SC Hosted 1/1. [Итог](archive/2026-W50/DEVELOPMENT.md#ar2-accepted-20261207). Далее AR-3. Публикация и БД не менялись.
+
+
+**07.12 · AR-7 принят автоматически:** exact `e08df24`, CI 3/3, guarded SC Hosted 1/1. [Измерения и доказательства](archive/2026-W50/TEST_RESULTS.md#ar7-final-20261207). [Физический остаток](08_IPHONE_ACCEPTANCE.md#ar7-iphone-20261207) проверяется на iPhone после согласованной публикации. Переключение серверной политики 066/worker отдельно.
