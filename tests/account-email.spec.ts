@@ -765,13 +765,16 @@ test('recovers archive identity failure through common retry and resume without 
   phase = 1
   denyAfterRead = true
   fail = false
-  start = calls.length
+  const paths: string[] = []
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname
+    if (path.startsWith(fixturePath + '/')) paths.push(path.slice(fixturePath.length))
+  })
   await load.click()
   await expect(archive.getByRole('alert')).toBeVisible({timeout:REMOTE_UPDATE_TIMEOUT})
   await expect(load).toBeEnabled()
   await expect(archive.getByText(recoveredNames[1], {exact:true})).toBeVisible()
   await expect(archive.getByText(recoveredNames[0], {exact:true})).toHaveCount(0)
-  const paths=calls.slice(start).map(c=>c.path)
   const itemRead=paths.indexOf('/rest/v1/e4_archive_items')
   expect(itemRead).toBeGreaterThanOrEqual(0)
   expect(paths.slice(itemRead+1)).toContain('/auth/v1/user')
