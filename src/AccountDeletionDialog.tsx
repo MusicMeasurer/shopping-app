@@ -63,10 +63,10 @@ export function AccountDeletionDialog({ api, email, account, checkDeleted, onClo
         <p>Все списки и история покупок будут безвозвратно удалены.</p>
       </>}
       {error && <p role="alert">{error}</p>}
-      <div className="dialog-buttons">
+      <div className={challenge ? "dialog-buttons" : "dialog-buttons profile-delete-actions"}>
         <button type="button" disabled={busy} ref={cancelButton} onClick={close}>Отмена</button>
-        <button type="submit" disabled={busy || (!!challenge && code.length !== 6)}>
-          {challenge ? 'Удалить аккаунт безвозвратно' : 'Отправить код'}
+        <button type="submit" className="danger" disabled={busy || (!!challenge && code.length !== 6)}>
+          {challenge ? 'Удалить аккаунт безвозвратно' : 'Удалить'}
         </button>
       </div>
     </form>

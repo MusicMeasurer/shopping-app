@@ -66,6 +66,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const verifiedSessionAccount = useRef<string | null>(null)
   const explicitActions = useRef(0)
   const scopeGeneration = useRef(0)
+  const archiveActionGeneration = useRef(0)
   const [linkedLoginRequired, setLinkedLoginRequired] = useState<string | null>(null)
   const [foreground, setForeground] = useState(() => document.visibilityState === 'visible')
   const permitsCloud = useCallback(() => document.visibilityState === 'visible' &&
@@ -1242,6 +1243,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }
   }
   function openAccountEmail(mode: AccountEmailMode, address = email) {
+    archiveActionGeneration.current++
     setEmail(address)
     setError('')
     setPassword('')
@@ -1255,6 +1257,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const target = profile?.cloudAccountId
     const address = (target ? profile.login ?? '' : email).trim()
     if (!address) { setError('Не удалось определить email этого профиля.'); return }
+    archiveActionGeneration.current++
     localReturnProfile.current = profile?.id
     setBusy(true)
     setError('')
@@ -2067,6 +2070,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
 
   async function signOut() {
     if (!controller || busy) return
+    archiveActionGeneration.current++
     setBusy(true)
     setSessionInvalid(false)
     setSignOutError('')
@@ -2098,8 +2102,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   // This operation belongs to the auth owner, not App: its cloud workspace
   // unmounts as soon as signOut enters checking. Do not expose a new workspace
   // until the exact confirmed local copy has been removed or safely retained.
-  async function removeAuthorizedLocalCopy(profileId: string, accountId: string) {
+  async function removeAuthorizedLocalCopy(profileId: string, accountId: string, discardPending: boolean) {
     if (!controller || busy || removingLocalCopy || accountId !== sessionAccount) return
+    archiveActionGeneration.current++
     setBusy(true)
     setRemovingLocalCopy(true)
     setLocalCopyRemovalError('')
@@ -2111,7 +2116,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const registry = await storage.readLocalProfiles()
       if (!registry?.profiles.some(row => row.id === profileId && row.cloudAccountId === accountId))
         throw new Error('Profile changed')
-      if (await storage.hasAccountSyncWork(accountId)) throw new Error('Profile has unsynced operations')
+      if (!discardPending && (await storage.hasAccountSyncWork(accountId) || (await storage.readProfilePending(profileId)).length))
+        throw new Error('Profile has unsynced operations')
+      // Reject any late receipt or continuation from the old active scope.
+      scopeGeneration.current++
+      activeAccount.current = null
       logoutStarted = true
       // Use the same scope as ordinary sign-out, never account deletion.
       // A timed-out or rejected request cannot authorize purging the copy.
@@ -2123,12 +2132,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       setAccountDialogOpen(false)
       selectLocalBrowsing(true)
       setVerifiedEmail('')
-      // The storage transaction rechecks pending work before clearing data.
-      await storage.deleteLocalProfile(profileId, profileId)
+      // The storage transaction rechecks the UUID and the explicit consent
+      // to lose pending work before clearing this copy, never server data.
+      await storage.deleteLocalProfile(profileId, profileId, undefined, { accountId, discardPending })
     } catch (cause) {
       const pending = cause instanceof Error && cause.message.includes('unsynced operations')
       const message = pending
-        ? 'Есть неотправленные изменения. Локальная копия сохранена. Сначала завершите синхронизацию.'
+        ? 'Появились несинхронизированные изменения. Локальная копия сохранена. Откройте диалог удаления снова.'
         : logoutStarted && !signedOut
           ? 'Не удалось завершить выход. Локальная копия не удалена.'
           : 'Не удалось удалить локальную копию. Данные сохранены.'
@@ -2139,6 +2149,57 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       setRemovingLocalCopy(false)
       setBusy(false)
     }
+  }
+  // A user-authorized archive transfer is the only explicit data-exchange
+  // exception in local mode. No profile activation, controller initialization,
+  // regular Push/Pull or Realtime subscription is requested by this action.
+  async function syncTransferredArchive(account: string, operationId: string) {
+    if (!client || !navigator.onLine || document.visibilityState !== 'visible' ||
+        (sessionAccount && sessionAccount !== account) || createSignOutGuard(window.localStorage).isPending()) return
+    const generation = scopeGeneration.current, actionGeneration = archiveActionGeneration.current
+    const stillActive = () => generation === scopeGeneration.current && actionGeneration === archiveActionGeneration.current &&
+      document.visibilityState === 'visible' && navigator.onLine &&
+      (!verifiedSessionAccount.current || verifiedSessionAccount.current === account) &&
+      !createSignOutGuard(window.localStorage).isPending()
+    let release: (() => void) | undefined
+    let matchingSession = false
+    try {
+      if (!(await storage.readGuestImports(account)).some(batch => batch.archiveOnly && batch.operationId === operationId) || !stillActive()) return
+      if (await storage.isDeletedAccount(account) || !stillActive()) return
+      release = beginCloudAction()
+      const saved = await readCloudSession(client.auth)
+      if (!stillActive() || saved.error || accountIdFromSessionCandidate(saved.data.session as SessionCandidate | null) !== account) return
+      matchingSession = true
+      const verify = async () => {
+        if (!stillActive() || await storage.isDeletedAccount(account) || !stillActive()) return false
+        const registry = await storage.readLocalProfiles()
+        if (!stillActive() || !registry?.profiles.some(row => row.cloudAccountId === account)) return false
+        return await verifiedAccountId(client) === account && stillActive()
+      }
+      const reconciled = () => {
+        if (stillActive()) {
+          storage.listSyncLedger.changed()
+          setWorkspaceRevision(v => v + 1)
+          setSyncQueueRevision(v => v + 1)
+        }
+      }
+      if (storage.scOrdinary)
+        await syncScGuestImports(storage, client, account, stillActive, verify, reconciled, operationId)
+      else {
+        await serializeAccountItemFlush(storage, account, () => syncGuestImports(storage, client, account, verify, 'archive', operationId))
+        reconciled()
+      }
+      if (stillActive() && currentAccount === account) {
+        const snapshots = await storage.readAccountArchive(account)
+        if (stillActive() && snapshots) setLoadedArchive({accountId:account,snapshots})
+      }
+    } catch {
+      // The source is already atomically transferred into durable storage.
+      // No failure or interrupted proof clears that batch. The regular owner
+      // will retry its same stable identifiers on the next cloud activation.
+      if (matchingSession && deletionApi && stillActive())
+        await checkDeletionStatus(account, stillActive, false).catch(() => {})
+    } finally { release?.() }
   }
   if (removingLocalCopy) return <main><p role="status">Выходим из аккаунта и удаляем локальную копию…</p></main>
   if (deletion.booting) return <main><p role="status">Проверяем сохранённые профили…</p></main>
@@ -2266,9 +2327,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       onClose={() => setDeleteDialogAccount(null)}
       onDeleted={account => {
         scopeGeneration.current++
+        archiveActionGeneration.current++
         activeAccount.current = null
         // Finish only this explicitly confirmed deletion, even if the UI
-        // switches to local before the existing acknowledgment completes.
+        // switches to local before local cleanup completes.
         const release = beginCloudAction()
         setDeleteDialogAccount(null)
         setDeletionNotice(true)
@@ -2401,7 +2463,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         open: accountDialogOpen,
         setOpen: open => { setAccountDialogOpen(open); setError(''); if (!open) setPassword('') },
         busy, name: verifiedEmail || undefined, syncState,
-        onSelectLocal: enterLocalWorkspace, onOpenLinked: openLinkedWorkspace, sessionAccount, removeAuthorizedLocalCopy,
+        onSelectLocal: enterLocalWorkspace, onOpenLinked: openLinkedWorkspace, sessionAccount, removeAuthorizedLocalCopy, syncTransferredArchive,
         hiddenAccountIds: deletion.deleted,
         checkLocalProfile: deletionApi ? async account => {
           const removed = await storage.isDeletedAccount(account)

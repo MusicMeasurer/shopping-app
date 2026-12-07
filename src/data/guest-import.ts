@@ -3,16 +3,18 @@ import type { Storage } from './storage'
 import { fetchCloudListMetadata } from './e4-cloud-list-metadata'
 import { fetchCloudArchive, fetchReceiptArchives, verifyReceiptArchives, type CloudArchiveCompletion } from './cloud-archive'
 import { flushScOrdinary } from './sc-ordinary-sync'
+import { serializeAccountItemFlush } from './account-sync'
 import { parseAccountFeedSnapshot, id, record } from './account-feed'
 import { ScUpdateRequired } from './sc-ordinary-contract'
 import { fetchRemoteItems } from './remote-snapshot'
 
 export async function syncGuestImports(
-  storage: Storage, client: SupabaseClient, accountId: string, isActive: () => Promise<boolean>, kind?: 'profile' | 'archive',
+  storage: Storage, client: SupabaseClient, accountId: string, isActive: () => Promise<boolean>, kind?: 'profile' | 'archive', archiveOperationId?: string,
 ) {
   if(storage.scOrdinary)throw new ScUpdateRequired()
   for (const batch of await storage.readGuestImports(accountId)) {
-    if ((kind === 'archive' && !batch.archiveOnly) || (kind === 'profile' && batch.archiveOnly)) continue
+    if ((kind === 'archive' && !batch.archiveOnly) || (kind === 'profile' && batch.archiveOnly) ||
+        (archiveOperationId && (!batch.archiveOnly || batch.operationId !== archiveOperationId))) continue
     if (!await isActive()) return
     const { data, error } = await client.rpc(batch.collisionMode ? 'import_e4_profile_merge' : 'import_e4_guest_profile', {
       p_operation: batch.operationId,
@@ -74,17 +76,29 @@ export async function syncGuestImports(
 /** Active transfer commands use the same sender and atomic receipt commit.
  * History is deliberately separate: historical items are not active adds. */
 export async function syncScGuestImports(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,
-  isActive:()=>boolean,verify:()=>Promise<boolean>,onReconciled:()=>void=()=>{}){
+  isActive:()=>boolean,verify:()=>Promise<boolean>,onReconciled:()=>void=()=>{},archiveOperationId?:string){
   if(!storage.scOrdinary)throw new ScUpdateRequired()
   const check=async()=>{if(!isActive()||!await verify()||!isActive())throw new Error('Transfer identity changed')}
-  const pending=await storage.readGuestImports(accountId)
-  if(pending.length){
-    await check()
-    await storage.stageScGuestImports(accountId,isActive)
+  const selected=(b:Awaited<ReturnType<Storage['readGuestImports']>>[number])=>!archiveOperationId||
+    b.archiveOnly&&b.operationId===archiveOperationId
+  if(!archiveOperationId){
+    const pending=await storage.readGuestImports(accountId)
+    if(pending.length){
+      await check()
+      await storage.stageScGuestImports(accountId,isActive)
+    }
+    await flushScOrdinary(storage,client,accountId,isActive,onReconciled)
   }
-  await flushScOrdinary(storage,client,accountId,isActive,onReconciled)
+  // Serialize the history phase with ordinary receipts and Pull. The explicit
+  // archive path must never claim, stage or send any unrelated operation.
+  return serializeAccountItemFlush(storage,accountId,async()=>{
   if(!isActive())return
-  const batches=await storage.readGuestImports(accountId)
+  if(archiveOperationId){
+    if(!(await storage.readGuestImports(accountId)).some(selected))return
+    await check()
+    await storage.stageScGuestImports(accountId,isActive,archiveOperationId)
+  }
+  const batches=(await storage.readGuestImports(accountId)).filter(selected)
   if(!batches.length)return
   await check()
   // The exact receipt is historical proof, and a complete current account
@@ -131,4 +145,5 @@ export async function syncScGuestImports(storage:Storage,client:Pick<SupabaseCli
     await storage.confirmGuestImport(batch,[],[],confirmed,isActive)
     onReconciled()
   }
+  })
 }

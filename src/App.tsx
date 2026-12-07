@@ -59,7 +59,7 @@ export interface ListOperationStatus {
 }
 
 type ResolveItemDeletion = (conflict: ItemDeletionConflict, keepItem: boolean) => Promise<void>
-export function App({ storage, accountId = null, cloudOffline = false, onQueued, refreshRevision = 0, headerActions, accountMenu, onCompleteCloudList, cloudBoundLists = {}, listOperations = [], completionNotice, completionError, accountCloudLists = [], onCreateCloudList, onChangeCloudList, cloudListBusy = false, cloudListError, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, onRetryAccountSync, listIntentActions, lateOperationActions, onPrimeListOrigin, onReviewDraftCreation }: { onReviewDraftCreation?: (operationId:string)=>Promise<void>; lateOperationActions?: LateOperationActions; listIntentActions?: ListIntentActions; onPrimeListOrigin?: (id:string)=>void; onRetryAccountSync?: () => void; storage: Storage; accountId?: string | null; cloudOffline?: boolean; onQueued?: () => void; refreshRevision?: number; headerActions?: ReactNode; accountMenu?: { open: boolean; setOpen: (open: boolean) => void; content: (profile: LocalProfile | undefined) => ReactNode; busy: boolean; name?: string; syncState?: ProfileSyncState; onSelectLocal: () => void; onOpenLinked: (profile: LocalProfile, previousProfileId?: string) => void; sessionAccount?: string | null; removeAuthorizedLocalCopy?: (profileId: string, accountId: string) => Promise<void>; checkLocalProfile?: (account: string) => Promise<boolean>; hiddenAccountIds?: ReadonlySet<string> }; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[], candidateItems?:readonly Item[]) => void; cloudBoundLists?: Record<string, string>; listOperations?: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists?: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[] }) {
+export function App({ storage, accountId = null, cloudOffline = false, onQueued, refreshRevision = 0, headerActions, accountMenu, onCompleteCloudList, cloudBoundLists = {}, listOperations = [], completionNotice, completionError, accountCloudLists = [], onCreateCloudList, onChangeCloudList, cloudListBusy = false, cloudListError, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, onRetryAccountSync, listIntentActions, lateOperationActions, onPrimeListOrigin, onReviewDraftCreation }: { onReviewDraftCreation?: (operationId:string)=>Promise<void>; lateOperationActions?: LateOperationActions; listIntentActions?: ListIntentActions; onPrimeListOrigin?: (id:string)=>void; onRetryAccountSync?: () => void; storage: Storage; accountId?: string | null; cloudOffline?: boolean; onQueued?: () => void; refreshRevision?: number; headerActions?: ReactNode; accountMenu?: { open: boolean; setOpen: (open: boolean) => void; content: (profile: LocalProfile | undefined) => ReactNode; busy: boolean; name?: string; syncState?: ProfileSyncState; onSelectLocal: () => void; onOpenLinked: (profile: LocalProfile, previousProfileId?: string) => void; sessionAccount?: string | null; removeAuthorizedLocalCopy?: (profileId: string, accountId: string, discardPending: boolean) => Promise<void>; syncTransferredArchive?: (accountId: string, operationId: string) => Promise<void>; checkLocalProfile?: (account: string) => Promise<boolean>; hiddenAccountIds?: ReadonlySet<string> }; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[], candidateItems?:readonly Item[]) => void; cloudBoundLists?: Record<string, string>; listOperations?: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists?: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[] }) {
   // Never mount a legacy guest workspace before resolving the durable cutover
   // marker. Otherwise a stale guest view could attempt writes after cutover.
   const [guestProfile, setGuestProfile] = useState<string | null | undefined>(undefined)
@@ -109,7 +109,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
   const [profileActionError, setProfileActionError] = useState('')
   const [profileBusy, setProfileBusy] = useState(false)
   const [profileDeletion, setProfileDeletion] = useState<{
-    id: string; name: string; archiveCount: number; hasMarked: boolean
+    id: string; name: string; archiveCount: number; hasMarked: boolean; cloudAccountId: string | null; authorized: boolean; pending: boolean
   } | null>(null)
   const [archiveTarget, setArchiveTarget] = useState('')
   const [keepArchive, setKeepArchive] = useState(false)
@@ -206,51 +206,59 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     setKeepArchive(false)
     setProfileActionError('')
   }
-  async function confirmProfileDeletion(id: string, choice?: Parameters<Storage['deleteLocalProfile']>[2]) {
+  async function confirmProfileDeletion(id: string, choice?: Parameters<Storage['deleteLocalProfile']>[2], linked?: { accountId: string; discardPending: boolean; authorized: boolean }) {
     setProfileActionError('')
     setProfileBusy(true)
     try {
-      const next = await storage.deleteLocalProfile(id, id, choice)
+      if (linked) {
+        const authorized = linked.accountId === accountId || linked.accountId === accountMenu?.sessionAccount
+        if (authorized !== linked.authorized) throw new Error('Profile deletion target changed')
+        if (authorized) {
+          if (!accountMenu?.removeAuthorizedLocalCopy) throw new Error('Profile deletion target changed')
+          closeProfileDeletion()
+          await accountMenu.removeAuthorizedLocalCopy(id, linked.accountId, linked.discardPending)
+          return
+        }
+      }
+      const next = await storage.deleteLocalProfile(id, id, choice, linked)
       setRegistry(next)
       if (accountId === null) setGuestProfile(next.activeProfileId)
       localChangesQueued()
-      // An archive destined for the open cloud workspace uses the existing
-      // durable archive-only queue immediately; other recipients wait for their login.
-      if (choice?.target && choice.target !== 'new' && accountId && choice.target.accountId === accountId) onQueued?.()
+      // The exact archive batch is already durable. Never request a general
+      // Push for this explicit transfer (including from local mode).
+      if (choice?.target && choice.target !== 'new' && choice.target.accountId && choice.archiveOperationId)
+        void accountMenu?.syncTransferredArchive?.(choice.target.accountId, choice.archiveOperationId)
       closeProfileDeletion()
       if (accountId === null && id === guestProfile) closeMenu()
     } catch (error) {
       setProfileActionError(error instanceof Error && error.message.includes('unsynced operations')
-        ? 'Есть неотправленные изменения. Войдите в этот аккаунт и дождитесь синхронизации перед удалением.'
+        ? 'Появились несинхронизированные изменения. Отмените удаление и откройте диалог снова.'
         : error instanceof Error && error.message.includes('changed')
           ? 'Данные изменились. Отмените удаление и откройте диалог снова.'
           : 'Не удалось удалить профиль. Данные сохранены.')
     } finally { setProfileBusy(false) }
   }
-  async function removeGuestProfile(id: string, name: string, linked: boolean) {
+  async function removeGuestProfile(id: string, linked: boolean) {
     if (profileBusy || accountMenu?.busy || !registry || (accountId === null && !guestProfile)) return
     const source = registry.profiles.find(row => row.id === id)
     if (!source || !!source.cloudAccountId !== linked) return
     setProfileActionError('')
-    if (source.cloudAccountId) {
-      const authorized = source.cloudAccountId === accountId || source.cloudAccountId === accountMenu?.sessionAccount
-      if (authorized && !accountMenu?.removeAuthorizedLocalCopy) return
-      const message = `Удалить локальную копию «${name}» с устройства? ` +
-        (authorized ? 'Сначала будет выполнен выход из аккаунта. ' : '') + 'Данные в облаке сохранятся.'
-      if (!window.confirm(message)) return
-      if (authorized) await accountMenu!.removeAuthorizedLocalCopy!(id, source.cloudAccountId)
-      else await confirmProfileDeletion(id)
-      return
-    }
     setProfileBusy(true)
     try {
       const { registry: latest, archiveCount, hasMarked } = await storage.readLocalProfileDeletion(id)
+      const current = latest.profiles.find(row => row.id === id)
+      if (!current || current.cloudAccountId !== source.cloudAccountId) throw new Error('Profile changed')
+      const cloudAccountId = current.cloudAccountId
+      const authorized = !!cloudAccountId && (cloudAccountId === accountId || cloudAccountId === accountMenu?.sessionAccount)
+      if (authorized && !accountMenu?.removeAuthorizedLocalCopy) throw new Error('Profile changed')
+      const pending = !!cloudAccountId && (await storage.hasAccountSyncWork(cloudAccountId) ||
+        (await storage.readProfilePending(id)).length > 0)
       setRegistry(latest)
       const targets = latest.profiles.filter(row => row.id !== id && !reservedSources.includes(row.id) &&
         !(row.cloudAccountId && accountMenu?.hiddenAccountIds?.has(row.cloudAccountId)))
       setArchiveTarget(defaultArchiveRecipient(targets, latest.activeProfileId, accountId)?.id ?? '')
       setKeepArchive(false)
-      setProfileDeletion({ id, name, archiveCount, hasMarked })
+      setProfileDeletion({ id, name: profileName(current, latest.profiles.indexOf(current)), archiveCount, hasMarked, cloudAccountId, authorized, pending })
     } catch {
       setProfileActionError('Не удалось проверить данные профиля.')
     } finally { setProfileBusy(false) }
@@ -296,8 +304,8 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     (row.cloudAccountId !== accountId && row.cloudAccountId !== accountMenu?.sessionAccount) ||
     !!accountMenu?.removeAuthorizedLocalCopy
   const deleteProfileButton = (id: string, label: string, linked: boolean) =>
-    <DeleteProfileButton name={label} disabled={actionsBusy || pendingProfiles.has(id)}
-      onDelete={() => void removeGuestProfile(id, label, linked)} />
+    <DeleteProfileButton name={label} disabled={actionsBusy}
+      onDelete={() => void removeGuestProfile(id, linked)} />
   const profileMenu = <ProfileMenu name={name} mode={mode} open={menuOpen}
     syncState={accountMenu?.syncState ?? (profile && pendingProfiles.has(profile.id) ? 'waiting' : mode === 'offline' ? 'offline' : 'local')}
     onToggle={() => menuOpen ? closeMenu() : setMenuOpen(true)} onClose={closeMenu}
@@ -306,8 +314,6 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
       setProfileActionError('')
       setProfileRename(name)
     } : undefined}>
-    {displayedProfile && pendingProfiles.has(displayedProfile.id) &&
-      <p className="profile-delete-hint">Для удаления копии сначала синхронизируйте изменения.</p>}
     {mergeAccount && <button type="button" onClick={() => {
       closeMenu(); setSyncRequest(current => ({account:mergeAccount,sequence:(current?.sequence ?? 0)+1}))
     }}>Синхронизация{syncCount?.account === mergeAccount && syncCount.count > 0 ? ` (${syncCount.count})` : ''}</button>}
@@ -337,7 +343,6 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
               <span>{label}</span>
             </button>
             {canDeleteProfile(row) && deleteProfileButton(row.id, label, !!row.cloudAccountId)}
-            {canDeleteProfile(row) && pendingProfiles.has(row.id) && <p>Для удаления копии сначала синхронизируйте изменения.</p>}
           </div>
         })}
       </div>}
@@ -384,9 +389,16 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     {profileDeletion && <WorkspaceDialog label="Удаление профиля" className="e4-editor profile-delete-dialog"
       onDismiss={() => { if (!profileBusy) closeProfileDeletion() }}>
       <h2>Удалить профиль «{profileDeletion.name}»?</h2>
-      <p>Все списки и товары этого профиля будут удалены с устройства. Если хотите сохранить списки, отмените удаление и сначала синхронизируйте профиль.</p>
-      {profileDeletion.hasMarked && <p>В списках есть отмеченные покупки. Чтобы сохранить их в истории, отмените удаление и сначала завершите отмеченные покупки.</p>}
-      {profileDeletion.archiveCount > 0 && <>
+      <p>{profileDeletion.cloudAccountId
+        ? profileDeletion.authorized
+          ? 'Все списки и история покупок будут удалены с этого устройства. Для безвозвратного удаления аккаунта необходимо воспользоваться кнопкой «Удалить аккаунт»'
+          : 'Все списки и история покупок будут удалены с этого устройства. Для безвозвратного удаления аккаунта необходимо авторизоваться'
+        : keepArchive && selectedTarget
+          ? 'Все списки будут безвозвратно удалены. История покупок будет сохранена в профиле ' + profileName(selectedTarget, registry!.profiles.indexOf(selectedTarget))
+          : 'Все списки и история покупок будут безвозвратно удалены.'}</p>
+      {profileDeletion.cloudAccountId && profileDeletion.pending && <p>Несинхронизированные изменения будут безвозвратно потеряны</p>}
+      {!profileDeletion.cloudAccountId && profileDeletion.hasMarked && <p>В списках есть отмеченные покупки. Чтобы сохранить их в истории, отмените удаление и сначала завершите отмеченные покупки.</p>}
+      {!profileDeletion.cloudAccountId && profileDeletion.archiveCount > 0 && <>
         <ProfileTransferPreference checked={!keepArchive} disabled={profileBusy}
           onChange={() => setKeepArchive(false)}>Удалить архив</ProfileTransferPreference>
         <ProfileTransferPreference checked={keepArchive} disabled={profileBusy || !archiveTargets.length}
@@ -404,7 +416,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
               {profileName(row, registry!.profiles.indexOf(row))}{row.cloudAccountId ? ' (локальная копия облака)' : ''}
             </option>)}
           </select>
-          {selectedTarget?.cloudAccountId && <p>История появится в локальной копии сразу и попадёт в облако при синхронизации этого профиля.</p>}
+          {selectedTarget?.cloudAccountId && <p>История сохранится в локальной очереди. При действующей сессии и доступной сети отправим её сразу, иначе — при следующей синхронизации профиля.</p>}
         </>}
       </>}
       {profileActionError && <p role="alert">{profileActionError}</p>}
@@ -413,11 +425,16 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
         <button type="button" className="danger" disabled={profileBusy || (keepArchive && !selectedTarget)}
           onClick={() => {
             if (keepArchive && !selectedTarget) return
-            void confirmProfileDeletion(profileDeletion.id, {
+            if (profileDeletion.cloudAccountId) {
+              void confirmProfileDeletion(profileDeletion.id, undefined, {
+                accountId: profileDeletion.cloudAccountId, discardPending: profileDeletion.pending, authorized: profileDeletion.authorized,
+              })
+            } else void confirmProfileDeletion(profileDeletion.id, {
               archiveCount: profileDeletion.archiveCount, hasMarked: profileDeletion.hasMarked,
-              ...(keepArchive && selectedTarget ? { target: { id: selectedTarget.id, accountId: selectedTarget.cloudAccountId } } : {}),
+              ...(keepArchive && selectedTarget ? { target: { id: selectedTarget.id, accountId: selectedTarget.cloudAccountId },
+                ...(selectedTarget.cloudAccountId ? { archiveOperationId: crypto.randomUUID() } : {}) } : {}),
             })
-          }}>Удалить профиль</button>
+          }}>Удалить</button>
       </div>
     </WorkspaceDialog>}
     {(!registry?.profiles.find(row => row.id === guestProfile)?.cloudAccountId || accountId !== null || localAccount) && <ShoppingWorkspace key={accountId ?? guestProfile ?? 'legacy-guest'} storage={storage} accountId={accountId ?? localAccount?.id ?? null} cloudStatus={

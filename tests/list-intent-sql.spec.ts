@@ -1108,31 +1108,59 @@ test.describe('SC-5 isolated transfer',()=>{
       expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}' AND i.source_item_id IS NULL;`)).toBe('508')
       expect(sql(`SELECT count(*) FROM public.e4_archive_completions WHERE owner_id='${otherId}';`)).toBe('0')
 
-      // The separate "preserve archive on profile deletion" path uses the
-      // same historical worker, but no ordinary active mutation.
-      const sentBefore=activeAttempts.length
+      // AR-5: a single explicit history transfer may run in local mode,
+      // but never drains other archive batches or unrelated ordinary work.
+      const sentBefore=activeAttempts.length, historyBefore=historyAttempts.length
+      loseHistory=true
       const archiveOnly=await page.evaluate(async f=>{
         const r=window.recovery,db=r.createStorage(f.dbName,true)
         try{
-          const source=crypto.randomUUID()
-          const registry=await db.createLocalProfile(source,Date.now())
-          const target=registry.profiles.find(p=>p.cloudAccountId===f.accountId)!
-          const list={id:crypto.randomUUID(),name:'Локальный архив',symbol:'🛒',kind:'permanent' as const,createdAt:Date.now()}
-          await db.saveProfileList(source,list)
-          const item={id:crypto.randomUUID(),listId:list.id,name:'История другого профиля',purchased:true,createdAt:Date.now()}
-          await db.saveProfileItem(source,item)
-          await db.completeProfileList(source,list.id,crypto.randomUUID(),Date.now())
-          await db.deleteLocalProfile(source,source,{archiveCount:1,hasMarked:false,target:{id:target.id,accountId:f.accountId}})
-          const [pending]=await db.readGuestImports(f.accountId)
-          await r.syncScGuestImports(db,r.makeRecoverySqlClient(),f.accountId,()=>true,async()=>true)
-          return {pending,imports:await db.readGuestImports(f.accountId),archive:await db.readAccountArchive(f.accountId)}
+          async function enqueue(name:string){
+            const source=crypto.randomUUID()
+            const registry=await db.createLocalProfile(source,Date.now())
+            const target=registry.profiles.find(p=>p.cloudAccountId===f.accountId)!
+            const list={id:crypto.randomUUID(),name:'Локальный архив '+name,symbol:'🛒',kind:'permanent' as const,createdAt:Date.now()}
+            await db.saveProfileList(source,list)
+            const item={id:crypto.randomUUID(),listId:list.id,name,purchased:true,createdAt:Date.now()}
+            await db.saveProfileItem(source,item)
+            await db.completeProfileList(source,list.id,crypto.randomUUID(),Date.now())
+            const operationId=crypto.randomUUID()
+            await db.deleteLocalProfile(source,source,{archiveCount:1,hasMarked:false,
+              target:{id:target.id,accountId:f.accountId},archiveOperationId:operationId})
+            return operationId
+          }
+          const unrelated=await enqueue('История ожидающая')
+          const selected=await enqueue('История другого профиля')
+          const mapping=(await db.readAccountListMappings(f.accountId)).find(row=>row.remoteListId===f.listId)!
+          const newItem={id:crypto.randomUUID(),listId:mapping.localListId,name:'Не отправлять вместе с архивом',purchased:false,createdAt:Date.now()}
+          await db.saveScItemChanges(f.accountId,[newItem])
+          const pending=await db.readGuestImports(f.accountId),ordinary=await db.readScQueue(f.accountId)
+          let failed=false
+          const send=()=>r.syncScGuestImports(db,r.makeRecoverySqlClient(),f.accountId,()=>true,async()=>true,()=>{},selected)
+          try{await send()}catch{failed=true}
+          const afterFailure=await db.readGuestImports(f.accountId)
+          await send()
+          const after=await db.readGuestImports(f.accountId)
+          await send() // already confirmed: no extra network call
+          return {selected,unrelated,pending,failed,afterFailure,after,ordinary,queue:await db.readScQueue(f.accountId),
+            archive:await db.readAccountArchive(f.accountId)}
         }finally{await db.close()}
-      },fixture)
-      expect(archiveOnly.pending.archiveOnly).toBe(true)
-      expect(archiveOnly.pending.sc?.version).toBe(3)
-      expect(archiveOnly.imports).toEqual([])
-      expect(archiveOnly.archive?.some(a=>a.items.some(i=>i.name==='История другого профиля'))).toBe(true)
+      },{...fixture,listId})
+      expect(archiveOnly.pending).toHaveLength(2)
+      expect(archiveOnly.pending.every(batch=>batch.archiveOnly&&batch.sc?.version===3)).toBe(true)
+      expect(archiveOnly.failed).toBe(true)
+      expect(archiveOnly.afterFailure).toHaveLength(2)
+      expect(archiveOnly.afterFailure.find(b=>b.operationId===archiveOnly.selected)?.sc?.staged).toBe(true)
+      expect(archiveOnly.after).toEqual(archiveOnly.pending.filter(b=>b.operationId===archiveOnly.unrelated))
+      expect(archiveOnly.ordinary).toHaveLength(1)
+      expect(archiveOnly.queue).toEqual(archiveOnly.ordinary)
+      expect(archiveOnly.archive?.filter(a=>a.items.some(i=>i.name==='История другого профиля'))).toHaveLength(1)
+      expect(archiveOnly.archive?.some(a=>a.items.some(i=>i.name==='История ожидающая'))).toBe(false)
       expect(activeAttempts).toHaveLength(sentBefore)
+      expect(historyAttempts).toHaveLength(historyBefore+2)
+      expect(historyAttempts[historyBefore+1]).toEqual(historyAttempts[historyBefore])
+      expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}' AND i.name='История другого профиля';`)).toBe('1')
+      expect(sql(`SELECT count(*) FROM public.e4_archive_items i JOIN public.e4_archive_completions c ON c.id=i.completion_id WHERE c.owner_id='${accountId}' AND i.name='История ожидающая';`)).toBe('0')
     }finally{
       for(const owner of [accountId,otherId]){
         sql(`INSERT INTO shoppingapp_deletion.tombstones(account_id) VALUES ('${owner}'); SELECT shoppingapp_deletion.finish_one();`)

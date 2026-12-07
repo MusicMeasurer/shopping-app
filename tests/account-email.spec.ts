@@ -396,7 +396,7 @@ test('deletes the cloud workspace after a lost confirmation response and keeps l
   expect(calls.some(call => call.path.endsWith('/request_account_deletion'))).toBe(false)
   await page.getByRole('button', { name: 'Удалить аккаунт', exact: true }).click()
   await expect(dialog.getByLabel(/Напомнить мне по почте/)).toHaveCount(0)
-  await dialog.getByRole('button', { name: 'Отправить код' }).click()
+  await dialog.getByRole('button', { name: 'Удалить', exact: true }).click()
   const code = dialog.getByLabel('Код подтверждения')
   await code.fill('222222')
   await dialog.getByRole('button', { name: 'Удалить аккаунт безвозвратно' }).click()
@@ -441,7 +441,7 @@ test('recovers an interrupted deleted-account sign-out without reloading Safari'
   expect(await hasSavedSession()).toBe(true)
   await page.getByRole('button', { name: 'Удалить аккаунт', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Удаление облачного аккаунта' })
-  await dialog.getByRole('button', { name: 'Отправить код' }).click()
+  await dialog.getByRole('button', { name: 'Удалить', exact: true }).click()
   await dialog.getByLabel('Код подтверждения').fill(emailCode)
   await dialog.getByRole('button', { name: 'Удалить аккаунт безвозвратно' }).click()
 
@@ -585,13 +585,13 @@ test('deletes a separate local profile from the cloud menu without changing the 
   const remove = page.getByRole('button', { name: 'Удалить локальный профиль «Мои покупки»', exact: true })
   await remove.click()
   const dialog = page.getByRole('dialog', { name: 'Удаление профиля' })
-  await expect(dialog).toContainText('Все списки и товары')
+  await expect(dialog).toContainText('Все списки и история покупок будут безвозвратно удалены.')
   await expect(dialog.getByRole('checkbox', { name: 'Сохранить архив' })).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Отмена' }).click()
   if (!(await page.locator('#profile-menu').isVisible())) await profile.click()
   await expect(remove).toBeVisible()
   await remove.click()
-  await dialog.getByRole('button', { name: 'Удалить профиль', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Удалить', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   await expect(remove).toHaveCount(0)
   await expect(profile).toHaveAttribute('data-profile-mode', 'cloud')
@@ -632,8 +632,11 @@ for (const failLogout of [false, true]) test(`removing the authorized local copy
       })
     } finally { db.close() }
   })
-  page.once('dialog', dialog => void dialog.dismiss())
   await remove.click()
+  const confirmation = page.getByRole('dialog',{name:'Удаление профиля'})
+  await expect(confirmation).toContainText('Для безвозвратного удаления аккаунта необходимо воспользоваться кнопкой «Удалить аккаунт»')
+  await expect(confirmation.getByText('Несинхронизированные изменения будут безвозвратно потеряны')).toHaveCount(0)
+  await confirmation.getByRole('button',{name:'Отмена',exact:true}).click()
   await expect(profile).toHaveAttribute('data-profile-mode', 'cloud')
   expect(calls.filter(call => call.path === '/auth/v1/logout')).toHaveLength(0)
   expect((await readProfiles()).some(row => row.cloudAccountId === accountId)).toBe(true)
@@ -645,8 +648,8 @@ for (const failLogout of [false, true]) test(`removing the authorized local copy
     if (failLogout) await route.fulfill({ status: 400, json: { code: 'unexpected_failure', msg: 'Test logout failure' } })
     else await route.fallback()
   })
-  page.once('dialog', dialog => void dialog.accept())
   await remove.click()
+  await confirmation.getByRole('button',{name:'Удалить',exact:true}).click()
   if (failLogout) {
     await expect(page.getByRole('alert')).toContainText('Локальная копия не удалена')
     await expect(page.getByRole('button', { name: 'Повторить выход' })).toBeVisible()
@@ -1472,4 +1475,123 @@ test('AR-4 same-email new UUID blocks unknown old status and purges only a confi
   await expect.poll(localState).toEqual({linked:[newAccount],oldWork:0})
   expect(queries.filter(id=>id===accountId)).toHaveLength(2)
   expect(calls.some(c=>c.path.endsWith('/acknowledge_account_deletion_installation'))).toBe(false)
+})
+
+test('AR-5 removes only the signed-out cloud copy and its pending changes offline after explicit consent', async ({page})=>{
+  const calls=await mockCloud(page)
+  await page.goto('/shopping-app/')
+  const profile=page.locator('.profile-menu-trigger')
+  await profile.click()
+  await page.getByLabel('Email',{exact:true}).fill(email)
+  await page.getByLabel('Пароль',{exact:true}).fill(password)
+  await page.getByRole('button',{name:'Войти',exact:true}).click()
+  await page.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud')
+  await profile.click()
+  await page.getByRole('button',{name:'Выйти',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','linked')
+  await fixtureOnline(page,false)
+  await createNamedList(page,'Копия с очередью AR-5')
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Неотправленная покупка')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Неотправленная покупка',exact:true})).toBeVisible()
+  const before=calls.length
+  const localState=()=>page.evaluate(account=>new Promise<{linked:boolean;queued:number;items:number;other:number}>((resolve,reject)=>{
+    const open=indexedDB.open('shopping-app')
+    open.onerror=()=>reject(open.error)
+    open.onsuccess=()=>{
+      const db=open.result
+      const tx=db.transaction(['localProfileRegistry','accountOperations','accountDraftLists','accountItems'])
+      const registry=tx.objectStore('localProfileRegistry').get('device')
+      const ops=tx.objectStore('accountOperations').index('byAccount').count(account)
+      const drafts=tx.objectStore('accountDraftLists').index('byAccount').count(account)
+      const items=tx.objectStore('accountItems').index('byAccount').count(account)
+      tx.oncomplete=()=>{
+        const profiles=registry.result.registry.profiles as {cloudAccountId:string|null}[]
+        db.close();resolve({linked:profiles.some(p=>p.cloudAccountId===account),queued:ops.result+drafts.result,items:items.result,
+          other:profiles.filter(p=>p.cloudAccountId===null).length})
+      }
+      tx.onerror=()=>{db.close();reject(tx.error)}
+    }
+  }),accountId)
+  const saved=await localState()
+  expect(saved.queued).toBeGreaterThan(0)
+  await profile.click()
+  const remove=page.getByRole('button',{name:`Удалить локальный профиль «${email}»`,exact:true})
+  const dialog=page.getByRole('dialog',{name:'Удаление профиля'})
+  await remove.click()
+  await expect(dialog).toContainText('Для безвозвратного удаления аккаунта необходимо авторизоваться')
+  await expect(dialog).toContainText('Несинхронизированные изменения будут безвозвратно потеряны')
+  await expect(dialog.getByRole('checkbox',{name:'Сохранить архив'})).toHaveCount(0)
+  await dialog.getByRole('button',{name:'Отмена',exact:true}).click()
+  expect(await localState()).toEqual(saved)
+  await remove.click()
+  await dialog.getByRole('button',{name:'Удалить',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  expect(await localState()).toEqual({linked:false,queued:0,items:0,other:saved.other})
+  expect(calls.slice(before)).toEqual([])
+})
+
+test('AR-5 explicitly transfers a single archive from local mode with a retained session',async({page})=>{
+  const calls=await openItemSyncFixture(page)
+  const profile=page.locator('.profile-menu-trigger')
+  await fixtureOnline(page,false)
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Очередь не относится к архиву')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Очередь не относится к архиву',exact:true})).toBeVisible()
+  await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await fixtureOnline(page,true)
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Перенесённая история AR-5')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  const item=page.getByRole('checkbox',{name:'Перенесённая история AR-5',exact:true})
+  await item.click()
+  await expect(item).toBeChecked()
+  await page.getByRole('button',{name:'Завершить список',exact:true}).click()
+  await page.getByRole('menuitem',{name:'Завершить список',exact:true}).click()
+  await page.getByRole('button',{name:'Завершить: отмеченные',exact:true}).click()
+  await expect(item).toHaveCount(0)
+  const sent:Record<string,unknown>[]=[]
+  const archiveId=crypto.randomUUID()
+  let completion:Record<string,unknown>|undefined
+  let archiveItems:Record<string,unknown>[]=[]
+  await page.route(`**${fixturePath}/rest/v1/rpc/import_e4_profile_merge`,route=>{
+    const body=route.request().postDataJSON()
+    sent.push(body)
+    const source=body.p_snapshot.archives[0]
+    completion={id:archiveId,source_list_id:source.sourceListId,source_list_name:source.name,
+      completed_at:new Date(source.completedAt).toISOString(),operation_id:body.p_operation}
+    archiveItems=source.items.map((row:{name:string;quantity?:number;unit?:string},ordinal:number)=>({
+      completion_id:archiveId,ordinal,name:row.name,quantity:row.quantity??null,unit:row.unit??null}))
+    return route.fulfill({json:{lists:{},items:[],archives:[archiveId]}})
+  })
+  await page.route(`**${fixturePath}/rest/v1/e4_archive_completions**`,route=>route.fulfill({json:completion?[completion]:[]}))
+  await page.route(`**${fixturePath}/rest/v1/e4_archive_items**`,route=>route.fulfill({json:archiveItems}))
+  const pending=()=>page.evaluate(account=>new Promise<{ordinary:number;archive:number}>((resolve,reject)=>{
+    const open=indexedDB.open('shopping-app')
+    open.onerror=()=>reject(open.error)
+    open.onsuccess=()=>{
+      const db=open.result
+      const tx=db.transaction(['accountOperations','guestImports'])
+      const ordinary=tx.objectStore('accountOperations').index('byAccount').count(account)
+      const imports=tx.objectStore('guestImports').getAll()
+      tx.oncomplete=()=>{db.close();resolve({ordinary:ordinary.result,archive:imports.result.filter(b=>b.accountId===account&&!b.imported&&b.archiveOnly).length})}
+      tx.onerror=()=>{db.close();reject(tx.error)}
+    }
+  }),accountId)
+  const original=await pending()
+  expect(original.ordinary).toBeGreaterThan(0)
+  const before=calls.length
+  await profile.click()
+  await page.getByRole('button',{name:'Удалить локальный профиль «Мои покупки»',exact:true}).click()
+  const dialog=page.getByRole('dialog',{name:'Удаление профиля'})
+  await dialog.getByRole('checkbox',{name:'Сохранить архив',exact:true}).check()
+  await expect(dialog).toContainText('История покупок будет сохранена в профиле '+email)
+  await dialog.getByRole('button',{name:'Удалить',exact:true}).click()
+  await expect.poll(()=>sent.length,{timeout:INITIAL_SYNC_TIMEOUT}).toBe(1)
+  await expect.poll(pending,{timeout:INITIAL_SYNC_TIMEOUT}).toEqual(original)
+  await expect(profile).toHaveAttribute('data-profile-mode','linked')
+  expect(sent[0]).toMatchObject({p_account:accountId,p_snapshot:{lists:[],items:[],archives:[{items:[{name:'Перенесённая история AR-5'}]}]}})
+  expect(calls.slice(before).filter(c=>/push_e4_account_changes|pull_e4_account_changes|snapshot_e4_account_changes|\/auth\/v1\/logout|account_deletion_installation_status/.test(c.path))).toEqual([])
 })

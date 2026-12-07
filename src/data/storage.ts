@@ -1367,7 +1367,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     /** Freeze one add-only ordinary outbox and independent historical keys.
      * No network call or source deletion occurs in this transaction. */
-    async stageScGuestImports(accountId:string,isActive:()=>boolean):Promise<void>{
+    async stageScGuestImports(accountId:string,isActive:()=>boolean,archiveOperationId?:string):Promise<void>{
       if(!scMode)throw new ScUpdateRequired()
       const tx=(await database).transaction(['accountDeletions','guestImports','localProfileRegistry','accountDraftLists',
         'accountListMappings','accountOperations','accountCompletionRequests','accountCompletions'],'readwrite')
@@ -1375,7 +1375,8 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       try{
         if(!isActive()||await tx.objectStore('accountDeletions').get(accountId))throw new Error('Account changed')
         const transfers=tx.objectStore('guestImports'),drafts=tx.objectStore('accountDraftLists'),queue=tx.objectStore('accountOperations')
-        const batches=(await transfers.getAll()).filter(b=>b.accountId===accountId&&!b.imported)
+        const batches=(await transfers.getAll()).filter(b=>b.accountId===accountId&&!b.imported&&
+          (!archiveOperationId||b.archiveOnly&&b.operationId===archiveOperationId))
         if(batches.some(b=>b.sc?.version!==3||b.collisionMode))throw new ScUpdateRequired()
         if(!batches.length){await done;return}
         const registry=(await tx.objectStore('localProfileRegistry').get('device'))?.registry
@@ -1383,12 +1384,14 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const [ds,ms,ops,rs,legacy]=await Promise.all([drafts.index('byAccount').getAll(accountId),
           tx.objectStore('accountListMappings').index('byAccount').getAll(accountId),queue.index('byAccount').getAll(accountId),
           tx.objectStore('accountCompletionRequests').index('byAccount').getAll(accountId),tx.objectStore('accountCompletions').index('byAccount').getAll(accountId)])
-        if(scWork(ds,ms,ops,rs,legacy).some(w=>w.state.rejected))throw new ScUpdateRequired()
-        let sequence=scWork(ds,ms,ops,rs,legacy).reduce((max,w)=>Math.max(max,w.state.sequence),0)
+        const ordinary=archiveOperationId?[]:scWork(ds,ms,ops,rs,legacy)
+        if(ordinary.some(w=>w.state.rejected))throw new ScUpdateRequired()
+        let sequence=ordinary.reduce((max,w)=>Math.max(max,w.state.sequence),0)
         for(const batch of batches){
           const state=batch.sc!
           if(state.staged)continue
-          if(batch.removeSource&&!registry.profiles.some(p=>p.id===batch.key&&!p.cloudAccountId)||
+          if(archiveOperationId&&(!batch.archiveOnly||batch.removeSource)||
+            batch.removeSource&&!registry.profiles.some(p=>p.id===batch.key&&!p.cloudAccountId)||
             batch.archiveOnly&&(batch.lists.length||batch.items.length)||!batch.archiveOnly&&!batch.removeSource)
             throw new Error('Transfer source changed')
           const listIds=new Map<string,string>(),historyIds=new Map<string,string>(),pending:string[]=[]
@@ -1546,7 +1549,8 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     async deleteLocalProfile(profileId: string, confirmationId: string, choice?: {
       archiveCount: number; hasMarked: boolean
       target?: { id: string; accountId: string | null } | 'new'
-    }): Promise<LocalProfileRegistry> {
+      archiveOperationId?: string
+    }, linked?: { accountId: string; discardPending: boolean }): Promise<LocalProfileRegistry> {
       if (!profileId.trim() || confirmationId !== profileId) throw new Error('Profile deletion confirmation mismatch')
       const db = await database
       const tx = db.transaction([
@@ -1566,6 +1570,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const source = current.registry.profiles.find(profile => profile.id === profileId)
         if (!source) throw new Error('Unknown local profile')
         const accountId = source.cloudAccountId
+        if (linked && accountId !== linked.accountId) throw new Error('Profile deletion target changed')
         const archives = tx.objectStore('profileArchives')
         const snapshots = await archives.index('byProfile').getAll(profileId)
         if ((accountId && choice) || (!accountId && snapshots.length && !choice))
@@ -1583,22 +1588,31 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             tx.objectStore('accountDraftLists').index('byAccount').count(accountId),
             tx.objectStore('guestImports').getAll(),
           ])
-          if (operations || completions || requests || drafts || imports.some(batch => batch.accountId === accountId && !batch.imported) ||
-              (await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).some(row => row.pendingMetadata?.length || row.pendingSort?.length || row.pendingMerge))
+          const pending = operations || completions || requests || drafts || imports.some(batch => batch.accountId === accountId && !batch.imported) ||
+              (await tx.objectStore('accountListMappings').index('byAccount').getAll(accountId)).some(row => row.pendingMetadata?.length || row.pendingSort?.length || row.pendingMerge) ||
+              await tx.objectStore('profilePendingOperations').index('byProfile').count(profileId)
+          if (pending && !linked?.discardPending)
             throw new Error('Profile has unsynced operations; deletion blocked')
+          // Explicit local-copy removal never sends a server deletion. Removing
+          // an unfinished import releases its independent source, not its data.
+          const legacyOwner=(await tx.objectStore('profileMigrations').get('legacy-guest-v1'))?.profileId
+          if(legacyOwner&&imports.some(batch=>batch.key===legacyOwner&&batch.accountId===accountId&&batch.imported&&batch.removeSource)){
+            for(const name of ['lists','items','archives','pendingOperations'] as const)await tx.objectStore(name).clear()
+          }
+          for(const batch of imports)if(batch.accountId===accountId)await tx.objectStore('guestImports').delete(batch.key)
           await tx.objectStore('profileMigrations').put({
             key: 'restore-account:' + accountId, profileId, completedAt: Date.now(),
           })
           await tx.objectStore('accountArchiveCache').delete(accountId)
           await tx.objectStore('accountFeed').delete(accountId)
           await tx.objectStore('accountSyncEvents').delete(accountId)
-          for (const storeName of ['accountItems', 'accountListMappings', 'accountItemVersions'] as const) {
+          for (const storeName of ['accountItems', 'accountListMappings', 'accountItemVersions', 'accountOperations', 'accountCompletions', 'accountCompletionRequests', 'accountDraftLists'] as const) {
             const store = tx.objectStore(storeName)
             for (const key of await store.index('byAccount').getAllKeys(accountId)) await store.delete(key)
           }
         }
         const pending = await tx.objectStore('profilePendingOperations').index('byProfile').getAll(profileId)
-        if (pending.length) throw new Error('Profile has unsynced operations; deletion blocked')
+        if (pending.length && !(accountId && linked?.discardPending)) throw new Error('Profile has unsynced operations; deletion blocked')
         let registry = {
           ...current.registry,
           profiles: current.registry.profiles.map((profile, index) =>
@@ -1616,7 +1630,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
               (target.cloudAccountId && await tx.objectStore('accountDeletions').get(target.cloudAccountId)))
             throw new Error('Profile deletion target changed')
           if (target.cloudAccountId) {
-            const operationId = crypto.randomUUID()
+            const operationId = choice?.archiveOperationId ?? crypto.randomUUID()
             await tx.objectStore('guestImports').add({
               key: `archive:${operationId}`, accountId: target.cloudAccountId, operationId, imported: false,
               lists: [], items: [], archives: snapshots.map(row => row.record), archiveOnly: true,
@@ -1643,6 +1657,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         }
         await tx.objectStore('localProfileRegistry').put({ key: 'device', registry })
         await done
+        if(accountId)listSyncLedger.reset(accountId)
         return registry
       } catch (error) {
         try { tx.abort() } catch { /* already aborted */ }
@@ -3183,11 +3198,16 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         listSyncLedger.begin(accountId, id, [listId], 'feed', false, scope, itemIds)
       }
       const tx = (await database).transaction(['accountDeletions', 'accountFeed', 'accountSyncEvents', 'accountListMappings', 'accountItems',
-        'accountItemVersions', 'accountOperations', 'accountCompletions', 'accountCompletionRequests', 'accountDraftLists'], 'readwrite')
+        'accountItemVersions', 'accountOperations', 'accountCompletions', 'accountCompletionRequests', 'accountDraftLists', 'profileMigrations', 'localProfileRegistry'], 'readwrite')
       if (await tx.objectStore('accountDeletions').get(accountId)) throw new Error('Account data was deleted')
       const done = tx.done
       void done.catch(() => {})
       try {
+        // A stale response must not recreate a removed local copy, even if a different tab still considers its context active.
+        if (await tx.objectStore('profileMigrations').get('restore-account:' + accountId)) {
+          const registry = (await tx.objectStore('localProfileRegistry').get('device'))?.registry
+          if (!registry?.profiles.some(profile => profile.cloudAccountId === accountId)) throw new Error('Local account copy removed')
+        }
         const feeds = tx.objectStore('accountFeed')
         const previous = await feeds.get(accountId)
         if (!isActive()) throw new Error('Account changed during feed synchronization')
