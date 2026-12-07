@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { verifiedAccountId, checkVerifiedAccountId, verifySessionUser } from './verified-account'
+import { createOperationAdmission, verifiedAccountId, checkVerifiedAccountId, verifySessionUser } from './verified-account'
 
 const id = '123e4567-e89b-42d3-a456-426614174000'
 const other = '223e4567-e89b-42d3-a456-426614174001'
@@ -86,4 +86,24 @@ it('AR-8.1 carries only the server-confirmed identity and email for the exact ca
   expect(getUser).toHaveBeenCalledExactlyOnceWith('token')
   getUser.mockResolvedValueOnce({data:{user:{id:other,email:'other@example.test'}},error:null} as never)
   expect(await verifySessionUser(client,candidate)).toBeNull()
+})
+
+it('AR-9.3 shares confirmation inside one operation, renews a fresh barrier and rejects token replacement', async () => {
+  const {client,getUser} = clientWithUser(id)
+  const candidate = {user:{id},access_token:'token',expires_at:Math.floor(Date.now()/1000)+3600}
+  const read = vi.mocked(client.auth.getSession)
+  read.mockResolvedValue({data:{session:candidate},error:null} as never)
+  let active = true
+  const admit = createOperationAdmission(client,id,candidate,()=>active)
+  expect(await admit()).toBe(true)
+  expect(await admit()).toBe(true)
+  expect(getUser).toHaveBeenCalledOnce()
+  expect(await admit(true)).toBe(true)
+  expect(getUser).toHaveBeenCalledTimes(2)
+  read.mockResolvedValue({data:{session:{...candidate,access_token:'replacement'}},error:null} as never)
+  expect(await admit(true)).toBe(false)
+  read.mockResolvedValue({data:{session:candidate},error:null} as never)
+  active = false
+  expect(await admit()).toBe(false)
+  expect(getUser).toHaveBeenCalledTimes(2)
 })

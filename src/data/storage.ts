@@ -1516,6 +1516,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           }
           if(scMode&&!isActive())throw new Error('Transfer identity changed')
           await tx.objectStore('guestImports').put({ ...current, imported: true, lists: [], items: [], archives: [] })
+          if(scMode&&!isActive())throw new Error('Transfer identity changed')
         }
         await done
       } catch (error) {
@@ -2584,13 +2585,14 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     /** A composition uses the same durable command format and sender. The
      * request store is only its local projection, not a second protocol. */
-    async queueScComposition(request:CloudCompletionRequest,local=false,confirmed?:readonly Item[]):Promise<void>{
+    async queueScComposition(request:CloudCompletionRequest,local=false,confirmed?:readonly Item[],isCurrent=()=>true):Promise<void>{
       if(!scMode||request.sc||request.v2||request.reviewOnly)throw new ScUpdateRequired()
       const {accountId,localListId,remoteListId,operationId,mode,createdAt}=request
       const tx=(await database).transaction(['accountDeletions','accountCompletionRequests','accountCompletions','accountDraftLists',
         'accountListMappings','accountItems','accountOperations','localProfileRegistry'],'readwrite')
       const done=tx.done;void done.catch(()=>{})
       try{
+        if(!isCurrent())throw new Error('Список изменился. Подтвердите действие заново.')
         if(await tx.objectStore('accountDeletions').get(accountId))throw new Error('Account data was deleted')
         const requests=tx.objectStore('accountCompletionRequests'),draftStore=tx.objectStore('accountDraftLists'),
           queue=tx.objectStore('accountOperations'),items=tx.objectStore('accountItems')
@@ -2628,6 +2630,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
             ...(local?{fromLocalCopy:true as const,localKind:meta.kind}:{})})
         }
         await markListsChanged(tx.objectStore('localProfileRegistry'),{accountId})
+        if(!isCurrent())throw new Error('Список изменился. Подтвердите действие заново.')
         await done
         listSyncLedger.changed()
       }catch(error){try{tx.abort()}catch{}await done.catch(()=>{});throw error}

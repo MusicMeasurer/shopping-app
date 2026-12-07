@@ -87,6 +87,38 @@ export async function checkVerifiedAccountId(client: Pick<SupabaseClient, 'auth'
   }, isCurrent)
 }
 
+/** An explicit operation may reuse its own admission while the exact session
+ * remains current. A fresh barrier never transfers proof to a different token. */
+export function createOperationAdmission(client: Pick<SupabaseClient, 'auth'>, account: string,
+  candidate: SessionCandidate, isCurrent: () => boolean) {
+  const exact = {user:{id:account},access_token:candidate.access_token,expires_at:candidate.expires_at}
+  const token = exact.access_token
+  const expiry = exact.expires_at
+  let verifiedUntil = 0
+  let closed = false
+  return async (fresh = false): Promise<boolean> => {
+    if (closed) return false
+    try {
+      return await withSessionBudget(async current => {
+        const { data, error } = await readCloudSession(client.auth, current)
+        const session = data.session
+        if (!current() || error || accountIdFromSessionCandidate(session) !== account ||
+          session?.access_token !== token || session?.expires_at !== expiry) { closed = true; return false }
+        if (!fresh && performance.now() < verifiedUntil) return true
+        const started = performance.now()
+        verifiedUntil = 0
+        const user = await verifySessionUser(client, exact, current)
+        if (!current() || user?.id !== account) { closed = true; return false }
+        const latest = await readCloudSession(client.auth, current)
+        if (!current() || latest.error || accountIdFromSessionCandidate(latest.data.session) !== account ||
+          latest.data.session?.access_token !== token || latest.data.session?.expires_at !== expiry) { closed = true; return false }
+        verifiedUntil = started + sessionTimeoutMs
+        return true
+      }, isCurrent)
+    } catch { closed = true; return false }
+  }
+}
+
 export type VerifiedUser = Readonly<{ id: string; email?: string }>
 const identities = new WeakMap<Auth, Map<string, Pending<VerifiedUser | null>>>()
 

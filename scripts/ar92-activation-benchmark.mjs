@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -32,7 +33,7 @@ const identityFor = request => {
   } catch {return undefined}
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms))
-let calls, items, lists, directory, failure, pullHold, sockets
+let calls, items, lists, directory, failure, pullHold, sockets, archives, receipts, failedCommand, holdArchiveResponse, replayOperation, replayPayload, replayCount
 const server = http.createServer(async (req,res) => {
   const url = new URL(req.url,origin)
   const endpoint = url.pathname
@@ -77,10 +78,45 @@ const server = http.createServer(async (req,res) => {
   if(endpoint.endsWith('/register_account_deletion_installation'))return send(true)
   if(endpoint.endsWith('/snapshot_e4_account_changes'))return send(snapshot(actor))
   if(endpoint.endsWith('/pull_e4_account_changes_v2'))return send({head:body.p_after,through:body.p_after,events:[]})
+  const saveArchive = (operationId, name, listId, completedAt, rows) => {
+    const id = randomUUID()
+    const completion = {id,owner_id:actor,source_list_id:listId,source_list_name:name,
+      completed_at:completedAt,operation_id:operationId}
+    archives.push({completion,items:rows.map(({name,quantity,unit,id:sourceItemId},ordinal)=>({completion_id:id,ordinal,name,quantity:quantity??null,unit:unit??null,source_item_id:sourceItemId??null}))})
+    return id
+  }
+  if(endpoint.endsWith('/import_sc_archive_v3')){
+    const source=body.p_snapshot
+    let receipt=receipts.get(body.p_operation)
+    if(!receipt){
+      const id=saveArchive(body.p_operation,source.name,source.source_list_id,source.completed_at,source.items)
+      receipt={status:'ok',operation_id:body.p_operation,source_key:source.source_key,archive_id:id}
+      receipts.set(body.p_operation,receipt)
+    }
+    if(holdArchiveResponse){
+      replayOperation??=body.p_operation
+      replayPayload??=JSON.stringify(body.p_snapshot)
+      return send({code:'22023',message:'Fixture withheld committed archive receipt'},400)
+    }
+    if(replayOperation===body.p_operation){
+      assert.equal(JSON.stringify(body.p_snapshot),replayPayload)
+      replayCount++
+    }
+    return send(receipt)
+  }
+  if(endpoint.endsWith('/e4_archive_completions')||endpoint.endsWith('/e4_archive_items')){
+    const owned=archives.filter(row=>row.completion.owner_id===actor)
+    const filter=url.searchParams.get(endpoint.endsWith('_items')?'completion_id':'id')
+    const result=owned.filter(row=>!filter||filter.includes(row.completion.id))
+    return send(endpoint.endsWith('_items')?result.flatMap(row=>row.items):result.map(row=>row.completion))
+  }
   if(endpoint.endsWith('/push_e4_account_changes_v3')){
     entry.kinds=body.p_operations.map(command=>command.kind)
     const results=[]
     for(const command of body.p_operations){
+      if(failedCommand===command.kind){results.push({operation_id:command.operation_id,outcome:'error',code:'22023'});continue}
+      const exact=receipts.get(command.operation_id)
+      if(exact){results.push(exact);continue}
       if(command.kind==='list.create'){
         const row={id:command.list_id,owner_id:actor,name:command.patch.name,kind:'permanent',
           position:Object.values(lists).filter(row=>row.owner_id===actor).length,revision:1,symbol:command.patch.symbol}
@@ -91,7 +127,23 @@ const server = http.createServer(async (req,res) => {
           quantity:command.patch.quantity??null,unit:command.patch.unit??null,version:1,created_at:date}
         items[row.id]=row
         results.push({outcome:'applied',operation_id:command.operation_id,list_id:row.list_id,item_id:row.id,snapshot:row})
+      }else if(command.kind==='item.update'&&items[command.item_id]){
+        const row=items[command.item_id]={...items[command.item_id],...command.patch,version:items[command.item_id].version+1}
+        results.push({outcome:'applied',operation_id:command.operation_id,list_id:row.list_id,item_id:row.id,snapshot:row})
+      }else if(command.kind==='list.complete'&&lists[command.list_id]?.owner_id===actor){
+        const row=lists[command.list_id]={...lists[command.list_id],revision:lists[command.list_id].revision+1}
+        const archived=(command.patch.archive_ids??[]).map(id=>items[id])
+        const archive_id=archived.length?saveArchive(command.operation_id,row.name,row.id,date,archived):null
+        const objects=command.patch.item_ids.map(id=>{
+          const item=items[id]
+          delete items[id]
+          const ordinal=archived.indexOf(item)
+          return {item_id:id,snapshot:{...item,version:item.version+1,deleted_at:date},
+            archive_ordinal:ordinal<0?null:ordinal}
+        })
+        results.push({outcome:'applied',operation_id:command.operation_id,list_id:row.id,snapshot:row,archive_id,objects})
       }else return send({code:'22023',message:'Unsupported fixture command'},400)
+      receipts.set(command.operation_id,results.at(-1))
     }
     return send({status:'ok',results})
   }
@@ -115,7 +167,7 @@ const settle=async (minimum=650)=>{
   await until(()=>performance.now()-Math.max(start,calls.at(-1)?.at??0)>=minimum,6000)
 }
 async function run(revision,iteration,consent=false){
-  directory='ar92-sc-dist';calls=[];items={};sockets=[];failure=null;pullHold=null;serial=0
+  directory=process.env.AR93_DIST??'ar92-sc-dist';archives=[];receipts=new Map();failedCommand=null;holdArchiveResponse=false;replayOperation=null;replayPayload=null;replayCount=0;calls=[];items={};sockets=[];failure=null;pullHold=null;serial=0
   lists={
     [list]:{id:list,owner_id:account,name:'Список AR-7',kind:'permanent',position:0,revision:2},
     [otherList]:{id:otherList,owner_id:otherAccount,name:'Список AR-9 B',kind:'permanent',position:0,revision:2}
@@ -213,8 +265,114 @@ async function run(revision,iteration,consent=false){
   }
   const toLocal=async()=>{await profile.click();await action('Локальный профиль Мои покупки').click();await mode('local');await ready();await settle()}
   const toCloud=async()=>{await profile.click();await page.locator('.profile-option > button:first-child').filter({hasText:email}).click();await done(account)}
+  const add=async name=>{
+    await input.fill(name)
+    await action('Добавить товар').click()
+    await page.getByRole('checkbox',{name,exact:true}).waitFor()
+  }
+  const complete=async (name,mark=true)=>{
+    const item=page.getByRole('checkbox',{name,exact:true})
+    if(mark)await item.click()
+    await action('Завершить список').click()
+    await page.getByRole('menuitem',{name:'Завершить список',exact:true}).click()
+    await action('Завершить: отмеченные').click()
+    await item.waitFor({state:'detached'})
+  }
   try{
     await page.goto(app);await ready()
+    const custom=process.env.AR93_SCENARIO
+    if(custom==='history'||custom==='local-history'){
+      const count=Number(process.env.AR93_ARCHIVES??2)
+      if(custom==='local-history'){
+        await fillLogin(email);await action('Войти').click();await action('Не синхронизировать').click();await done(account)
+        await toLocal()
+      }
+      for(let index=0;index<count;index++){const name='История AR-9 '+index;await add(name);await complete(name)}
+      await add('Перенос AR-9.2')
+      if(custom==='history'){
+        await fillLogin(email)
+        const consentDelay=Number(process.env.AR93_CONSENT_DELAY??0)
+        const expireAtConsent=process.env.AR93_EXPIRE_AT_CONSENT==='1'
+        const interrupted=process.env.AR93_REPLAY==='1'
+        holdArchiveResponse=interrupted
+        const batchState=()=>page.evaluate(()=>new Promise((resolve,reject)=>{
+          const request=indexedDB.open('shopping-app')
+          request.onerror=()=>reject(request.error)
+          request.onsuccess=()=>{
+            const db=request.result
+            const read=db.transaction('guestImports').objectStore('guestImports').getAll()
+            read.onsuccess=()=>{resolve(read.result.map(({imported,archives,items})=>({imported,archives:archives.length,items:items.length})));db.close()}
+            read.onerror=()=>{reject(read.error);db.close()}
+          }
+        }))
+
+        await measure('transfer-history-'+count+(expireAtConsent?'-refresh':consentDelay?'-delayed':interrupted?'-replay':''),async()=>{
+          await action('Войти').click()
+          const consent=action('Синхронизировать профиль')
+          await consent.waitFor()
+          if(consentDelay)await sleep(consentDelay)
+          if(expireAtConsent)await page.evaluate(()=>{
+            for(const key of Object.keys(localStorage)){
+              if(!key.includes('auth-token'))continue
+              const value=JSON.parse(localStorage.getItem(key))
+              if(value?.access_token)localStorage.setItem(key,JSON.stringify({...value,expires_at:1}))
+            }
+          })
+          await consent.click()
+          if(interrupted){
+            await until(()=>replayOperation!==null)
+            await until(async()=>await syncMode()==='error')
+            assert.ok((await batchState()).some(batch=>!batch.imported&&batch.archives===count&&batch.items>0))
+            holdArchiveResponse=false
+            await profile.click()
+            await action('Повторить синхронизацию').click()
+          }
+          await done(account)
+          await until(()=>archives.length===count&&Object.values(items).some(row=>row.name==='Перенос AR-9.2'))
+          assert.ok((await batchState()).some(batch=>batch.imported&&!batch.archives&&!batch.items))
+          if(interrupted)assert.ok(replayCount>0)
+        },{ui:()=>mode('cloud')})
+      }else{
+        await settle()
+        await measure('local-archive-'+count,async()=>{
+          await profile.click()
+          await action('Удалить локальный профиль «Мои покупки»').click()
+          const dialog=page.getByRole('dialog',{name:'Удаление профиля'})
+          await dialog.getByRole('checkbox',{name:'Сохранить архив',exact:true}).check()
+          await dialog.getByRole('button',{name:'Удалить',exact:true}).click()
+          await until(()=>archives.length===count)
+        },{ui:null})
+      }
+      return
+    }
+    if(custom==='list'){
+      await fillLogin(email);await action('Войти').click();await action('Не синхронизировать').click();await done(account)
+      await settle()
+      const currentIds=Object.keys(lists)
+      await measure('list-create',async()=>{
+        await action('Новый список').click()
+        await until(()=>Object.keys(lists).some(id=>!currentIds.includes(id)))
+        await synced()
+      })
+      await ready()
+      await add('Покупка AR-9')
+      await until(()=>Object.values(items).some(item=>item.name==='Покупка AR-9'))
+      await page.getByRole('checkbox',{name:'Покупка AR-9',exact:true}).click()
+      await until(()=>Object.values(items).some(item=>item.name==='Покупка AR-9'&&item.purchased))
+      await synced();await settle()
+      page.on('dialog',dialog=>dialog.accept())
+      await measure('list-complete',async()=>{await complete('Покупка AR-9',false);await synced();await until(()=>archives.length===1)})
+      failedCommand='item.add'
+      await add('Повтор AR-9')
+      await until(async()=>await syncMode()==='error')
+      await settle();failedCommand=null
+      await measure('list-retry',async()=>{
+        await action('Ошибка синхронизации — Повтор AR-9').click()
+        await page.getByRole('dialog',{name:'Синхронизация',exact:true}).getByRole('button',{name:'Повторить синхронизацию',exact:true}).click()
+        await until(()=>Object.values(items).some(item=>item.name==='Повтор AR-9'))
+      })
+      return
+    }
     if(consent){
       await input.fill('Перенос AR-9.2')
       await action('Добавить товар').click()
@@ -263,6 +421,6 @@ try{
   const revision=process.env.GITHUB_SHA??'local'
   for(let i=1;i<=Number(process.env.AR92_RUNS??3);i++){
     await run(revision,i)
-    await run(revision,i,true)
+    if(!process.env.AR93_SCENARIO)await run(revision,i,true)
   }
 }finally{await browser.close();server.close()}

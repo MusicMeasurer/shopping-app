@@ -76,9 +76,9 @@ export async function syncGuestImports(
 /** Active transfer commands use the same sender and atomic receipt commit.
  * History is deliberately separate: historical items are not active adds. */
 export async function syncScGuestImports(storage:Storage,client:Pick<SupabaseClient,'rpc'|'from'>,accountId:string,
-  isActive:()=>boolean,verify:()=>Promise<boolean>,onReconciled:()=>void=()=>{},archiveOperationId?:string){
+  isActive:()=>boolean,verify:(fresh?:boolean)=>Promise<boolean>,onReconciled:()=>void=()=>{},archiveOperationId?:string){
   if(!storage.scOrdinary)throw new ScUpdateRequired()
-  const check=async()=>{if(!isActive()||!await verify()||!isActive())throw new Error('Transfer identity changed')}
+  const check=async(fresh=false)=>{if(!isActive()||!await verify(fresh)||!isActive())throw new Error('Transfer identity changed')}
   const selected=(b:Awaited<ReturnType<Storage['readGuestImports']>>[number])=>!archiveOperationId||
     b.archiveOnly&&b.operationId===archiveOperationId
   if(!archiveOperationId){
@@ -141,7 +141,9 @@ export async function syncScGuestImports(storage:Storage,client:Pick<SupabaseCli
         throw new Error('Transfer historical archive mismatch')
       confirmed.push(archive)
     }
-    await check()
+    // Admission may cover staging and reads, but source cleanup requires
+    // confirmation after the final receipt and all its data have been read.
+    await check(true)
     await storage.confirmGuestImport(batch,[],[],confirmed,isActive)
     onReconciled()
   }

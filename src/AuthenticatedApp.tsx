@@ -44,7 +44,7 @@ import { createAuthController, type PreparationIdentity, type SessionProof } fro
 import { coversReadinessPull, createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type PreparedPull, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
-import { invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, SessionTimeout, SessionInterrupted } from './data/verified-account'
+import { createOperationAdmission, invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, SessionTimeout, SessionInterrupted } from './data/verified-account'
 import type { AuthView } from './data/auth-view'
 import { accountIdFromSessionCandidate, type SessionCandidate } from './data/auth-scope'
 
@@ -168,6 +168,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean, reasons?: number) => void) | undefined>(undefined)
   const recoveryReadyAccount = useRef<string | null>(null)
   const preparedRecoveryProof = useRef<{ account: string; generation: number; proof: SessionProof; feed?: PreparedPull } | undefined>(undefined)
+  const queuedCompletionProof = useRef<{ account: string; generation: number; proof: SessionProof } | undefined>(undefined)
   const feedInvalidation = useRef(0)
   const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
   const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
@@ -365,10 +366,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const registry = await storage.readLocalProfiles()
       if (!registry) throw new SessionInterrupted()
       const source = registry.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
-      const restoredProfile = registry.workspaceMode === 'cloud' ? registry.profiles.find(p =>
-        p.id === registry.activeProfileId && p.cloudAccountId === currentAccount) : undefined
       const pending = await storage.readGuestImports(currentAccount)
-      const boundPreparation = !!(restoredProfile && deletionApi && !offerTransfer.current && !pending.length)
       let collisionMode: 'separate' | 'merge' | undefined
       let scConsent=false
       if (source && offerTransfer.current && !source.skipTransferPrompt && !pending.some(batch => !batch.archiveOnly)) {
@@ -410,8 +408,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       try {
         markAuthStage('merge_sync_start')
         if(storage.scOrdinary){
-          if((await storage.readGuestImports(currentAccount)).length)await syncScGuestImports(storage,client,currentAccount,preparationActive,
-            async()=>preparationActive()&&await verifiedAccountId(client,preparationActive)===currentAccount)
+          if((await storage.readGuestImports(currentAccount)).length){
+            const transferCurrent = controller?.captureSessionScope(currentAccount)
+            const active = () => preparationActive() && !!transferCurrent?.()
+            await syncScGuestImports(storage,client,currentAccount,active,async fresh => {
+              const transferProof = await ensureAdmission(fresh)
+              return active() && transferProof.user.id === currentAccount
+            })
+          }
         }else await syncGuestImports(storage, client, currentAccount,
           async () => preparationActive() && await verifiedAccountId(client, preparationActive) === currentAccount, 'profile')
         markAuthStage('merge_sync_complete')
@@ -429,11 +433,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           if (selected) await storage.recordAccountSyncContext(currentAccount, selected)
         } catch { /* optional context capture; existing data synchronization remains authoritative */ }
       }
-      // Only a completed, actually applied feed from this restored workspace
+      // Only a completed, actually applied feed from this prepared workspace
       // is eligible for the first recovery. The existing boolean contract
       // alone also accepts a bounded batch or a lost cursor comparison.
       const pullProof = await ensureAdmission()
-      const canPrepareRead = boundPreparation && !restore && pullProof.current() &&
+      const canPrepareRead = pullProof.current() &&
         !await storage.hasAccountSyncWork(currentAccount)
       const revision = feedInvalidation.current
       const prepared: { feed?: PreparedPull } = {}
@@ -479,7 +483,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setCloudLists(rows.map(row => ({ id: row.id, name: row.name })))
         setCloudBindings(Object.fromEntries(confirmedMappings.map(row => [row.localListId, row.remoteListId])))
       }
-      if (preparationActive() && boundPreparation && controller && preparationCurrent()) {
+      if (preparationActive() && controller) {
         // Keep one fresh verification after the preparation Pull. Hand it
         // to the very first recovery, not to an arbitrary later cycle.
         const readyGeneration = preparationGeneration + 1
@@ -533,13 +537,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const automaticFlushRunning = useRef(new Map<string, { generation: number; task: Promise<FlushOutcome> }>())
   const flushRequested = useRef(new Map<string, number>())
   async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string,
-    verify:()=>Promise<string|null>=()=>verifiedAccountId(connection,stillActive)){
+    verify:(fresh?:boolean)=>Promise<string|null>=()=>verifiedAccountId(connection,stillActive)){
     if(!await admitScPush(storage,accountId,stillActive,verify,!!(onlyListId||onlyItemId)))return false
     let reconciled=false
     try{
       if(!onlyListId&&!onlyItemId){
         await syncScGuestImports(storage,connection,accountId,stillActive,
-          async()=>stillActive()&&await verifiedAccountId(connection,stillActive)===accountId,()=>{reconciled=true})
+          async fresh=>stillActive()&&await verify(fresh)===accountId,()=>{reconciled=true})
         if(stillActive()&&!(await storage.readGuestImports(accountId)).length)setTransferError('')
       }else await flushScOrdinary(storage,connection,accountId,stillActive,()=>{reconciled=true},onlyListId,onlyItemId)
       return reconciled
@@ -558,7 +562,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }
   }
 
-  const flushQueued = useCallback((notify = true, verify?: () => Promise<string | null>): Promise<FlushOutcome> | undefined => {
+  const flushQueued = useCallback((notify = true, verify?: (fresh?: boolean) => Promise<string | null>): Promise<FlushOutcome> | undefined => {
     if (notify) {
       feedInvalidation.current++
       storage.listSyncLedger.changed()
@@ -1882,8 +1886,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     setCompletionError('')
     try {
       if(storage.scOrdinary){
-        if(!candidateItems||await verifiedAccountId(client)!==accountId||activeAccount.current!==accountId)throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
-        await storage.queueScComposition({...request,localKind:row.kind},false,candidateItems)
+        const generation = scopeGeneration.current
+        const current = () => activeAccount.current === accountId && scopeGeneration.current === generation
+        const admission: { proof?: SessionProof } = {}
+        if(!candidateItems || !controller || !await controller.recheckSession(accountId,current,
+          (proofCurrent,matchesSession)=>{admission.proof={current:proofCurrent,matchesSession}}) || !current())
+          throw new Error('Список изменился. Проверьте его и подтвердите действие заново.')
+        const sessionCurrent = controller.captureSessionScope(accountId)
+        await storage.queueScComposition({...request,localKind:row.kind},false,candidateItems,()=>current() && sessionCurrent())
+        if (admission.proof?.current() && current())
+          queuedCompletionProof.current = {account:accountId,generation,proof:admission.proof}
       }else if(listIntentCandidateEnabled){
         const stillActive=()=>activeAccount.current===accountId&&navigator.onLine
         if(!candidateItems||await verifiedAccountId(client)!==accountId||!stillActive())
@@ -2033,7 +2045,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (full) setRecoveryState({ account, status: 'checking' })
       setDismissedSyncError(false)
       try {
-        let proof: (() => boolean) | undefined
+        let proof: SessionProof | undefined
         let preparedFeed: PreparedPull | undefined
         let confirmed = !full
         if (full && checkingSavedSession) {
@@ -2046,12 +2058,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
               activeAccount.current === account && scopeGeneration.current === handoff.generation &&
               handoff.proof.current() && await handoff.proof.matchesSession() && valid()) {
             markAuthStage('startup_handoff', {code:'consumed'})
-            proof = handoff.proof.current
+            proof = handoff.proof
             preparedFeed = handoff.feed
             confirmed = true
           } else if (valid()) {
             if (handoff) markAuthStage('startup_handoff', {code:'rejected'})
-            confirmed = await controller.recheckSession(account, valid, value => { proof = value })
+            confirmed = await controller.recheckSession(account, valid, (current,matchesSession) => { proof = {current,matchesSession} })
           }
         }
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
@@ -2088,11 +2100,21 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const generation = scopeGeneration.current
         const canSync = () => valid() && activeAccount.current === account && scopeGeneration.current === generation &&
           navigator.onLine && document.visibilityState === 'visible'
-        // Reuse a server-confirmed proof only for admission inside this cycle.
-        // Transfer-specific and post-archive checks remain independent.
+        // Reuse proof only within this cycle, for the exact saved session.
+        // Transfer cleanup and post-archive verification remain independent.
         let cycleOpen = true
-        const verify = async () => canSync() && cycleOpen && proof?.() ? account
-          : canSync() && client ? verifiedAccountId(client, canSync) : null
+        let operationAdmission: ReturnType<typeof createOperationAdmission> | undefined
+        const verify = async (fresh = false) => {
+          if (!canSync() || !cycleOpen || !client) return null
+          if (!fresh && proof?.current() && await proof.matchesSession() && canSync()) return account
+          if (!operationAdmission) {
+            const result = await readCloudSession(client.auth,canSync)
+            const saved = result.data.session
+            if (result.error || !saved || !canSync() || accountIdFromSessionCandidate(saved) !== account) return null
+            operationAdmission = createOperationAdmission(client,account,saved,()=>cycleOpen && canSync())
+          }
+          return await operationAdmission(fresh) ? account : null
+        }
         if (full) setRecoveryState({ account, status: 'syncing' })
         try {
         const idleBeforePush = !!preparedFeed && canSync() && !automaticFlushRunning.current.has(account) &&
@@ -2100,6 +2122,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           !await storage.hasAccountSyncWork(account)
         const queuedPush = takeQueued(syncReasons.push)
         const needPush = full || !!((reasons | queuedPush) & syncReasons.push)
+        if (needPush) {
+          const queued = queuedCompletionProof.current
+          queuedCompletionProof.current = undefined
+          if (!full && queued?.account === account && queued.generation === generation) proof = queued.proof
+        }
         let sent = canSync() && needPush ? await latestRecovery.current.flushQueued(false, verify) : undefined
         const listWork = canSync() && needPush && !storage.scOrdinary
           ? await traceSync('list-work', async () => latestRecovery.current.processListOperations(account)) : undefined
@@ -2122,7 +2149,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           idle: !!idleAfterPush && !automaticFlushRunning.current.has(account) && !completionWorkers.current.has(account) &&
             !pullRunningFor.current && (!storage.scOrdinary && !workspaceSemanticFeedEnabled ||
               semantic?.evidence?.position === position && semantic?.evidence?.caughtUp === true && semantic?.ready === true),
-          pushDone: sent === 'done' && listWork !== 'retry', current: canSync() && !!proof?.(),
+          pushDone: sent === 'done' && listWork !== 'retry', current: canSync() && !!proof?.current(),
           deferred: deferredCloudRefresh.current === account, now: Date.now(),
         })
         if (needPull) retain(syncReasons.pull)
@@ -2355,13 +2382,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (await storage.isDeletedAccount(account) || !stillActive()) return
       release = beginCloudAction()
       const saved = await readCloudSession(client.auth, stillActive)
-      if (!stillActive() || saved.error || accountIdFromSessionCandidate(saved.data.session as SessionCandidate | null) !== account) return
+      if (!stillActive() || saved.error || !saved.data.session || accountIdFromSessionCandidate(saved.data.session) !== account) return
       matchingSession = true
-      const verify = async () => {
+      const checkAdmission = createOperationAdmission(client, account, saved.data.session, stillActive)
+      const verify = async (fresh?: boolean) => {
         if (!stillActive() || await storage.isDeletedAccount(account) || !stillActive()) return false
         const registry = await storage.readLocalProfiles()
         if (!stillActive() || !registry?.profiles.some(row => row.cloudAccountId === account)) return false
-        return await verifiedAccountId(client, stillActive) === account && stillActive()
+        return storage.scOrdinary ? checkAdmission(fresh) : await verifiedAccountId(client, stillActive) === account && stillActive()
       }
       const reconciled = () => {
         if (stillActive()) {
@@ -2465,14 +2493,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const generation = scopeGeneration.current
     const stillActive = () => activeAccount.current === account && scopeGeneration.current === generation
     try {
-      if (!stillActive() || await verifiedAccountId(client) !== account || !stillActive()) return
       if(storage.scOrdinary){
         if(kinds.includes('lists')||kinds.includes('items')){
           if(await flushScWorkspace(account,client,stillActive,listId,itemId))setCloudMappingRevision(v=>v+1)
-        }
+        } else if (!stillActive() || await verifiedAccountId(client) !== account || !stillActive()) return
         if(stillActive()&&kinds.includes('feed'))await requestCloudRefresh.current?.()
         return
       }
+      if (!stillActive() || await verifiedAccountId(client) !== account || !stillActive()) return
       if (kinds.includes('lists')) await storage.listSyncLedger.retryDirect(account, listId, stillActive)
       if (!stillActive()) return
       if (kinds.includes('items')) {
