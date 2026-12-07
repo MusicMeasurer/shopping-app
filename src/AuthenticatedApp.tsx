@@ -2566,7 +2566,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setAccountEmailNotice(message)
         setAccountDialogOpen(true)
       }} />}
-    {client && !localBrowsing && (offlineAccount || view.status === 'unavailable') && <div>
+    {client && !localBrowsing && !workspaceAccount && view.status === 'unavailable' && <div>
       <p role="status">{authMessage}</p>
       <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>Повторить проверку аккаунта</button>
     </div>}
@@ -2687,8 +2687,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         } : undefined,
         content: profile => <>
         {workspaceAccount ? (view.status === 'account' ? <>
-          {syncState !== 'synced' && <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>
-            {authStatus === 'checking' || authStatus === 'unavailable' ? 'Повторить проверку аккаунта' : 'Повторить синхронизацию'}
+          {syncState !== 'synced' && authStatus !== 'checking' && authStatus !== 'unavailable' && <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>
+            Повторить синхронизацию
           </button>}
           <div className="account-exit-actions">
             <button type="button" disabled={busy} onClick={() => void signOut()}>Выйти</button>
@@ -2696,7 +2696,6 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
               onClick={() => setDeleteDialogAccount(currentAccount)}>Удалить аккаунт</button>}
           </div>
         </> : <div className="account-exit-actions">
-          <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>Повторить проверку аккаунта</button>
           <button type="button" disabled={busy} onClick={() => void signOut()}>Выйти</button>
         </div>) : <>
           {profile?.cloudAccountId && profile.cloudAccountId !== sessionAccount && !sessionInvalid &&

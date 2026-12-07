@@ -1177,10 +1177,19 @@ test('SYNC-RECOVERY retries the saved session and sends its persisted queue afte
     }))})
   })
   await page.reload()
-  const unavailable = page.getByRole('status').getByText('Временно не удалось подтвердить облачный аккаунт.',{exact:true})
-  await expect(unavailable).toBeVisible()
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','unavailable')
   expect(attempts).toHaveLength(0)
   await expect(page.getByRole('checkbox',{name:'Покупка из сохранённой очереди',exact:true})).toBeVisible()
+  // Account checking is retried in the existing synchronization workspace,
+  // not in a second page-level block or the profile menu.
+  const retryAccount = page.getByRole('button',{name:'Повторить проверку аккаунта',exact:true})
+  await expect(retryAccount).toHaveCount(0)
+  await profile.click()
+  await expect(retryAccount).toHaveCount(0)
+  await page.getByRole('button',{name:/^Синхронизация(?: \(\d+\))?$/}).click()
+  const syncDialog = page.getByRole('dialog',{name:'Синхронизация',exact:true})
+  await expect(syncDialog.getByRole('button',{name:'Повторить проверку аккаунта',exact:true})).toBeVisible()
+  await syncDialog.getByRole('button',{name:'Закрыть синхронизацию'}).click()
 
   // Recover the session using only the scheduled retry. Fail the first write.
   authAvailable = true
