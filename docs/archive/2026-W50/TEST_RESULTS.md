@@ -458,3 +458,6 @@ SC бюджет не расширен; при здоровом cold/linked со�
 
 
 - 257ab21: устраняет stale checking при confirmed Auth → profile preparation, не изменяя retry, admission и consent. Exact CI 47939343272 + Hosted 47939343290 запущены; итог ожидает проверки. Прежний 38/39 не зачтён как приёмка.
+
+
+- 257ab21 exact [CI 47939343272](https://github.com/MusicMeasurer/shopping-app/actions/runs/47939343272): unit/build 677+6 skips, 53/53 E4, 39/39 account-email. Step9 fail, 20/21 SC regression traces: budgets 7/8/0 восстановлены 3/3, deleted active list 2/3 (iteration3 timeout click 5000ms after cloud/synced, 7 HTTP; stage not yet known). Transfer traces не стартовали. Exact [Hosted 47939343290](https://github.com/MusicMeasurer/shopping-app/actions/runs/47939343290/job/147048374270) SC 1/1 success, fixture 6f531b9e-ab07-478d-8c8d-f5ad6e66088a. a6a4cbd diagnostic-only CI 47940220442 запущен, результат не подтверждён.
