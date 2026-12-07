@@ -2,13 +2,13 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
+## 07.12 · AR-9
+
+[AR-9.1 аудит](archive/2026-W50/DEVELOPMENT.md#ar91-audit-20261207) завершён на c08099a, далее AR-9.2. [Серверный обмен](02_ARCHITECTURE.md#server-exchange-20261207).
+
 ## 04.12 · SYNC-CORE
 
-SC-1–6 приняты в согласованном автоматическом объёме. SC-6 `f28fc1e`: локальные сборка, unit и WebKit, CI 3/3 и изолированная PostgreSQL прошли. [Критерии и результаты](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc6-accepted-20261204). Следующей была SC-7.
-
-SC-7 `6acec57` и SC-8.1 `06f2d85` приняты в изолированном объёме. [SC-7](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc7-accepted-20261204) · [SC-8.1](archive/2026-W49/SYNC_RESTRUCTURE_PLAN.md#sc8-1-accepted-20261204).
-
-SC-8.2: синтетический резерв/restore и TLS/JIT подтверждены; полный резерв полигона отменён владельцем. [Подготовка](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-2-backup-driver-20261204). [SC-8.3 принята](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-3-accepted-20261204), 065/v3 writer. [05.12 · SC-8.4](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-deferred-20261205): `463e9f1`/IDB26; 3.2 принята, 3.3 отложена; [Итог AR-8.4](archive/2026-W50/TEST_RESULTS.md#ar84-final-20261207).
+SC-1–8.3 приняты; 463e9f1/065/IDB26, 3.2 принята, 3.3 отложена. [Исходная запись SC](archive/2026-W50/DOCS_BEFORE_AR9_20261207/05_DEV_LOG.md#0412--sync-core), blob 5a5c6fd. [AR-8.4](archive/2026-W50/TEST_RESULTS.md#ar84-final-20261207).
 
 ## 01.12 · SYNC-UI
 
