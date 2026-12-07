@@ -437,3 +437,12 @@ Exact [773a9f5](https://github.com/MusicMeasurer/shopping-app/commit/773a9f50fe7
 | deleted-active-list (startup+write) | 10 | 4 | 2 | 0 | — | 691/695/712 |
 
 SC бюджет не расширен; при здоровом cold/linked сохранён 7/3/1, refresh ровно +1. Для offline и cold-local также 0 WS. Все критерии AR-10.1 закрыты в автоматическом объёме; физическая приёмка и AR-10.4 общий контроль остаются по плану.
+
+
+<a name="ar102-checkpoint-ci-20261208"></a>
+
+## 08.12 · AR-10.2 — промежуточные доказательства
+
+- Exact 59f5591 [CI 47927673764](https://github.com/MusicMeasurer/shopping-app/actions/runs/47927673764) 3/3: 677 unit (6 штатных skips), build, E4 WebKit 53/53, account-email 39/39; новые storage unit для legacy/SC доказывают strict target/source, stale scope, refusal of bound source and duplicate staging. WebKit refusal, remember/reset, offline dismiss/reconnect no prompt. [Isolated PostgreSQL 47927673718](https://github.com/MusicMeasurer/shopping-app/actions/runs/47927673718/job/147007295860) success; steps 63,68,71–79 success, включая transfer 75, final 065 78. Не новый exact прогон последующих SHA.
+- Exact 46f3f22 [CI 47927886443](https://github.com/MusicMeasurer/shopping-app/actions/runs/47927886443) 3/3: account-email step7 39/39, step9 SC 21 AR-10.1 traces + linked-history-2-refresh (20 HTTP), linked-history-2-replay (29 HTTP), все success. Source snapshot до consent отсутствует, при удержанной квитанции source, items, two archives сохранены; exact replay, no duplicate, source removed only after receipts, no password/logout. [Hosted 47927886537](https://github.com/MusicMeasurer/shopping-app/actions/runs/47927886537) sc success. 
+- Exact 893db6d [CI 47928264504](https://github.com/MusicMeasurer/shopping-app/actions/runs/47928264504): unit/build and E4 success, account-email 38/39 failure, новый дополнительный сценарий temporary Auth failed: after availability restored ожидание cloud 15s истекло (offline remained), spec:1990. Не доказан auto re-prompt, SC step skipped после отказа. [Hosted 47928263890](https://github.com/MusicMeasurer/shopping-app/actions/runs/47928263890/job/147009428612): SC exact guard/HTTP success, 1/1 no skips, fixture 2dc9c3d6-79fe-43f9-8ba6-8c5d64fd7af2. Final 5150f70 test-only, CI 47929016414 запущен; Hosted 47929016485 skipped by design, возможен зачёт по documented equivalence после exact success. Локальный git DNS unavailable, psql отсутствует; CI/Hosted/isolated не физический iPhone.
