@@ -931,3 +931,29 @@ describe('AR-9.2 shared preparation identity',()=>{
     controller.dispose()
   })
 })
+
+
+it('AR-10.1 selects only a matching dormant saved copy and grants no server proof',async()=>{
+  const fresh={...session,expires_at:Date.now()/1000+60}
+  const fake=fakeClient(fresh)
+  const verify=vi.fn(async()=>({id,email:'server@example.test'}))
+  const views:AuthView[]=[]
+  const controller=createAuthController(fake.client,v=>views.push(v),undefined,verify,undefined,undefined,
+    {automatic:false,initialView:{status:'account',accountId:id}})
+  expect(controller.activateSavedCopy(secondId)).toBe(false)
+  expect(controller.activateSavedCopy(id)).toBe(true)
+  expect(views.at(-1)).toEqual({status:'offline-account',accountId:id})
+  expect(fake.client.getSession).not.toHaveBeenCalled()
+  expect(verify).not.toHaveBeenCalled()
+  expect(controller.takePreparationIdentity(id)).toBeUndefined()
+  controller.setAutomatic(true)
+  await controller.initialize()
+  expect(views.at(-1)).toEqual({status:'account',accountId:id})
+  expect(verify).toHaveBeenCalledOnce()
+  expect(controller.takePreparationIdentity(id)?.user.id).toBe(id)
+  expect(controller.activateSavedCopy(id)).toBe(false)
+  controller.setAutomatic(false)
+  expect(controller.activateSavedCopy(id)).toBe(true)
+  expect(controller.takePreparationIdentity(id)).toBeUndefined()
+  controller.dispose()
+})

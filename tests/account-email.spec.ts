@@ -243,17 +243,28 @@ test('reopens the signed-in account by its profile row with several empty local 
   await expect(page.getByRole('button', { name: 'В облако', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Вернуться в облачный профиль/ })).toHaveCount(0)
   let profileCalls = 0
+  let failPreparation = true
   await page.route(`**${fixturePath}/rest/v1/rpc/snapshot_e4_account_changes`, async route => {
-    if (++profileCalls <= 2) return route.fulfill({ status: 400, json: { code: 'TEST_FAILURE' } })
+    profileCalls++
+    if (failPreparation) return route.fulfill({ status: 400, json: { code: 'TEST_FAILURE' } })
     await route.fallback()
   })
   await row(email).click()
-  await expect(page.getByRole('alert')).toContainText('Не удалось безопасно открыть')
-  await page.getByRole('button', { name: 'Повторить открытие' }).click()
-  await expect.poll(() => profileCalls).toBe(2)
-  await expect(page.getByRole('alert')).toContainText('Не удалось безопасно открыть')
-  await page.getByRole('button', { name: 'Вернуться к локальным профилям' }).click()
+  await expect(menu).toHaveAttribute('data-profile-mode','offline')
+  await expect.poll(()=>profileCalls).toBeGreaterThan(0)
+  await expect(menu.locator('[data-sync]')).toHaveAttribute('data-sync','unavailable')
+  const beforeRetry=profileCalls
+  await menu.click()
+  await page.getByRole('button',{name:/^Синхронизация(?: [(][0-9]+[)])?$/}).click()
+  const syncDialog=page.getByRole('dialog',{name:'Синхронизация',exact:true})
+  await syncDialog.getByRole('button',{name:'Повторить проверку аккаунта',exact:true}).click()
+  await expect.poll(()=>profileCalls).toBeGreaterThan(beforeRetry)
+  await syncDialog.getByRole('button',{name:'Закрыть синхронизацию'}).click()
+  await menu.click()
+  if (!(await row('Новый профиль 1').isVisible())) await page.getByRole('button',{name:'Ещё',exact:true}).click()
+  await row('Новый профиль 1').click()
   await expect(menu).toContainText('Новый профиль 1')
+  failPreparation=false
   await menu.click()
   await expect(page.getByRole('button', { name: 'Зарегистрироваться', exact: true })).toBeVisible()
   await page.getByLabel('Email').fill(email)
@@ -1715,7 +1726,7 @@ test('AR-6 linked activation cannot start Auth after its shared status deadline'
     await expect(page.getByRole('dialog',{name:'Вход в аккаунт'})).toHaveCount(0)
     await page.unroute(`**${fixturePath}/rest/v1/rpc/account_deletion_installation_status`)
     await profile.click()
-    await page.getByRole('button',{name:/^Синхронизация(?: \\(\\d+\\))?$/}).click()
+    await page.getByRole('button',{name:/^Синхронизация(?: [(][0-9]+[)])?$/}).click()
     await page.getByRole('button',{name:'Повторить проверку аккаунта',exact:true}).click()
     await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
   }finally{release()}
@@ -1802,4 +1813,75 @@ test('AR-9.2 renews only the expired admission after a long transfer decision',a
   await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeEnabled({timeout:UI_TIMEOUT})
   expect(calls.filter(c=>c.path.endsWith('/register_account_deletion_installation'))).toHaveLength(1)
   expect(calls.filter(c=>c.path==='/auth/v1/token')).toHaveLength(1)
+})
+
+
+test('AR-10.1 cold and matching linked activation are editable offline without HTTP',async({page})=>{
+  const calls=await openItemSyncFixture(page)
+  const profile=page.locator('.profile-menu-trigger')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect.poll(()=>{
+    const archive=calls.findIndex(c=>c.path==='/rest/v1/e4_archive_completions')
+    return archive>=0&&calls.slice(archive+1).some(c=>c.path==='/auth/v1/user')
+  }).toBe(true)
+  await page.addInitScript(()=>Object.defineProperty(navigator,'onLine',{configurable:true,get:()=>false}))
+  const before=calls.length
+  await page.reload()
+  const input=page.getByLabel('Что нужно купить?',{exact:false})
+  await expect(profile).toHaveAttribute('data-profile-mode','offline')
+  await expect(input).toBeEnabled()
+  await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeVisible()
+  expect(calls.slice(before)).toEqual([])
+  await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await profile.click()
+  await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','offline')
+  await expect(input).toBeEnabled()
+  await input.fill('Сохранить без сети AR-10.1')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Сохранить без сети AR-10.1',exact:true})).toBeVisible()
+  await page.clock.install()
+  await page.clock.runFor(65_000)
+  expect(calls.slice(before)).toEqual([])
+})
+
+test('AR-10.1 cold cached UI remains mounted during applied Pull and independent archive verification',async({page})=>{
+  const calls=await openItemSyncFixture(page)
+  const profile=page.locator('.profile-menu-trigger')
+  const sync=profile.locator('[data-sync]')
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect.poll(()=>{
+    const archive=calls.findIndex(c=>c.path==='/rest/v1/e4_archive_completions')
+    return archive>=0&&calls.slice(archive+1).some(c=>c.path==='/auth/v1/user')
+  }).toBe(true)
+  let pullStarted=false,postPull=false,releasePull!:()=>void,releasePost!:()=>void
+  const heldPull=new Promise<void>(resolve=>{releasePull=resolve})
+  const heldPost=new Promise<void>(resolve=>{releasePost=resolve})
+  await page.route(`**${fixturePath}/rest/v1/rpc/pull_e4_account_changes**`,async route=>{
+    pullStarted=true
+    await heldPull
+    await route.fallback()
+  })
+  await page.route(`**${fixturePath}/auth/v1/user**`,async route=>{
+    if(pullStarted){postPull=true;await heldPost}
+    await route.fallback()
+  })
+  try{
+    await page.reload()
+    await expect.poll(()=>pullStarted).toBe(true)
+    const input=page.getByLabel('Что нужно купить?',{exact:false})
+    await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeVisible()
+    await expect(input).toBeDisabled()
+    const original=await input.elementHandle()
+    releasePull()
+    await expect.poll(()=>postPull).toBe(true)
+    await expect(input).toBeEnabled()
+    expect(await original!.evaluate(node=>node.isConnected)).toBe(true)
+    expect(await profile.getAttribute('data-profile-mode')).toBe('offline')
+    releasePost()
+    await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+    expect(await original!.evaluate(node=>node.isConnected)).toBe(true)
+  }finally{releasePull();releasePost()}
 })

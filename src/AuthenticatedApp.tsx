@@ -308,24 +308,30 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   // A durable selected binding is sufficient for LOCAL display only.
   // Keep this read independent of Auth status transitions for the same UUID.
   const [localBindingError,setLocalBindingError] = useState('')
+  const localProjectionEpoch = useRef(0)
   useEffect(() => {
     setLocalBindingError('')
     if (!workspaceAccount || !client) { setReadyOfflineAccount(null); setOfflineLists(null); return }
     let cancelled = false
     const account = workspaceAccount
+    const observedProjection = localProjectionEpoch.current
+    const requireBinding = offlineAccount === account
     void Promise.all([storage.readLocalProfiles(), storage.readLocalListMappings(account), storage.isDeletedAccount(account)]).then(([registry,mappings,deleted]) => {
       if (cancelled || localBrowsingRef.current || expectedAccount.current !== account) return
       if (deleted || registry?.workspaceMode !== 'cloud' ||
-          !registry.profiles.some(p => p.id === registry.activeProfileId && p.cloudAccountId === account)) return
-      setOfflineLists({accountId:account,
+          !registry.profiles.some(p => p.id === registry.activeProfileId && p.cloudAccountId === account)) {
+        if (requireBinding) setLocalBindingError('Локальный профиль не подтверждён. Доступ заблокирован.')
+        return
+      }
+      if (observedProjection === localProjectionEpoch.current) setOfflineLists({accountId:account,
         bindings:Object.fromEntries(mappings.map(row => [row.localListId,row.remoteListId])),
         lists:mappings.filter(row=>row.metadata).sort((a,b)=>a.metadata!.position-b.metadata!.position)
           .map(row=>({id:row.localListId,name:row.metadata!.name,kind:row.metadata!.kind,symbol:row.metadata!.symbol}))})
       setReadyOfflineAccount(account)
     }).catch(() => { if (!cancelled) setLocalBindingError('Не удалось прочитать локальный профиль аккаунта.') })
     return () => { cancelled = true }
-  }, [client, workspaceAccount, storage])
-  const localWorkspaceReady = !!workspaceAccount && readyOfflineAccount === workspaceAccount
+  }, [client, workspaceAccount, storage, profileAttempt])
+  const localWorkspaceReady = !!workspaceAccount && readyOfflineAccount === workspaceAccount && !sessionInvalid && !signOutError
   const displayPaused = !!workspaceAccount && (offlineAccount !== null || readyCloudAccount !== workspaceAccount)
   const activationLocked = !!workspaceAccount && initialRead?.account === workspaceAccount && syncOnline
   // Server preparation stays on the original verified path.
@@ -514,6 +520,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setCloudMetadata(rows)
         setCloudLists(rows.map(row => ({ id: row.id, name: row.name })))
         setCloudBindings(bindings)
+        localProjectionEpoch.current++
         setOfflineLists({accountId:currentAccount,bindings,
           lists:rows.map(row=>({id:Object.keys(bindings).find(id=>bindings[id]===row.id)??row.id,
             name:row.name,kind:row.kind,symbol:row.symbol}))})
@@ -2522,7 +2529,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       : deletedSignOutAccount.current ? 'Завершаем выход после удаления аккаунта…'
       : busy ? 'Выходим из аккаунта…' : authMessage}</p>
     {!signOutError && !busy && !deletedSignOutAccount.current && !localBrowsing &&
-      <button type="button" disabled={!controller || !syncOnline} onClick={retrySync}>Повторить проверку аккаунта</button>}
+      <button type="button" disabled={!controller} onClick={() => void returnToLocalProfiles()}>Вернуться к локальным профилям</button>}
     {signOutError && <><p role="alert">{signOutError}</p><button disabled={busy || !controller} onClick={() => void signOut()}>Повторить выход</button>
       <button type="button" onClick={copyAuthDiagnostics}>Скопировать диагностику входа</button>
       {authDiagnosticsCopied && <p role="status">Диагностика скопирована без личных данных.</p>}</>}
@@ -2630,10 +2637,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setAccountEmailNotice(message)
         setAccountDialogOpen(true)
       }} />}
-    {client && !localBrowsing && !workspaceAccount && view.status === 'unavailable' && <div>
-      <p role="status">{authMessage}</p>
-      <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>Повторить проверку аккаунта</button>
-    </div>}
+    {client && !localBrowsing && !workspaceAccount && view.status === 'unavailable' && <p role="status">{authMessage}</p>}
     {client && sessionInvalid && view.status === 'guest' && <p role="status">Войдите в облачный аккаунт повторно.</p>}
     <App key={workspaceAccount ?? 'local:' + deletion.revision} storage={storage} accountId={workspaceAccount} cloudOffline={displayPaused} activationLocked={activationLocked} onQueued={workspaceAccount ? onQueued : undefined} refreshRevision={workspaceRevision}
       onReviewDraftCreation={!storage.scOrdinary&&client&&currentAccount&&readyAccount===currentAccount?async id=>{
@@ -2751,7 +2755,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         } : undefined,
         content: profile => <>
         {workspaceAccount ? (view.status === 'account' ? <>
-          {syncState !== 'synced' && authStatus !== 'checking' && authStatus !== 'unavailable' && <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>
+          {!displayPaused && syncState !== 'synced' && authStatus !== 'checking' && authStatus !== 'unavailable' && <button type="button" disabled={!syncOnline || busy} onClick={retrySync}>
             Повторить синхронизацию
           </button>}
           <div className="account-exit-actions">
@@ -2793,7 +2797,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         </>,
       } : undefined} />
     {currentAccount && transferError && <p role="status">{transferError}</p>}
-    {currentAccount && syncOnline && syncFailed && !dismissedSyncError && <section className="sync-error" aria-label="Ошибка синхронизации">
+    {currentAccount && !displayPaused && syncOnline && syncFailed && !dismissedSyncError && <section className="sync-error" aria-label="Ошибка синхронизации">
       <p role="alert">{ownRecovery === 'error' ? 'Не удалось проверить подключение к аккаунту. Повторите синхронизацию.'
         : syncError || cloudRefreshStatus || cloudArchiveError || 'Не удалось синхронизировать данные.'}</p>
       <button type="button" onClick={retrySync}>Повторить</button>

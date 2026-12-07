@@ -1603,7 +1603,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
   }
   async function saveEdit(event: FormEvent, item: typeof shopping.items[number]) {
     event.preventDefault()
-    if (activeListLocked || itemSyncLocked(item, true)) return
+    if (activationLocked || activeListLocked || itemSyncLocked(item, true)) return
     try{
       const draft=await editorWrite.current
       const base = editorBase.current
@@ -1724,8 +1724,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
             operation.phase === 'queued' ? `«${operation.name}» ожидает синхронизации` :
             `${operation.mode === 'delete_list' ? 'Удаляем' : operation.mode === 'archive_purchased' ? 'Архивируем покупки из' : 'Завершаем'} «${operation.name}»…`}
         </p>
-        {operation.retry && <button type="button" onClick={operation.retry}>Повторить</button>}
-        {operation.dismiss && <button type="button" onClick={() => void operation.dismiss?.()}>{operation.phase === 'queued' || operation.retry ? 'Отменить операцию' : 'Закрыть'}</button>}
+        {operation.retry && <button type="button" disabled={activationLocked} onClick={operation.retry}>Повторить</button>}
+        {operation.dismiss && <button type="button" disabled={activationLocked} onClick={() => void operation.dismiss?.()}>{operation.phase === 'queued' || operation.retry ? 'Отменить операцию' : 'Закрыть'}</button>}
       </li>)}
     </ul>}
     {!showArchive && menuTarget && menuList && createPortal(<>
@@ -1768,7 +1768,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
       <button type="button" onClick={()=>setSyncEntry({listId:draft.id})}>Открыть синхронизацию</button>
     </div> : draft.nameConflict ? <div className="list-operation-statuses" key={draft.id}>
       <p role="alert">В облаке уже есть список «{draft.name}». Выберите новое имя для локального списка.</p>
-      <button type="button" onClick={() => { setDraftRename(draft); setDraftName(draft.name); setListError(null) }}>Переименовать локальный список</button>
+      <button type="button" disabled={activationLocked} onClick={() => { setDraftRename(draft); setDraftName(draft.name); setListError(null) }}>Переименовать локальный список</button>
     </div> : <p role="status" key={draft.id}>«{draft.name}» ожидает создания в облаке.</p>)}
     {draftRename && accountId && <WorkspaceDialog label={draftRename.equivalenceProtocol?'Сохранить оба списка':'Переименовать локальный список'} className="create-dialog"
       onDismiss={() => { if (!creatingList) setDraftRename(undefined) }}>
@@ -1958,10 +1958,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
     {(!showArchive || !!syncEntry) && selectedNameConflict && <ItemNameConflictDialog
       key={JSON.stringify(selectedNameConflict.map(item => item.id))}
       group={selectedNameConflict} items={visibleItems}
-      available={accountId === null || !!onResolveItemName}
+      available={!activationLocked && (accountId === null || !!onResolveItemName)}
       onDismiss={() => { setNameConflict(undefined); shopping.clearError() }}
       onResolve={async decision => {
-        if (listLocked(decision.change.listId) || shopping.loading || shopping.busy) throw new Error('List is busy')
+        if (activationLocked || listLocked(decision.change.listId) || shopping.loading || shopping.busy) throw new Error('List is busy')
         if (accountId !== null) {
           if (!onResolveItemName) throw new Error('Cloud is unavailable')
           await onResolveItemName(decision)
