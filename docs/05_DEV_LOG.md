@@ -4,7 +4,7 @@
 
 ## 07.12 · AR-9
 
-[AR-9.1 аудит](archive/2026-W50/DEVELOPMENT.md#ar91-audit-20261207) на c08099a; [AR-9.2 принята](archive/2026-W50/DEVELOPMENT.md#ar92-accepted-20261207) на d00facf: 36 трасс, выбор профиля 12→7 HTTP/7→3 Auth, CI 3/3, Hosted/isolated эквивалентны. [AR-9 завершён автоматически](archive/2026-W50/TEST_RESULTS.md#ar94-final-20261207) на 3ab3ae4. [Серверный обмен](02_ARCHITECTURE.md#server-exchange-20261207).
+[AR-9.1 аудит](archive/2026-W50/DEVELOPMENT.md#ar91-audit-20261207) на c08099a; [AR-9.2 принята](archive/2026-W50/DEVELOPMENT.md#ar92-accepted-20261207) на d00facf: 36 трасс, выбор профиля 12→7 HTTP/7→3 Auth, CI 3/3, Hosted/isolated эквивалентны. [AR-9 завершён автоматически](archive/2026-W50/TEST_RESULTS.md#ar94-final-20261207) на 3ab3ae4. [Серверный обмен](02_ARCHITECTURE.md#server-exchange-20261207). [Полигон 3ab3ae4](archive/2026-W50/DEVELOPMENT.md#ar94-preview-20261207) подтверждён HTTP; iPhone открыта.
 
 ## 04.12 · SYNC-CORE
 
