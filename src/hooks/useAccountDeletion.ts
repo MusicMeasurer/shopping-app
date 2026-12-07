@@ -18,7 +18,7 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
   const [activeRemoved, setActiveRemoved] = useState(false)
   const [cleanupError, setCleanupError] = useState(false)
   const cleaning = useRef(new Map<string, Promise<void>>())
-  const checking = useRef(new Map<string, Promise<CheckResult>>())
+  const checking = useRef(new Map<string, { task: Promise<CheckResult>; current: () => boolean }>())
   const failedChecks = useRef(new Map<string, number>())
   const channel = useRef<BroadcastChannel>(null)
 
@@ -61,7 +61,9 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
   const checkStatus = useCallback((account: string, isCurrent = alwaysPermitted, force = true): Promise<CheckResult> => {
     const allowed = () => navigator.onLine && permits() && isCurrent()
     const previous = checking.current.get(account)
-    if (previous && allowed()) return previous
+    // A previous activation's still-pending positive status is not a
+    // confirmation for this activation (including A→local→A).
+    if (previous?.current() && allowed()) return previous.task
     const task = (async (): Promise<CheckResult> => {
       if (await storage.isDeletedAccount(account)) {
         await remove(account)
@@ -76,12 +78,12 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
       const status = await api.status(account, identity).catch(() => 'unavailable' as const)
       if (status === 'deleted') await remove(account)
       else if (status === 'active') await markConfirmed(account, allowed)
-      else failedChecks.current.set(account, Date.now())
-      return status
+      else if (allowed()) failedChecks.current.set(account, Date.now())
+      return status === 'deleted' || allowed() ? status : 'unavailable'
     })().catch(() => 'unavailable' as const).finally(() => {
-      if (checking.current.get(account) === task) checking.current.delete(account)
+      if (checking.current.get(account)?.task === task) checking.current.delete(account)
     })
-    checking.current.set(account, task)
+    checking.current.set(account, { task, current: allowed })
     return task
   }, [api, remove, storage, permits, markConfirmed])
 
