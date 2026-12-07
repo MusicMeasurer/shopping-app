@@ -29,7 +29,9 @@ begin
  then raise exception 'Installation scope'; end if;
  if public.account_deletion_installation_status(a,device,proof)<>'active'
    or public.account_deletion_installation_status(b,device,proof)<>'unconfirmed'
- then raise exception 'Active proof scope'; end if;
+   or public.acknowledge_account_deletion_installation(a,device,proof)
+   or public.acknowledge_account_deletion_installation(b,device,proof)
+ then raise exception 'Active proof scope or premature acknowledgment'; end if;
 
  -- Old client requests reminders; still receive the same six-digit code,
  -- rate limit, session binding and confirmation, with no reminder state.
@@ -41,6 +43,9 @@ begin
  then raise exception 'Old-client challenge compatibility'; end if;
  if public.claim_account_deletion_mail(lease)->0->>'id' is distinct from challenge::text
  then raise exception 'Deletion code not leased'; end if;
+ if public.confirm_account_deletion(challenge,case when code_value='000000' then '000001' else '000000' end)<>'invalid'
+   or public.account_deletion_installation_status(a,device,proof)<>'active'
+ then raise exception 'Invalid code changed account status'; end if;
  if public.confirm_account_deletion(challenge,code_value)<>'deleted'
    or public.confirm_account_deletion(challenge,code_value)<>'deleted'
  then raise exception 'Deletion confirm/replay'; end if;
