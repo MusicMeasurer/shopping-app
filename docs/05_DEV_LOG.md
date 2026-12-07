@@ -2,7 +2,7 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-[AR-10.2](archive/2026-W50/DEVELOPMENT.md#ar102-deleted-list-20261208): a6a4cbd, проверка.
+[AR-10.2](archive/2026-W50/DEVELOPMENT.md#ar102-entry-fix-20261208): 004734b, проверка.
 
 ## 07.12 · AR-9
 
