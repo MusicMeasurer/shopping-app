@@ -452,3 +452,6 @@ SC бюджет не расширен; при здоровом cold/linked со�
 
 
 - c500314 CI 47929875883: unit/build, E4, account-email step7 39/39 success; SC step9 failure на ar101-deleted-active-list iteration1, locator.click 5000ms после cloud/synced, 7 HTTP; не засчитывать частичный SC. 7debeac exact CI 47930676539 unit/build success, browser/SC в проверке; exact Hosted 47930676580 SC job 147017931231, 1/1 success без skips, fixture 52a6bf71-6f76-4429-8041-7fe1350bac04; guarded HTTP, exact replay, feed, immutable archive, A/B isolation. V2 skipped by design.
+
+
+- 7debeac exact [CI 47930676539](https://github.com/MusicMeasurer/shopping-app/actions/runs/47930676539): unit/build и E4 success, account-email job 147017931106 step7 38/39 failure, spec:199/256, expected unavailable / received checking, timeout 5000ms. Новый AR-10.2 test прошёл, step9 SC skipped. Exact Hosted 47930676580 success (выше). Открытая регрессия статуса; final acceptance отсутствует.
