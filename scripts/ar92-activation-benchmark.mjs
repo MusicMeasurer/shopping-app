@@ -362,10 +362,32 @@ async function run(revision,iteration,consent=false){
           const notice=page.getByRole('dialog',{name:'Список удалён',exact:true})
           await notice.waitFor()
           assert.equal(await action('Список AR-7').count(),0,'deleted list must disappear')
-          await notice.getByRole('button',{name:'Понятно',exact:true}).click()
+          // Distinguish the notice acknowledgement from the subsequent
+          // purchase action. Capture only synthetic fixture UI diagnostics.
+          const clickStage=async(label,locator)=>{
+            try{await locator.click()}
+            catch(cause){
+              console.error('AR-10.1 click failure',label,String(cause),JSON.stringify(await page.evaluate(()=>({
+                dialogs:Array.from(document.querySelectorAll('dialog[open]')).map(d=>({
+                  label:d.getAttribute('aria-label'),
+                  buttons:Array.from(d.querySelectorAll('button')).map(b=>({label:b.textContent,disabled:b.disabled,
+                    rect:{x:b.getBoundingClientRect().x,y:b.getBoundingClientRect().y,width:b.getBoundingClientRect().width,height:b.getBoundingClientRect().height}}))
+                })),
+                viewport:{width:innerWidth,height:innerHeight},
+                input:Array.from(document.querySelectorAll('textarea')).map(i=>({disabled:i.disabled,valueLength:i.value.length})),
+                add:Array.from(document.querySelectorAll('button[aria-label="Добавить товар"]')).map(b=>({disabled:b.disabled,
+                  rect:{x:b.getBoundingClientRect().x,y:b.getBoundingClientRect().y,width:b.getBoundingClientRect().width,height:b.getBoundingClientRect().height}})),
+                status:Array.from(document.querySelectorAll('[data-sync]')).map(s=>s.getAttribute('data-sync'))
+              }))))
+              throw new Error(label+': '+String(cause).split('\n')[0])
+            }
+          }
+          await clickStage('ack deleted-list notice',notice.getByRole('button',{name:'Понятно',exact:true}))
           await action('Оставшийся список AR-10.1').waitFor()
           await ready()
-          await add('Покупка только в оставшийся список')
+          await input.fill('Покупка только в оставшийся список')
+          await clickStage('add in remaining list',action('Добавить товар'))
+          await page.getByRole('checkbox',{name:'Покупка только в оставшийся список',exact:true}).waitFor()
           await until(()=>Object.values(items).some(row=>row.name==='Покупка только в оставшийся список'&&row.list_id===remaining))
           await synced()
         },{ui:null})
