@@ -166,6 +166,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const pullRunningFor = useRef<string | null>(null)
   const deferredCloudRefresh = useRef<string | null>(null)
   const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean, reasons?: number) => void) | undefined>(undefined)
+  const recoveryReadyAccount = useRef<string | null>(null)
   const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
   const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
   const lastCloudCheck = useRef<{ accountId: string; at: number } | undefined>(undefined)
@@ -2083,12 +2084,18 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }
   }, [controller, localBrowsing, workspaceAccount, foreground])
   useEffect(() => {
+    const ready = currentAccount && readyAccount === currentAccount ? currentAccount : null
+    if (!ready) recoveryReadyAccount.current = null
     if (busy || deletion.booting || signOutError || localBrowsing || !foreground) return
-    if (workspaceAccount || view.status === 'checking' || view.status === 'unavailable')
-      requestRecovery.current?.(false, !!currentAccount && readyAccount === currentAccount)
-    // Opening a ready workspace always drains its durable queue. On a
-    // quick return the previous scope's idle status may still be cached.
-    // Other outcomes use the retry timer.
+    const request = requestRecovery.current
+    if (!request) return
+    if (workspaceAccount || view.status === 'checking' || view.status === 'unavailable') {
+      const becameReady = !!ready && recoveryReadyAccount.current !== ready
+      recoveryReadyAccount.current = ready
+      // Initial readiness drains the durable queue. Subsequent foreground
+      // wakes use the normal health, queue and last-success checks.
+      request(false, becameReady)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, busy, deletion.booting, localBrowsing, readyAccount, currentAccount, workspaceAccount, signOutError, foreground])
 

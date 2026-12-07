@@ -1347,6 +1347,43 @@ test('AR-3 repeated lifecycle wakes join a held recovery pull without a redundan
   } finally { release() }
 })
 
+test('AR-7 a healthy foreground return reuses readiness and reconnect still refreshes the feed', async ({page}) => {
+  await page.clock.install()
+  const calls = await openItemSyncFixture(page)
+  const sync = page.locator('.profile-menu-trigger [data-sync]')
+  await expect(sync).toHaveAttribute('data-sync', 'synced', {timeout:INITIAL_SYNC_TIMEOUT})
+  // The profile can report success before its independent archive read ends.
+  await expect.poll(() => {
+    const archive = calls.findIndex(call => call.path === '/rest/v1/e4_archive_completions')
+    return archive >= 0 && calls.slice(archive + 1).some(call => call.path === '/auth/v1/user')
+  }).toBe(true)
+  await page.clock.runFor(400)
+  const before = calls.length
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {configurable:true, value:'hidden'})
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.clock.runFor(100)
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, 'visibilityState')
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.clock.runFor(400)
+  await expect(sync).toHaveAttribute('data-sync', 'synced')
+  await expect(page.getByRole('checkbox', {name:'Молоко · 1 л',exact:true})).toBeEnabled()
+  // A renewed Auth subscription may verify INITIAL_SESSION once.
+  const resumed = calls.slice(before)
+  expect(resumed.filter(call => call.path !== '/auth/v1/user')).toEqual([])
+  expect(resumed.length).toBeLessThanOrEqual(1)
+
+  await fixtureOnline(page, false)
+  await expect(sync).toHaveAttribute('data-sync', 'offline')
+  await fixtureOnline(page, true)
+  await expect.poll(() => calls.slice(before).some(call =>
+    call.path === '/rest/v1/rpc/pull_e4_account_changes')).toBe(true)
+  await expect(sync).toHaveAttribute('data-sync', 'synced')
+})
+
 test('AR-4 activation probes only its UUID and successful guarded sync does not repeat status', async ({page}) => {
   const calls = await openItemSyncFixture(page)
   const profile = page.locator('.profile-menu-trigger')
