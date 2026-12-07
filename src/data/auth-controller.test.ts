@@ -813,9 +813,9 @@ describe('AR-8.1 one-shot startup proof', () => {
     const controller=createAuthController(fake.client,()=>{},undefined,verify,undefined,undefined,
       {initialView:{status:'offline-account',accountId:id}})
     await controller.initialize()
-    const proof=controller.takeStartupIdentity(id)
+    const proof=controller.takePreparationIdentity(id)
     expect(proof?.user).toEqual(verified)
-    expect(controller.takeStartupIdentity(id)).toBeUndefined()
+    expect(controller.takePreparationIdentity(id)).toBeUndefined()
     expect(await proof?.matchesSession()).toBe(true)
     expect(verify).toHaveBeenCalledOnce()
     vi.mocked(fake.client.getSession).mockResolvedValue({data:{session:{...fresh,access_token:'replacement'}},error:null})
@@ -834,7 +834,7 @@ describe('AR-8.1 one-shot startup proof', () => {
       const controller=createAuthController(fake.client,()=>{},undefined,async()=>verified,undefined,undefined,
         {initialView:{status:'offline-account',accountId:id}})
       await controller.initialize()
-      const proof=controller.takeStartupIdentity(id)
+      const proof=controller.takePreparationIdentity(id)
       expect(proof?.current()).toBe(true)
       if(event==='expiry')await vi.advanceTimersByTimeAsync(15_000)
       if(event==='refresh')fake.notify('TOKEN_REFRESHED',{...fresh,access_token:'new-token'})
@@ -854,7 +854,7 @@ describe('AR-8.1 one-shot startup proof', () => {
       const controller=createAuthController(fake.client,()=>{},undefined,async()=>result,undefined,undefined,
         {initialView:{status:'offline-account',accountId:id}})
       await controller.initialize()
-      expect(controller.takeStartupIdentity(id)).toBeUndefined()
+      expect(controller.takePreparationIdentity(id)).toBeUndefined()
       controller.dispose()
     }
   })
@@ -874,4 +874,60 @@ it('AR-8.3 archive scope cannot revive after A to B to A or token refresh', asyn
   fake.notify('TOKEN_REFRESHED',{...session,access_token:'new'})
   expect(next()).toBe(false)
   controller.dispose()
+})
+
+
+describe('AR-9.2 shared preparation identity',()=>{
+  const verified={id,email:'server@example.test'}
+  it('promotes only an explicit verified candidate and consumes it once across the exact INITIAL_SESSION echo',async()=>{
+    const fresh={...session,expires_at:Date.now()/1000+60}
+    const fake=fakeClient(fresh)
+    const verify=vi.fn(async()=>verified)
+    const controller=createAuthController(fake.client,()=>{},undefined,verify,undefined,undefined,{automatic:false,initialView:{status:'guest'}})
+    await controller.confirmSession(id,()=>true,()=>true)
+    controller.setAutomatic(true)
+    const proof=controller.takePreparationIdentity(id)
+    expect(proof?.user).toEqual(verified)
+    fake.notify('INITIAL_SESSION',fresh)
+    expect(await proof?.matchesSession()).toBe(true)
+    expect(verify).toHaveBeenCalledOnce()
+    expect(controller.takePreparationIdentity(id)).toBeUndefined()
+    controller.dispose()
+  })
+  it.each(['scope','expiry','refresh','different-initial','logout','suspend'] as const)('rejects explicit preparation on %s',async event=>{
+    vi.useFakeTimers()
+    try {
+      const fresh={...session,expires_at:Date.now()/1000+60}
+      const fake=fakeClient(fresh)
+      let scope=true
+      const controller=createAuthController(fake.client,()=>{},undefined,async()=>verified,undefined,undefined,{automatic:false,initialView:{status:'guest'}})
+      await controller.confirmSession(id,()=>true,()=>scope)
+      if(event==='scope')scope=false
+      if(event==='expiry')await vi.advanceTimersByTimeAsync(15_000)
+      controller.setAutomatic(true)
+      if(event==='refresh')fake.notify('TOKEN_REFRESHED',{...fresh,access_token:'changed'})
+      if(event==='different-initial')fake.notify('INITIAL_SESSION',{...fresh,access_token:'changed'})
+      if(event==='logout')await controller.signOut()
+      if(event==='suspend')controller.setAutomatic(false)
+      expect(controller.takePreparationIdentity(id)).toBeUndefined()
+      controller.dispose()
+    }finally{vi.useRealTimers()}
+  })
+  it('fresh recheck supplies the same server user together with its scoped proof',async()=>{
+    const fresh={...session,expires_at:Date.now()/1000+60}
+    const fake=fakeClient(fresh)
+    const verify=vi.fn(async()=>verified)
+    const controller=createAuthController(fake.client,()=>{},undefined,verify,undefined,undefined)
+    let scope=true
+    const observed=vi.fn()
+    expect(await controller.recheckSession(id,()=>scope,observed)).toBe(true)
+    expect(observed).toHaveBeenCalledOnce()
+    const [current,matches,user]=observed.mock.calls[0]
+    expect(user).toEqual(verified)
+    expect(await matches()).toBe(true)
+    expect(verify).toHaveBeenCalledOnce()
+    scope=false
+    expect(current()).toBe(false)
+    controller.dispose()
+  })
 })

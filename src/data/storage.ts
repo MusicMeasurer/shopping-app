@@ -957,17 +957,20 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     /** Record explicit cloud activation of an existing local binding. This is
      * only intent; the caller must independently verify Auth before sending. */
-    async selectSavedCloudWorkspace(profileId: string, accountId: string): Promise<void> {
+    async selectSavedCloudWorkspace(profileId: string, accountId: string, isCurrent: () => boolean = () => true): Promise<void> {
       const tx = (await database).transaction(['localProfileRegistry','accountDeletions'],'readwrite')
+      const done = tx.done
+      void done.catch(() => {})
       const store = tx.objectStore('localProfileRegistry')
-      const saved = await store.get('device')
-      if (!saved?.registry.profiles.some(row => row.id === profileId && row.cloudAccountId === accountId) ||
-          await tx.objectStore('accountDeletions').get(accountId)) {
-        await tx.done
-        throw new Error('Cloud workspace binding is unavailable')
-      }
-      await store.put({ ...saved, registry: { ...switchProfile(saved.registry,profileId,Date.now()), workspaceMode: 'cloud' } })
-      await tx.done
+      try {
+        const saved = await store.get('device')
+        if (!saved?.registry.profiles.some(row => row.id === profileId && row.cloudAccountId === accountId) ||
+            await tx.objectStore('accountDeletions').get(accountId) || !isCurrent())
+          throw new Error('Cloud workspace binding is unavailable')
+        await store.put({ ...saved, registry: { ...switchProfile(saved.registry,profileId,Date.now()), workspaceMode: 'cloud' } })
+        if (!isCurrent()) throw new Error('Cloud workspace binding is unavailable')
+        await done
+      } catch (error) { try { tx.abort() } catch {} await done.catch(() => {}); throw error }
     },
     /** Copy legacy guest data into its original local profile, atomically and idempotently.
      * Legacy stores are deliberately retained for rollback and older clients.
@@ -1286,7 +1289,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     /** Consent is explicit and belongs to the active unbound source, never another account. */
     async ensureVerifiedAccountProfile(verifiedAccountId: string, options: {
       login?: string; sourceProfileId?: string; collisionMode?: 'separate' | 'merge'; scConsent?: true
-      restoredSelection?: { profileId: string; isCurrent: () => boolean }
+      activationSelection?: { profileId: string; mode: WorkspaceMode | undefined; isCurrent: () => boolean }
     } = {}): Promise<LocalProfileRegistry> {
       if (!verifiedAccountId.trim()) throw new Error('Verified account required')
       const db = await database
@@ -1301,10 +1304,11 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         current.registry = { ...current.registry, profiles: current.registry.profiles.map((p, index) =>
           p.cloudAccountId ? p : { ...p, name: profileName(p, index) }) }
         const existing = current.registry.profiles.find(p => p.cloudAccountId === verifiedAccountId)
-        const restored = options.restoredSelection
-        if (restored && (!restored.isCurrent() || options.sourceProfileId || existing?.id !== restored.profileId ||
-            current.registry.activeProfileId !== restored.profileId || current.registry.workspaceMode !== 'cloud'))
-          throw new Error('Restored cloud selection changed')
+        const selection = options.activationSelection
+        if (selection && (!selection.isCurrent() || current.registry.activeProfileId !== selection.profileId ||
+            current.registry.workspaceMode !== selection.mode ||
+            (selection.mode === 'cloud' && (options.sourceProfileId || existing?.id !== selection.profileId))))
+          throw new Error('Cloud activation selection changed')
         if (options.sourceProfileId) {
           const source = current.registry.profiles.find(p => p.id === options.sourceProfileId)
           if (!source || source.cloudAccountId || current.registry.activeProfileId !== source.id || (scMode?!options.scConsent||!!options.collisionMode:!options.collisionMode||!!options.scConsent))
@@ -1318,6 +1322,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
               tx.objectStore('profileArchives').index('byProfile').getAll(source.id),
             ])
             if(scMode&&(await tx.objectStore('profilePendingOperations').index('byProfile').count(source.id)))throw new ScUpdateRequired()
+            if (selection && !selection.isCurrent()) throw new Error('Cloud activation selection changed')
             await tx.objectStore('guestImports').put({ key: source.id, accountId: verifiedAccountId,
               operationId: crypto.randomUUID(), imported: false, removeSource: true, collisionMode: options.collisionMode,
               ...(scMode?{sc:{version:3 as const,stamp:Date.now(),pending:[],receipts:[],history:[]}}:cloudListSymbolsEnabled() ? { symbolProtocol: true as const } : {}),
@@ -1329,9 +1334,9 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const activatedAt = Date.now()
         registry = { ...registry, workspaceMode: 'cloud', profiles: registry.profiles.map(p => p.cloudAccountId === verifiedAccountId
           ? { ...p, login: options.login?.trim() || p.login, lastActivatedAt: activatedAt, lastCloudActivatedAt: activatedAt } : p) }
-        if (restored && !restored.isCurrent()) throw new Error('Restored cloud selection changed')
+        if (selection && !selection.isCurrent()) throw new Error('Cloud activation selection changed')
         await tx.objectStore('localProfileRegistry').put({ key: 'device', registry })
-        if (restored && !restored.isCurrent()) throw new Error('Restored cloud selection changed')
+        if (selection && !selection.isCurrent()) throw new Error('Cloud activation selection changed')
         await done
         return registry
       } catch (error) {

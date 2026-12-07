@@ -902,15 +902,15 @@ it('AR-8.1 restored-profile proof cannot activate a changed local selection or c
     await storage.markGuestCutoverReady()
     const account=crypto.randomUUID()
     const {activeProfileId:profileId}=await storage.ensureVerifiedAccountProfile(account,{login:'old@example.test'})
-    const restoredSelection={profileId,isCurrent:()=>true}
-    await storage.ensureVerifiedAccountProfile(account,{login:'new@example.test',restoredSelection})
+    const activationSelection={profileId,mode:'cloud' as const,isCurrent:()=>true}
+    await storage.ensureVerifiedAccountProfile(account,{login:'new@example.test',activationSelection})
     expect((await storage.readLocalProfiles())?.profiles.find(p=>p.id===profileId)?.login).toBe('new@example.test')
     let checks=0
     await expect(storage.ensureVerifiedAccountProfile(account,{login:'stale@example.test',
-      restoredSelection:{profileId,isCurrent:()=>++checks<3}})).rejects.toThrow('Restored cloud selection changed')
+      activationSelection:{profileId,mode:'cloud',isCurrent:()=>++checks<3}})).rejects.toThrow('Cloud activation selection changed')
     expect((await storage.readLocalProfiles())?.profiles.find(p=>p.id===profileId)?.login).toBe('new@example.test')
     await storage.switchLocalProfile(source)
-    await expect(storage.ensureVerifiedAccountProfile(account,{restoredSelection})).rejects.toThrow('Restored cloud selection changed')
+    await expect(storage.ensureVerifiedAccountProfile(account,{activationSelection})).rejects.toThrow('Cloud activation selection changed')
     expect(await storage.restoreWorkspaceSelection()).toEqual({mode:'local',accountId:null})
     expect((await storage.readLocalProfiles())?.activeProfileId).toBe(source)
   } finally {await storage.close()}
@@ -932,4 +932,27 @@ it('AR-8.3 scoped archive cache rejects stale selection and aborts a late write'
   expect(await storage.readAccountArchive('account-a')).toEqual(old)
   expect(await storage.readAccountArchive('account-b')).toBeNull()
   await storage.close()
+})
+
+
+it('AR-9.2 new cloud binding and transfer cannot commit after loss of the selected activation scope',async()=>{
+  const storage=createStorage('ar92-activation-'+crypto.randomUUID(),true)
+  try {
+    const source=await storage.migrateLegacyGuestToProfile()
+    await storage.markGuestCutoverReady()
+    const before=await storage.readLocalProfiles()
+    const account=crypto.randomUUID()
+    let checks=0
+    await expect(storage.ensureVerifiedAccountProfile(account,{login:'server@example.test',sourceProfileId:source,scConsent:true,
+      activationSelection:{profileId:source,mode:'local',isCurrent:()=>++checks<3}})).rejects.toThrow('Cloud activation selection changed')
+    expect(await storage.readLocalProfiles()).toEqual(before)
+    expect(await storage.readGuestImports(account)).toEqual([])
+    const {activeProfileId:target}=await storage.ensureVerifiedAccountProfile(account,{login:'server@example.test',
+      activationSelection:{profileId:source,mode:'local',isCurrent:()=>true}})
+    await storage.switchLocalProfile(source)
+    let selectionChecks=0
+    await expect(storage.selectSavedCloudWorkspace(target,account,()=>++selectionChecks<2)).rejects.toThrow('Cloud workspace binding is unavailable')
+    expect(await storage.restoreWorkspaceSelection()).toEqual({mode:'local',accountId:null})
+    expect((await storage.readLocalProfiles())?.activeProfileId).toBe(source)
+  }finally{await storage.close()}
 })

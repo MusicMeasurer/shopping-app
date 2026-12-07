@@ -40,11 +40,11 @@ import { ListIntentPreparationBlocked, type CloudCompletionRequest, type Storage
 import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
 import type { SyncWorkKind } from './data/list-sync-ledger'
-import { createAuthController, type SessionProof } from './data/auth-controller'
+import { createAuthController, type PreparationIdentity, type SessionProof } from './data/auth-controller'
 import { coversReadinessPull, createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type PreparedPull, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
-import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, type VerifiedUser, SessionTimeout, SessionInterrupted } from './data/verified-account'
+import { invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, SessionTimeout, SessionInterrupted } from './data/verified-account'
 import type { AuthView } from './data/auth-view'
 import { accountIdFromSessionCandidate, type SessionCandidate } from './data/auth-scope'
 
@@ -316,44 +316,39 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const preparationCurrent = () => !cancelled && permitsCloud() && !localBrowsingRef.current &&
       expectedAccount.current === currentAccount && scopeGeneration.current === preparationGeneration &&
       archiveActionGeneration.current === preparationIntent
-    const startup = controller?.takeStartupIdentity(currentAccount)
-    const preparationActive = () => !cancelled && (!startup || preparationCurrent())
+    const inherited = controller?.takePreparationIdentity(currentAccount)
+    const preparationActive = preparationCurrent
     preparedRecoveryProof.current = undefined
-    const verifyAccount = async () => {
-      if (await checkVerifiedAccountId(client, () => preparationActive() && permitsCloud()) !== currentAccount) throw new Error('Account verification changed')
+    let admission: PreparationIdentity | undefined = inherited
+    // All entry paths use the same exact-token server proof. A local session
+    // comparison is only a guard; a lost proof requires fresh server Auth.
+    const ensureAdmission = async (fresh = false): Promise<PreparationIdentity> => {
+      if (!preparationCurrent() || !controller) throw new SessionInterrupted()
+      if (!fresh && admission?.current() && await admission.matchesSession() && preparationCurrent()) return admission
+      const result: { proof?: PreparationIdentity } = {}
+      const confirmed = await controller.recheckSession(currentAccount, preparationCurrent,
+        (current, matchesSession, user) => { if (user) result.proof = {current, matchesSession, user} })
+      const proof = result.proof
+      if (!confirmed || !proof || proof.user.id !== currentAccount || !await proof.matchesSession() || !preparationCurrent())
+        throw new Error('Account verification changed')
+      admission = proof
+      return proof
     }
+    const verifyAccount = async () => { await ensureAdmission(true) }
     void (async () => {
-      // Only a restored, already-bound profile without transfer work may
-      // consume the first verification. Explicit sign-in/transfer keeps
-      // its original independent checks.
-      const savedRegistry = startup && deletionApi && !offerTransfer.current
-        ? await storage.readLocalProfiles() : undefined
-      const restoredProfile = savedRegistry?.workspaceMode === 'cloud' ? savedRegistry.profiles.find(p =>
-        p.id === savedRegistry.activeProfileId && p.cloudAccountId === currentAccount) : undefined
-      const noImports = !!restoredProfile && !(await storage.readGuestImports(currentAccount)).length
-      let reused = !!(startup && restoredProfile && noImports && navigator.onLine && preparationCurrent() &&
-        await startup.matchesSession() && preparationCurrent())
-      markAuthStage('startup_reuse', {code: reused ? 'accepted' : !startup ? 'no_proof' : !restoredProfile ? 'selection' : !noImports ? 'imports' : !preparationCurrent() ? 'scope' : 'session'})
+      // Status has a different purpose from Auth, and is shared for the
+      // selected UUID across the explicit and automatic phases.
+      if (deletionApi && await checkActivation(currentAccount, preparationCurrent))
+        throw new SessionInterrupted()
       if (!preparationActive()) return
-      if (!reused) await verifyAccount()
-      if (!preparationActive()) return
+      const firstAdmission = await ensureAdmission()
+      markAuthStage('startup_reuse', {code: inherited === firstAdmission ? 'accepted' : 'fresh'})
       if (!await storage.readGuestCutoverOwner()) {
         await storage.migrateLegacyGuestToProfile()
         await storage.markGuestCutoverReady()
       }
       if (!preparationActive()) return
-      const freshUser = async (): Promise<VerifiedUser> => {
-        if (!preparationActive()) throw new SessionInterrupted()
-        const identity = await client.auth.getUser()
-        if (!preparationActive() || identity.error || identity.data.user?.id.toLowerCase() !== currentAccount)
-          throw new Error('Account verification changed')
-        return {id: currentAccount, email: identity.data.user.email}
-      }
-      let identity = reused && startup && preparationCurrent() && await startup.matchesSession() && preparationCurrent()
-        ? startup.user : undefined
-      if (!preparationActive()) return
-      if (!identity) { if (reused) markAuthStage('startup_reuse', {code:'user_fallback'}); reused = false; identity = await freshUser() }
-      if (!preparationActive()) return
+      await ensureAdmission()
       let registeredAt: number | undefined
       if (deletionApi) {
         try {
@@ -368,8 +363,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (!preparationActive()) return
       }
       const registry = await storage.readLocalProfiles()
-      const source = registry?.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
+      if (!registry) throw new SessionInterrupted()
+      const source = registry.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
+      const restoredProfile = registry.workspaceMode === 'cloud' ? registry.profiles.find(p =>
+        p.id === registry.activeProfileId && p.cloudAccountId === currentAccount) : undefined
       const pending = await storage.readGuestImports(currentAccount)
+      const boundPreparation = !!(restoredProfile && deletionApi && !offerTransfer.current && !pending.length)
       let collisionMode: 'separate' | 'merge' | undefined
       let scConsent=false
       if (source && offerTransfer.current && !source.skipTransferPrompt && !pending.some(batch => !batch.archiveOnly)) {
@@ -386,6 +385,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (answer === 'skip-saved') await storage.setProfileTransferPromptSkipped(source.id, true)
         if(answer==='yes'&&storage.scOrdinary)scConsent=true
         else if (answer === 'yes') {
+          await ensureAdmission()
           const [local, remote] = await Promise.all([storage.readProfileLists(source.id), fetchCloudListMetadata(client, currentAccount)])
           if (!preparationActive()) return
           const collisions = local.filter(list => remote.some(row => row.name.trim().toLowerCase() === list.name.trim().toLowerCase())).map(list => list.name)
@@ -395,28 +395,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         }
       }
       if (!preparationActive()) return
-      if (reused && startup) {
-        if (!preparationCurrent()) return
-        if (!restoredProfile || registry?.workspaceMode !== 'cloud' || registry.activeProfileId !== restoredProfile.id ||
-            !registry.profiles.some(p => p.id === restoredProfile.id && p.cloudAccountId === currentAccount))
-          throw new SessionInterrupted()
-        // Registration is an independently guarded server action. Reuse
-        // only if the exact original token remains current after it.
-        if (registeredAt === undefined || !navigator.onLine || !await startup.matchesSession() || !preparationCurrent() ||
-            source && offerTransfer.current || pending.length) {
-          markAuthStage('startup_reuse', {code:'binding_fallback'})
-          reused = false
-          if (!preparationCurrent()) return
-          await verifyAccount()
-          identity = await freshUser()
-        }
-      } else await verifyAccount()
+      // User consent or an asynchronous registration may outlive the first
+      // proof. Renew only the invalidated proof, not the completed steps.
+      const bindingProof = await ensureAdmission()
       if (!preparationActive()) return
-      setVerifiedEmail(identity.email ?? '')
-      await storage.ensureVerifiedAccountProfile(currentAccount, { login: identity.email,
-        ...(reused && startup && restoredProfile ? {restoredSelection: {profileId: restoredProfile.id,
-          isCurrent: () => preparationCurrent() && startup.current()}} : {}),
+      await storage.ensureVerifiedAccountProfile(currentAccount, { login: bindingProof.user.email,
+        activationSelection: {profileId: registry.activeProfileId, mode: registry.workspaceMode,
+          isCurrent: () => preparationCurrent() && bindingProof.current()},
         ...(source && scConsent ? {sourceProfileId:source.id,scConsent:true as const}:source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
+      if (!preparationActive()) return
+      setVerifiedEmail(bindingProof.user.email ?? '')
       if (registeredAt !== undefined) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud(), registeredAt)
       if (!preparationActive()) return
       try {
@@ -444,12 +432,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       // Only a completed, actually applied feed from this restored workspace
       // is eligible for the first recovery. The existing boolean contract
       // alone also accepts a bounded batch or a lost cursor comparison.
-      const canPrepareRead = reused && !restore && startup?.current() &&
+      const pullProof = await ensureAdmission()
+      const canPrepareRead = boundPreparation && !restore && pullProof.current() &&
         !await storage.hasAccountSyncWork(currentAccount)
       const revision = feedInvalidation.current
       const prepared: { feed?: PreparedPull } = {}
       const caughtUp = (position: string) => {
-        if (canPrepareRead && preparationCurrent() && startup?.current())
+        if (canPrepareRead && preparationCurrent() && pullProof.current())
           prepared.feed = {position, at: Date.now(), revision}
       }
       const feed = await (storage.scOrdinary
@@ -490,7 +479,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setCloudLists(rows.map(row => ({ id: row.id, name: row.name })))
         setCloudBindings(Object.fromEntries(confirmedMappings.map(row => [row.localListId, row.remoteListId])))
       }
-      if (preparationActive() && reused && controller && preparationCurrent()) {
+      if (preparationActive() && boundPreparation && controller && preparationCurrent()) {
         // Keep one fresh verification after the preparation Pull. Hand it
         // to the very first recovery, not to an arbitrary later cycle.
         const readyGeneration = preparationGeneration + 1
@@ -500,7 +489,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             (scopeGeneration.current === readyGeneration && activeAccount.current === currentAccount))
         // The first proof must still match after the feed. A changed token
         // does not inherit the prepared-read coverage.
-        const coveredFeed = prepared.feed && startup && await startup.matchesSession() && preparationCurrent()
+        const coveredFeed = prepared.feed && await pullProof.matchesSession() && preparationCurrent()
           ? prepared.feed : undefined
         const handoff: { proof?: SessionProof } = {}
         const confirmed = await controller.recheckSession(currentAccount, handoffCurrent,
@@ -533,7 +522,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       transferAnswer.current = null
       setTransferPrompt(null)
     }
-  }, [client, currentAccount, deletionApi, offlineAccount, workspaceAccount, storage, profileAttempt, foreground])
+  }, [client, controller, currentAccount, deletionApi, offlineAccount, workspaceAccount, storage, profileAttempt, foreground, checkActivation])
   const activeAccount = useRef<string | null>(null)
   // A verified session is not enough: the account workspace must have a
   // durable local profile before any background sync or refresh may run.
@@ -1296,7 +1285,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     if (!account || !controller || busy) return
     enterLocalWorkspace()
     const action = ++archiveActionGeneration.current
-    const actionCurrent = () => action === archiveActionGeneration.current && document.visibilityState === 'visible'
+    const generation = scopeGeneration.current
+    const actionCurrent = () => action === archiveActionGeneration.current && document.visibilityState === 'visible' && scopeGeneration.current === generation
     setBusy(true)
     const release = beginCloudAction()
     try {
@@ -1304,7 +1294,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const deleted = await withSessionBudget(async current => {
           if (await checkActivation(account, current)) return true
           if (!current()) throw new SessionTimeout()
-          await controller.confirmSession(account, current)
+          await controller.confirmSession(account, current, () => actionCurrent() && navigator.onLine)
           return false
         }, actionCurrent)
         if (deleted) { setDeletionNotice(true); return }
@@ -1312,7 +1302,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         // A saved session is a candidate, not an authorization. Never
         // replace it on a mere profile selection or expose another UUID.
         if (sessionAccount === account && !navigator.onLine) {
-          await storage.selectSavedCloudWorkspace(profile.id, account)
+          await storage.selectSavedCloudWorkspace(profile.id, account, actionCurrent)
+        if (!actionCurrent()) throw new SessionInterrupted()
           expectedAccount.current = account
           setView({status:'offline-account', accountId:account})
           localReturnProfile.current = previousProfileId
@@ -1324,7 +1315,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setAccountDialogOpen(true)
         return
       }
-      await storage.selectSavedCloudWorkspace(profile.id, account)
+      await storage.selectSavedCloudWorkspace(profile.id, account, actionCurrent)
+      if (!actionCurrent()) throw new SessionInterrupted()
       expectedAccount.current = account
       localReturnProfile.current = previousProfileId
       selectLocalBrowsing(false)
@@ -1366,6 +1358,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const action = ++archiveActionGeneration.current
     const actionCurrent = () => action === archiveActionGeneration.current && document.visibilityState === 'visible'
     const assertCurrent = () => { if (!actionCurrent()) throw new SessionInterrupted() }
+    const preparationScope = () => {
+      const generation = scopeGeneration.current
+      return () => actionCurrent() && scopeGeneration.current === generation && navigator.onLine
+    }
     localReturnProfile.current = profile?.id
     setBusy(true)
     setError('')
@@ -1439,10 +1435,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           if (result.error) throw result.error
           if (result.data.user?.id !== newAccount) throw new Error('Не удалось подтвердить сессию. Повторите вход.')
           markAuthStage('linked_session_set')
-          await controller.confirmSession(newAccount, current)
+          await controller.confirmSession(newAccount, current, preparationScope())
         }, actionCurrent)
       } else {
-        await controller.signIn(address, password, actionCurrent)
+        await controller.signIn(address, password, actionCurrent, preparationScope())
         submittingCredentials = false
       }
       assertCurrent()
