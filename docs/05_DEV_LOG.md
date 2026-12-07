@@ -2,7 +2,7 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-[AR-10.2 открыта](archive/2026-W50/DEVELOPMENT.md#ar102-owner-result-20261208): 7debeac, регрессия статуса.
+[AR-10.2](archive/2026-W50/DEVELOPMENT.md#ar102-status-fix-20261208): 257ab21, проверка.
 
 ## 07.12 · AR-9
 

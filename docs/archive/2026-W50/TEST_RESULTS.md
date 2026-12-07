@@ -455,3 +455,6 @@ SC бюджет не расширен; при здоровом cold/linked со�
 
 
 - 7debeac exact [CI 47930676539](https://github.com/MusicMeasurer/shopping-app/actions/runs/47930676539): unit/build и E4 success, account-email job 147017931106 step7 38/39 failure, spec:199/256, expected unavailable / received checking, timeout 5000ms. Новый AR-10.2 test прошёл, step9 SC skipped. Exact Hosted 47930676580 success (выше). Открытая регрессия статуса; final acceptance отсутствует.
+
+
+- 257ab21: устраняет stale checking при confirmed Auth → profile preparation, не изменяя retry, admission и consent. Exact CI 47939343272 + Hosted 47939343290 запущены; итог ожидает проверки. Прежний 38/39 не зачтён как приёмка.
