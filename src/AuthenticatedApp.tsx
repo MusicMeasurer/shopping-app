@@ -2133,8 +2133,17 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!confirmed) {
           if (account && deletionApi && valid() && controller.status() !== 'guest' && navigator.onLine &&
-              document.visibilityState === 'visible')
-            await checkDeletionStatus(account, () => valid() && !localBrowsingRef.current, false)
+              document.visibilityState === 'visible') {
+            // initialize() can finish a superseded Auth generation while
+            // the SDK event is still verifying the same selected account.
+            // Do not turn that overlap into a second installation probe.
+            // Reuse only the live bounded activation, never a stale result
+            // for a later recovery or a different selection.
+            const activation = deletionActivation.current
+            if (checkingSavedSession && activation?.account === account && activation.current())
+              await activation.task
+            else await checkDeletionStatus(account, () => valid() && !localBrowsingRef.current, false)
+          }
           if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
           if (!navigator.onLine || document.visibilityState !== 'visible') {
             setRecoveryState(undefined)
