@@ -1835,6 +1835,9 @@ test('AR-10.1 cold and matching linked activation are editable offline without H
   await profile.click()
   await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
   await expect(profile).toHaveAttribute('data-profile-mode','local')
+  // Cold local document: the controller has not initialized its SDK.
+  await page.reload()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
   await profile.click()
   await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
   await expect(profile).toHaveAttribute('data-profile-mode','offline')
@@ -1884,4 +1887,53 @@ test('AR-10.1 cold cached UI remains mounted during applied Pull and independent
     await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
     expect(await original!.evaluate(node=>node.isConnected)).toBe(true)
   }finally{releasePull();releasePost()}
+})
+
+
+test('AR-10.1 cold local activation cancels on local choice and does not revive after A-local-A',async({page})=>{
+  const calls=await openItemSyncFixture(page)
+  const profile=page.locator('.profile-menu-trigger')
+  const sync=profile.locator('[data-sync]')
+  const input=page.getByLabel('Что нужно купить?',{exact:false})
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect.poll(()=>{
+    const archive=calls.findIndex(c=>c.path==='/rest/v1/e4_archive_completions')
+    return archive>=0&&calls.slice(archive+1).some(c=>c.path==='/auth/v1/user')
+  }).toBe(true)
+  await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await page.reload()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  let statuses=0,release!:()=>void
+  const held=new Promise<void>(resolve=>{release=resolve})
+  await page.route(`**${fixturePath}/rest/v1/rpc/account_deletion_installation_status`,async route=>{
+    statuses++
+    if(statuses===1)await held
+    await route.fulfill({json:'active'}).catch(()=>{})
+  })
+  const before=calls.length
+  try{
+    await profile.click()
+    await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+    await expect.poll(()=>statuses).toBe(1)
+    await expect(profile).toHaveAttribute('data-profile-mode','offline')
+    await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeVisible()
+    await expect(input).toBeDisabled()
+    await fixtureOnline(page,false)
+    await expect(input).toBeEnabled()
+    await profile.click()
+    await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+    await expect(profile).toHaveAttribute('data-profile-mode','local')
+    await fixtureOnline(page,true)
+    await profile.click()
+    await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+    await expect.poll(()=>statuses).toBeGreaterThanOrEqual(2)
+    release()
+    await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:INITIAL_SYNC_TIMEOUT})
+    await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+    await expect(input).toBeEnabled()
+    expect(calls.slice(before).filter(c=>c.path==='/auth/v1/logout'||c.path==='/auth/v1/token')).toEqual([])
+    await expect(page.getByRole('dialog',{name:'Вход в аккаунт'})).toHaveCount(0)
+  }finally{release()}
 })

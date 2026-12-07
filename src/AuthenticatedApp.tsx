@@ -19,7 +19,7 @@ import { AccountDeletionDialog } from './AccountDeletionDialog'
 import { useAccountDeletion } from './hooks/useAccountDeletion'
 import { deletionCheckDelay } from './data/account-deletion'
 import { AccountEmailDialog, type AccountEmailMode } from './AccountEmailDialog'
-import { beginWorkspaceCloudAction, createAccountEmailClient, setWorkspaceCloudActive } from './data/cloud-client'
+import { beginWorkspaceCloudAction, createAccountEmailClient, setWorkspaceCloudActive, readSavedWorkspaceAccount } from './data/cloud-client'
 import { LocalProfileLimitError, profileName, type LocalProfile } from './data/local-profiles'
 import { App } from './App'
 import { syncGuestImports, syncScGuestImports } from './data/guest-import'
@@ -333,7 +333,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   }, [client, workspaceAccount, storage, profileAttempt])
   const localWorkspaceReady = !!workspaceAccount && readyOfflineAccount === workspaceAccount && !sessionInvalid && !signOutError
   const displayPaused = !!workspaceAccount && (offlineAccount !== null || readyCloudAccount !== workspaceAccount)
-  const activationLocked = !!workspaceAccount && initialRead?.account === workspaceAccount && syncOnline
+  const activationLocked = !!workspaceAccount && (sessionInvalid || (initialRead?.account === workspaceAccount && syncOnline))
   // Server preparation stays on the original verified path.
   useEffect(() => {
     setTransferError('')
@@ -784,6 +784,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       }
     }, guard, async (session, current = () => true) => {
       const id = session.user?.id?.toLowerCase()
+      if (!current() || !permitsCloud()) throw new SessionInterrupted()
+      // A different actual SDK candidate is a definitive mismatch, not a
+      // transport failure. Close only the selected view; never sign out the
+      // other session or request its data.
+      if (!localBrowsingRef.current && expectedAccount.current && id !== expectedAccount.current) return null
       const allowed = () => current() && permitsCloud() && (localBrowsingRef.current || !expectedAccount.current || id === expectedAccount.current)
       if (!allowed()) throw new SessionInterrupted()
       if (id && await storage.isDeletedAccount(id)) return null
@@ -802,6 +807,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       return registry?.profiles.some(profile => profile.cloudAccountId === id) ? id : null
     }, () => { scopeGeneration.current++; activeAccount.current = null; setSessionInvalid(true) }, {
       automatic: false,
+      savedAccount: () => readSavedWorkspaceAccount(client),
       beforeInvalidation: async (account, isCurrent) => {
         // Proof is independent of the revoked workspace session. Do not query
         // another profile or turn an unavailable result into deletion.
@@ -1340,63 +1346,35 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const action = ++archiveActionGeneration.current
     const generation = scopeGeneration.current
     const actionCurrent = () => action === archiveActionGeneration.current && document.visibilityState === 'visible' && scopeGeneration.current === generation
-    // A matching saved session may open its own durable copy without
-    // waiting for network. Automatic initialization remains the sole Auth
-    // owner and is fenced by the new selection.
     const started = performance.now()
-    if (sessionAccount === account && !sessionInvalid) {
-      try {
-        await storage.selectSavedCloudWorkspace(profile.id, account, actionCurrent)
-        if (!actionCurrent()) return
-        expectedAccount.current = account
-        localReturnProfile.current = previousProfileId
-        setInitialRead(navigator.onLine ? {account,until:started+3000} : null)
-        if (!controller.activateSavedCopy(account)) throw new SessionInterrupted()
-        selectLocalBrowsing(false)
-      } catch {
-        if (actionCurrent()) {
-          setInitialRead(null)
-          await storage.selectLocalWorkspace().catch(()=>{})
-          setError('Не удалось открыть сохранённый профиль. Повторите попытку.')
-          setAccountDialogOpen(true)
-        }
-      }
-      return
-    }
-    if (!navigator.onLine) {
+    // Both warm and cold dormant sessions follow one local-only activation
+    // path. The local candidate is a routing hint; the durable binding and
+    // deletion marker are checked in the selection transaction.
+    if (sessionInvalid || !controller.canActivateSavedCopy(account)) {
       setLinkedLoginRequired(account)
+      setEmail(profile.login ?? '')
       setAccountDialogOpen(true)
       return
     }
-    setBusy(true)
-    const release = beginCloudAction()
     try {
-      try {
-        const deleted = await withSessionBudget(async current => {
-          if (await checkActivation(account, current)) return true
-          if (!current()) throw new SessionTimeout()
-          await controller.confirmSession(account, current, () => actionCurrent() && navigator.onLine)
-          return false
-        }, actionCurrent)
-        if (deleted) { setDeletionNotice(true); return }
-      } catch {
-        // A saved session is a candidate, not an authorization. Never
-        // replace it on a mere profile selection or expose another UUID.
-         setLinkedLoginRequired(account)
-        setEmail(profile.login ?? '')
-        setAccountDialogOpen(true)
-        return
-      }
       await storage.selectSavedCloudWorkspace(profile.id, account, actionCurrent)
-      if (!actionCurrent()) throw new SessionInterrupted()
+      if (!actionCurrent()) return
       expectedAccount.current = account
       localReturnProfile.current = previousProfileId
       setInitialRead(navigator.onLine ? {account,until:started+3000} : null)
+      if (!controller.activateSavedCopy(account)) throw new SessionInterrupted()
       selectLocalBrowsing(false)
     } catch {
+      if (!actionCurrent()) return
+      setInitialRead(null)
+      expectedAccount.current = null
+      await storage.selectLocalWorkspace().catch(()=>{})
+      if (!actionCurrent()) return
       setError('Не удалось открыть сохранённый профиль. Повторите попытку.')
+      setLinkedLoginRequired(account)
+      setEmail(profile.login ?? '')
       setAccountDialogOpen(true)
-    } finally { release(); setBusy(false) }
+    }
   }
   async function returnToLocalProfiles() {
     if (busy) return

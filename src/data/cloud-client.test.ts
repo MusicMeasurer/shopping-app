@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createCloudClient, createDeferredWorkspaceClient, fetchWithCloudTimeout } from './cloud-client'
+import { createCloudClient, createDeferredWorkspaceClient, fetchWithCloudTimeout, readSavedWorkspaceAccount } from './cloud-client'
 import { exportAuthStages } from './auth-flow-diagnostics'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -104,4 +104,24 @@ it('AR-6 rejects successful headers delivered after an abort instead of acceptin
     await pending
     expect(response.bodyUsed).toBe(false)
   }finally{spy.mockRestore()}
+})
+
+
+it('AR-10.1 reads only a local saved UUID from the exact project, including expired tokens, without starting SDK',()=>{
+  const fetcher=vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch',fetcher)
+  const id='123e4567-e89b-42d3-a456-426614174000'
+  const values=new Map<string,string>([
+    ['sb-example-auth-token',JSON.stringify({user:{id},access_token:'fixture',refresh_token:'fixture-refresh',expires_at:1})],
+    ['sb-other-auth-token',JSON.stringify({user:{id},access_token:'fixture'})],
+  ])
+  vi.stubGlobal('localStorage',{getItem:(key:string)=>values.get(key)??null})
+  const client=createDeferredWorkspaceClient('https://example.supabase.co','sb_publishable_test')
+  const other=createDeferredWorkspaceClient('https://other.supabase.co','sb_publishable_test')
+  expect(readSavedWorkspaceAccount(client)).toBe(id)
+  expect(readSavedWorkspaceAccount(other)).toBeNull()
+  values.set('sb-example-auth-token','invalid json')
+  expect(readSavedWorkspaceAccount(client)).toBeNull()
+  expect(()=>client!.auth).toThrow('not activated')
+  expect(fetcher).not.toHaveBeenCalled()
 })

@@ -28,7 +28,7 @@ export interface AuthClient {
  * Adapter around Supabase Auth. No user ID may be supplied by the UI.
  * An auth event is only a local UI signal; Supabase RLS remains authoritative.
  */
-export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate, isCurrent?: () => boolean) => Promise<Identity>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void, options: { automatic?: boolean; initialView?: AuthView; beforeInvalidation?: (account: string, isCurrent: () => boolean) => Promise<void> } = {}) {
+export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate, isCurrent?: () => boolean) => Promise<Identity>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void, options: { automatic?: boolean; initialView?: AuthView; savedAccount?: () => string | null; beforeInvalidation?: (account: string, isCurrent: () => boolean) => Promise<void> } = {}) {
   let active = true
   let generation = 0
   // Auth notifications may supersede candidates within a check; explicit
@@ -408,6 +408,12 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     }
   }
 
+  function canActivateSavedCopy(account: string) {
+    if (!active || automatic || signingOut || intentionallySignedOut || guard?.isPending()) return false
+    const candidate = options.savedAccount?.()
+    if (candidate) return candidate === account
+    return (view.status === 'account' || view.status === 'offline-account') && view.accountId === account
+  }
   return {
     initialize,
     takePreparationIdentity(account: string) {
@@ -418,11 +424,11 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       return usable ? identity : undefined
     },
     setAutomatic,
-    // Restore UI intent without claiming a fresh server identity. Only the
-    // controller's matching saved view can be selected here.
+    // Restore UI intent without claiming a fresh server identity. A cold
+    // dormant controller can use a matching persisted session hint as well.
+    canActivateSavedCopy,
     activateSavedCopy(account: string) {
-      if (!active || automatic || signingOut || intentionallySignedOut || guard?.isPending() ||
-          (view.status !== 'account' && view.status !== 'offline-account') || view.accountId !== account) return false
+      if (!canActivateSavedCopy(account)) return false
       generation++; intent++; proofEpoch++
       preparationIdentity = undefined
       emit({status:'offline-account',accountId:account})

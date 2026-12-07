@@ -957,3 +957,23 @@ it('AR-10.1 selects only a matching dormant saved copy and grants no server proo
   expect(controller.takePreparationIdentity(id)).toBeUndefined()
   controller.dispose()
 })
+
+
+it('AR-10.1 cold dormant selection uses only the matching saved hint, never creates a proof',()=>{
+  const fake=fakeClient(session)
+  const verified=vi.fn(async()=>({id,email:'server@example.test'}))
+  let candidate:string|null=id
+  const views:AuthView[]=[]
+  const controller=createAuthController(fake.client,v=>views.push(v),undefined,verified,undefined,undefined,
+    {automatic:false,initialView:{status:'guest'},savedAccount:()=>candidate})
+  expect(controller.canActivateSavedCopy(secondId)).toBe(false)
+  expect(controller.canActivateSavedCopy(id)).toBe(true)
+  expect(controller.activateSavedCopy(id)).toBe(true)
+  expect(views.at(-1)).toEqual({status:'offline-account',accountId:id})
+  expect(fake.client.getSession).not.toHaveBeenCalled()
+  expect(verified).not.toHaveBeenCalled()
+  expect(controller.takePreparationIdentity(id)).toBeUndefined()
+  candidate=secondId
+  expect(controller.canActivateSavedCopy(id)).toBe(false)
+  controller.dispose()
+})

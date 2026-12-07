@@ -1,6 +1,22 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { parseCloudConfig } from './cloud-config'
+import { accountIdFromSessionCandidate } from './auth-scope'
 import { markAuthTransport, nextAuthRequest, type AuthEndpoint } from './auth-flow-diagnostics'
+
+// Preserve Supabase's existing default storage key for *.supabase.co projects.
+// A saved value is only a local activation hint, never a verified identity.
+const workspaceSessionKey = (url: string) => 'sb-' + new URL(url).hostname.split('.')[0] + '-auth-token'
+function readSavedCandidate(url: string): string | null {
+  try {
+    const raw = localStorage.getItem(workspaceSessionKey(url))
+    if (!raw) return null
+    const saved = JSON.parse(raw)
+    if (!saved || typeof saved.refresh_token !== 'string' || !saved.refresh_token.trim()) return null
+    // An expired access token may still have a valid refresh token.
+    // Deliberately omit expiry only for this local hint.
+    return accountIdFromSessionCandidate({user:saved.user,access_token:saved.access_token})
+  } catch { return null }
+}
 
 const authRequestTimeoutMs = 8000
 const dataRequestTimeoutMs = 12000
@@ -82,7 +98,7 @@ export function createCloudClient(
       persistSession: mode === 'workspace',
       autoRefreshToken: mode === 'workspace' && !managed,
       detectSessionInUrl: mode === 'workspace',
-      ...(mode !== 'workspace' ? { storageKey: 'shopping-auth-' + mode + '-' + crypto.randomUUID() } : {}),
+      storageKey: mode === 'workspace' ? workspaceSessionKey(config.url) : 'shopping-auth-' + mode + '-' + crypto.randomUUID(),
     },
   })
 }
@@ -96,7 +112,7 @@ export function createAccountEmailClient() {
  * cloud use. Supabase itself registers an INITIAL_SESSION subscriber during
  * construction, so skipAutoInitialize alone is not a cold-local guarantee.
  * The proxy exposes the SDK methods bound to that one instance. */
-type WorkspaceLifecycle = { active(value: boolean): void; explicit(): () => void }
+type WorkspaceLifecycle = { active(value: boolean): void; explicit(): () => void; savedAccount(): string | null }
 const workspaceLifecycles = new WeakMap<SupabaseClient, WorkspaceLifecycle>()
 const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
 
@@ -143,6 +159,7 @@ export function createDeferredWorkspaceClient(
     },
   })
   workspaceLifecycles.set(proxy, {
+    savedAccount: () => readSavedCandidate(config.url),
     active(value) {
       if (active === value) return
       active = value
@@ -161,4 +178,9 @@ export function setWorkspaceCloudActive(client: SupabaseClient | null, active: b
 }
 export function beginWorkspaceCloudAction(client: SupabaseClient | null): () => void {
   return client ? workspaceLifecycles.get(client)?.explicit() ?? (() => {}) : () => {}
+}
+
+/** No SDK initialization, network, token refresh or authorization. */
+export function readSavedWorkspaceAccount(client: SupabaseClient | null): string | null {
+  return client ? workspaceLifecycles.get(client)?.savedAccount() ?? null : null
 }
