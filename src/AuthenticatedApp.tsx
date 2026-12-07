@@ -1302,7 +1302,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
               (await storage.readLocalProfiles())?.profiles.some(row => row.cloudAccountId === old))
             throw new Error('Не удалось подтвердить удаление прежнего аккаунта. Его локальные данные сохранены. Повторите вход позже.')
         }
-        const checkedActivation = deletionActivation.current
+        const checkedActivation = deletionActivation.current as { account: string; task: Promise<boolean> } | undefined
         selectLocalBrowsing(true)
         if (checkedActivation?.account === newAccount) deletionActivation.current = checkedActivation
         if (previousAccount && previousAccount !== data.user.id.toLowerCase()) {
