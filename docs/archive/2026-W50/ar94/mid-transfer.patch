@@ -1,0 +1,48 @@
+--- a/scripts/ar92-activation-benchmark.mjs
++++ b/scripts/ar92-activation-benchmark.mjs
+@@ -10 +10 @@
+-const origin = 'http://127.0.0.1:4189'
++const origin = 'http://127.0.0.1:4193'
+@@ -36 +36 @@
+-let calls, items, lists, directory, failure, pullHold, sockets, archives, receipts, failedCommand, holdArchiveResponse, replayOperation, replayPayload, replayCount
++let calls, items, lists, directory, failure, pullHold, sockets, archives, receipts, failedCommand, holdArchiveResponse, replayOperation, replayPayload, replayCount, firstArchiveWaiting, firstArchiveGate
+@@ -95,0 +96,6 @@
++    if(firstArchiveGate){
++      firstArchiveWaiting=true
++      const wait=firstArchiveGate
++      firstArchiveGate=null
++      await wait
++    }
+@@ -156 +162 @@
+-await new Promise(resolve=>server.listen(4189,'127.0.0.1',resolve))
++await new Promise(resolve=>server.listen(4193,'127.0.0.1',resolve))
+@@ -170 +176 @@
+-  directory=process.env.AR93_DIST??'ar92-sc-dist';archives=[];receipts=new Map();failedCommand=null;holdArchiveResponse=false;replayOperation=null;replayPayload=null;replayCount=0;calls=[];items={};sockets=[];failure=null;pullHold=null;serial=0
++  directory=process.env.AR93_DIST??'ar92-sc-dist';archives=[];receipts=new Map();failedCommand=null;holdArchiveResponse=false;replayOperation=null;replayPayload=null;replayCount=0;firstArchiveWaiting=false;firstArchiveGate=null;calls=[];items={};sockets=[];failure=null;pullHold=null;serial=0
+@@ -296,0 +303,10 @@
++        let releaseArchive
++        firstArchiveGate=new Promise(resolve=>{releaseArchive=resolve})
++        const expireSession=()=>page.evaluate(()=>{
++          for(const key of Object.keys(localStorage)){
++            if(!key.includes('auth-token'))continue
++            const value=JSON.parse(localStorage.getItem(key))
++            if(value?.access_token)localStorage.setItem(key,JSON.stringify({...value,expires_at:1}))
++          }
++        })
++
+@@ -309 +325 @@
+-        await measure('transfer-history-'+count+(expireAtConsent?'-refresh':consentDelay?'-delayed':interrupted?'-replay':''),async()=>{
++        await measure('transfer-history-'+count+'-mid-transfer-refresh',async()=>{
+@@ -321 +337,7 @@
+-          await consent.click()
++          const before=marker()
++          try{
++            await consent.click()
++            await until(()=>firstArchiveWaiting)
++            assert.ok((await batchState()).some(batch=>!batch.imported&&batch.archives===count&&batch.items>0))
++            await expireSession()
++          }finally{releaseArchive()}
+@@ -333,0 +356,3 @@
++          assert.ok(calls.slice(before).some(call=>call.grant==='refresh_token'&&call.status===200))
++          assert.equal(archives.length,count)
++

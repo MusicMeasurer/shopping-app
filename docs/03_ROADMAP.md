@@ -494,3 +494,6 @@
 
 
 **07.12 · AR-9.2 принята автоматически:** [d00facf](https://github.com/MusicMeasurer/shopping-app/commit/d00facf9a507a4f9e22572d1d7c666d352b5876f), [результаты](archive/2026-W50/DEVELOPMENT.md#ar92-accepted-20261207). Unified admission/preparation, 36 сопоставимых трасс, healthy linked 7→3 Auth/2→1 Pull/12→7 HTTP, refresh 7→3 Auth/13→8 HTTP; CI success 3/3, guarded Hosted/isolated exact product по эквивалентности тестового SHA. Далее AR-9.3: general post-Pull handoff для new/transfer, targeted baseline E/F перед их правками; SDK/session/status/register/archive barriers не снимать без доказательства. Публикация/физическая приёмка отдельно.
+
+
+**AR-9.3 и AR-9.4 приняты автоматически** на `3ab3ae4`. [Реализация](archive/2026-W50/DEVELOPMENT.md#ar93-accepted-20261207) · [Измерения и итоговая приёмка](archive/2026-W50/TEST_RESULTS.md#ar94-final-20261207). Следующая граница — согласование выкладки на полигон и физическая приёмка. 066/worker отдельно.
