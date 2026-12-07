@@ -59,7 +59,7 @@ export interface ListOperationStatus {
 }
 
 type ResolveItemDeletion = (conflict: ItemDeletionConflict, keepItem: boolean) => Promise<void>
-export function App({ storage, accountId = null, cloudOffline = false, onQueued, refreshRevision = 0, headerActions, accountMenu, onCompleteCloudList, cloudBoundLists = {}, listOperations = [], completionNotice, completionError, accountCloudLists = [], onCreateCloudList, onChangeCloudList, cloudListBusy = false, cloudListError, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, onRetryAccountSync, listIntentActions, lateOperationActions, onPrimeListOrigin, onReviewDraftCreation }: { onReviewDraftCreation?: (operationId:string)=>Promise<void>; lateOperationActions?: LateOperationActions; listIntentActions?: ListIntentActions; onPrimeListOrigin?: (id:string)=>void; onRetryAccountSync?: () => void; storage: Storage; accountId?: string | null; cloudOffline?: boolean; onQueued?: () => void; refreshRevision?: number; headerActions?: ReactNode; accountMenu?: { open: boolean; setOpen: (open: boolean) => void; content: (profile: LocalProfile | undefined) => ReactNode; busy: boolean; name?: string; syncState?: ProfileSyncState; onSelectLocal: () => void; onOpenLinked: (profile: LocalProfile, previousProfileId?: string) => void; sessionAccount?: string | null; removeAuthorizedLocalCopy?: (profileId: string, accountId: string, discardPending: boolean) => Promise<void>; syncTransferredArchive?: (accountId: string, operationId: string) => Promise<void>; checkLocalProfile?: (account: string) => Promise<boolean>; hiddenAccountIds?: ReadonlySet<string> }; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[], candidateItems?:readonly Item[]) => void; cloudBoundLists?: Record<string, string>; listOperations?: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists?: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[] }) {
+export function App({ storage, accountId = null, cloudOffline = false, activationLocked = false, onQueued, refreshRevision = 0, headerActions, accountMenu, onCompleteCloudList, cloudBoundLists = {}, listOperations = [], completionNotice, completionError, accountCloudLists = [], onCreateCloudList, onChangeCloudList, cloudListBusy = false, cloudListError, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, onRetryAccountSync, listIntentActions, lateOperationActions, onPrimeListOrigin, onReviewDraftCreation }: { onReviewDraftCreation?: (operationId:string)=>Promise<void>; lateOperationActions?: LateOperationActions; listIntentActions?: ListIntentActions; onPrimeListOrigin?: (id:string)=>void; onRetryAccountSync?: () => void; storage: Storage; accountId?: string | null; cloudOffline?: boolean; activationLocked?: boolean; onQueued?: () => void; refreshRevision?: number; headerActions?: ReactNode; accountMenu?: { open: boolean; setOpen: (open: boolean) => void; content: (profile: LocalProfile | undefined) => ReactNode; busy: boolean; name?: string; syncState?: ProfileSyncState; onSelectLocal: () => void; onOpenLinked: (profile: LocalProfile, previousProfileId?: string) => void; sessionAccount?: string | null; removeAuthorizedLocalCopy?: (profileId: string, accountId: string, discardPending: boolean) => Promise<void>; syncTransferredArchive?: (accountId: string, operationId: string) => Promise<void>; checkLocalProfile?: (account: string) => Promise<boolean>; hiddenAccountIds?: ReadonlySet<string> }; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[], candidateItems?:readonly Item[]) => void; cloudBoundLists?: Record<string, string>; listOperations?: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists?: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[] }) {
   // Never mount a legacy guest workspace before resolving the durable cutover
   // marker. Otherwise a stale guest view could attempt writes after cutover.
   const [guestProfile, setGuestProfile] = useState<string | null | undefined>(undefined)
@@ -68,7 +68,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
   const [registry, setRegistry] = useState<LocalProfileRegistry | null>(null)
   const [localSyncRevision, setLocalSyncRevision] = useState(0)
   const [savedAccount, setSavedAccount] = useState<{
-    profileId: string; id: string; bindings: Record<string, string>; archive: CloudArchiveCompletion[] | null;
+    profileId: string; id: string; revision: number; bindings: Record<string, string>; archive: CloudArchiveCompletion[] | null;
     completions: Awaited<ReturnType<Storage['readLocalCompletionView']>>
     lists: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[]
   } | null>(null)
@@ -86,11 +86,12 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
       const bindings = Object.fromEntries(mappings.map(row => [row.localListId, row.remoteListId]))
       const lists = mappings.filter(row => row.metadata).sort((a, b) => a.metadata!.position - b.metadata!.position)
         .map(row => ({ id: row.localListId, name: row.metadata!.name, kind: row.metadata!.kind, symbol: row.metadata!.symbol }))
-      setSavedAccount({ profileId, id, bindings, lists, archive: completion.snapshots, completions: completion })
+      setSavedAccount({ profileId, id, revision:refreshRevision, bindings, lists, archive: completion.snapshots, completions: completion })
     }).catch(() => { if (!cancelled) setStartupError('Не удалось открыть локальный профиль аккаунта.') })
     return () => { cancelled = true }
-  }, [storage, localProfileId, localProfileAccount, localSyncRevision])
-  const localAccount = savedAccount?.profileId === localProfileId ? savedAccount : null
+  }, [storage, localProfileId, localProfileAccount, localSyncRevision, refreshRevision])
+  const localAccount = localProfileId && savedAccount?.profileId === localProfileId ? savedAccount : null
+  const localProjection = accountId !== null && localAccount?.revision !== refreshRevision ? null : localAccount
   const [queuedMerges, setQueuedMerges] = useState<{ account: string; rows: Awaited<ReturnType<Storage['readQueuedListMerges']>> }>()
   const mergeAccount = localAccount?.id ?? accountId
   const [syncRequest, setSyncRequest] = useState<{account: string; sequence: number}>()
@@ -199,7 +200,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     } catch { setProfileActionError('Не удалось переключить локальный профиль.') }
     finally { setProfileBusy(false) }
   }
-  const localChangesQueued = useCallback(() => { storage.listSyncLedger.changed(); setLocalSyncRevision(revision => revision + 1) }, [storage])
+  const localChangesQueued = useCallback(() => { storage.listSyncLedger.changed(); setLocalSyncRevision(revision => revision + 1); onQueued?.() }, [storage,onQueued])
   function closeProfileDeletion() {
     setProfileDeletion(null)
     setArchiveTarget('')
@@ -439,9 +440,10 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
     </WorkspaceDialog>}
     {(!registry?.profiles.find(row => row.id === guestProfile)?.cloudAccountId || accountId !== null || localAccount) && <ShoppingWorkspace key={accountId ?? guestProfile ?? 'legacy-guest'} storage={storage} accountId={accountId ?? localAccount?.id ?? null} cloudStatus={
       accountId !== null ? (cloudOffline ? 'paused' : 'connected') : localAccount ? 'signed-out' : undefined
-    } onReviewDraftCreation={localAccount?undefined:onReviewDraftCreation} lateOperationActions={localAccount?undefined:lateOperationActions} onPrimeListOrigin={localAccount?undefined:onPrimeListOrigin} listIntentActions={localAccount?undefined:listIntentActions} queuedMerges={queuedMerges?.account === mergeAccount ? queuedMerges?.rows : undefined} localCompletions={localAccount?.completions.operations} onCompleteCloudList={onCompleteCloudList} cloudBoundLists={localAccount?.bindings ?? cloudBoundLists} listOperations={listOperations} completionNotice={completionNotice} completionError={completionError} accountCloudLists={localAccount?.lists ?? accountCloudLists} onCreateCloudList={onCreateCloudList} onResolveItemDeletion={onResolveItemDeletion} onResolveItemName={onResolveItemName} onRetryListSync={localAccount ? undefined : onRetryListSync} onChangeCloudList={localAccount ? changeSavedAccountList : onChangeCloudList} cloudListBusy={cloudListBusy} cloudListError={cloudListError} guestProfileId={accountId === null ? (guestProfile ?? null) : null} onQueued={localAccount ? localChangesQueued : onQueued} refreshRevision={refreshRevision + localSyncRevision} headerActions={<>{headerActions}{profileMenu}</>} onOpenProfileMenu={() => setMenuOpen(true)} syncRequest={syncRequest?.account === mergeAccount ? syncRequest.sequence : undefined} onSyncCount={reportSyncCount} profileSyncState={accountMenu?.syncState} onRetryAccountSync={accountId === null ? undefined : onRetryAccountSync} cloudArchive={localAccount ? <PurchaseHistory snapshots={localAccount.archive} actions={snapshot => {
+    } activationLocked={activationLocked} onReviewDraftCreation={localAccount?undefined:onReviewDraftCreation} lateOperationActions={localAccount?undefined:lateOperationActions} onPrimeListOrigin={localAccount?undefined:onPrimeListOrigin} listIntentActions={localAccount?undefined:listIntentActions} queuedMerges={queuedMerges?.account === mergeAccount ? queuedMerges?.rows : undefined} localCompletions={localAccount?.completions.operations} onCompleteCloudList={onCompleteCloudList} cloudBoundLists={localProjection?.bindings ?? cloudBoundLists} listOperations={listOperations} completionNotice={completionNotice} completionError={completionError} accountCloudLists={localProjection?.lists ?? accountCloudLists} onCreateCloudList={onCreateCloudList} onResolveItemDeletion={onResolveItemDeletion} onResolveItemName={onResolveItemName} onRetryListSync={localAccount ? undefined : onRetryListSync} onChangeCloudList={localAccount ? changeSavedAccountList : onChangeCloudList} cloudListBusy={cloudListBusy} cloudListError={cloudListError} guestProfileId={accountId === null ? (guestProfile ?? null) : null} onQueued={localAccount ? localChangesQueued : onQueued} refreshRevision={refreshRevision + localSyncRevision} headerActions={<>{headerActions}{profileMenu}</>} onOpenProfileMenu={() => setMenuOpen(true)} syncRequest={syncRequest?.account === mergeAccount ? syncRequest.sequence : undefined} onSyncCount={reportSyncCount} profileSyncState={accountMenu?.syncState} onRetryAccountSync={accountId === null ? undefined : onRetryAccountSync} cloudArchive={localAccount ? <PurchaseHistory snapshots={localAccount.archive} actions={snapshot => {
       const request = snapshot.pending && localAccount.completions.unsent.find(row => row.operationId === snapshot.id)
-      return request ? <button type="button" onClick={() => {
+      return request ? <button type="button" disabled={activationLocked} onClick={() => {
+        if (activationLocked) return
         void storage.cancelUnsentAccountCompletion(request).then(localChangesQueued)
           .catch(() => setProfileActionError('Не удалось отменить операцию со списком.'))
       }}>Отменить операцию</button> : null
@@ -451,7 +453,7 @@ export function App({ storage, accountId = null, cloudOffline = false, onQueued,
   </>
 }
 
-function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, onQueued, refreshRevision, headerActions, onCompleteCloudList, cloudBoundLists, listOperations, completionNotice, completionError, accountCloudLists, onCreateCloudList, onChangeCloudList, cloudListBusy, cloudListError, onOpenProfileMenu, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, localCompletions, queuedMerges = [], syncRequest, onSyncCount, profileSyncState, onRetryAccountSync, listIntentActions, lateOperationActions, onPrimeListOrigin, onReviewDraftCreation }: { onReviewDraftCreation?: (operationId:string)=>Promise<void>; lateOperationActions?: LateOperationActions; listIntentActions?: ListIntentActions; onPrimeListOrigin?: (id:string)=>void; syncRequest?: number; onSyncCount: (account: string, count: number) => void; profileSyncState?: ProfileSyncState; onRetryAccountSync?: () => void; queuedMerges?: Awaited<ReturnType<Storage['readQueuedListMerges']>>; localCompletions?: Awaited<ReturnType<Storage['readLocalCompletionView']>>['operations']; storage: Storage; accountId: string | null; cloudStatus?: CloudStatus; guestProfileId: string | null; onQueued?: () => void; refreshRevision: number; headerActions?: ReactNode; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[], candidateItems?:readonly Item[]) => void; cloudBoundLists: Record<string, string>; listOperations: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; onOpenProfileMenu: () => void; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[] }) {
+function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked = false, guestProfileId, onQueued, refreshRevision, headerActions, onCompleteCloudList, cloudBoundLists, listOperations, completionNotice, completionError, accountCloudLists, onCreateCloudList, onChangeCloudList, cloudListBusy, cloudListError, onOpenProfileMenu, cloudArchive, cloudArchiveCount, onOpenCloudArchive, onResolveItemDeletion, onResolveItemName, onRetryListSync, localCompletions, queuedMerges = [], syncRequest, onSyncCount, profileSyncState, onRetryAccountSync, listIntentActions, lateOperationActions, onPrimeListOrigin, onReviewDraftCreation }: { onReviewDraftCreation?: (operationId:string)=>Promise<void>; lateOperationActions?: LateOperationActions; listIntentActions?: ListIntentActions; onPrimeListOrigin?: (id:string)=>void; syncRequest?: number; onSyncCount: (account: string, count: number) => void; profileSyncState?: ProfileSyncState; onRetryAccountSync?: () => void; queuedMerges?: Awaited<ReturnType<Storage['readQueuedListMerges']>>; localCompletions?: Awaited<ReturnType<Storage['readLocalCompletionView']>>['operations']; storage: Storage; accountId: string | null; cloudStatus?: CloudStatus; activationLocked?: boolean; guestProfileId: string | null; onQueued?: () => void; refreshRevision: number; headerActions?: ReactNode; onCompleteCloudList?: (listId: ListId, mode: CompletionMode, confirmedMarked?: boolean, confirmedItemIds?: readonly string[], candidateItems?:readonly Item[]) => void; cloudBoundLists: Record<string, string>; listOperations: ListOperationStatus[]; completionNotice?: ListActionMessage; completionError?: string; onCreateCloudList?: (name: string, kind: 'permanent' | 'oneoff', symbol: string) => Promise<ListId | undefined>; onChangeCloudList?: (id: string, action: 'rename' | 'kind' | 'reorder' | 'symbol', value: string) => Promise<boolean>; cloudListBusy?: boolean; cloudListError?: string; onOpenProfileMenu: () => void; cloudArchive?: ReactNode; cloudArchiveCount?: number; onOpenCloudArchive?: () => void; onResolveItemDeletion?: ResolveItemDeletion; onRetryListSync?: (id: string, kinds: readonly SyncWorkKind[], itemId?: string) => void; onResolveItemName?: (decision: ItemNameDecision) => Promise<void>; accountCloudLists: { id: string; name: string; kind: 'permanent' | 'oneoff'; symbol?: string }[] }) {
   const workspaceKey = 'shopping-workspace:' + (accountId ?? guestProfileId ?? 'guest')
   const cardSizeKey = workspaceKey + ':card-size'
   const [cardSize, setCardSize] = useState<'large' | 'standard'>(() => {
@@ -647,7 +649,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
 
   async function queueLocalCompletion(id: ListId, mode: CompletionMode, confirmedItemIds?: readonly string[], confirmedMarked?: boolean) {
     const row = visibleLists.find(list => list.id === id)
-    if (!accountId || !row || creatingList) return
+    if (activationLocked || !accountId || !row || creatingList) return
     setCreatingList(true)
     try {
       const request={accountId,localListId:id,remoteListId:cloudBoundLists[id]??id,name:row.name,
@@ -663,7 +665,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   }
 
   async function createNewList() {
-    if (creatingNewList.current || creatingList || cloudListBusy ||
+    if (activationLocked || creatingNewList.current || creatingList || cloudListBusy ||
         (accountId === null ? localLists === null : !draftsRead || (!localCopy && !onCreateCloudList))) return
     creatingNewList.current = true
     setCreatingList(true)
@@ -938,6 +940,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const storedEditor=semanticState?.editorDraft
   const recoveredEditor=storedEditor?.lost?storedEditor:undefined
   function updateEditor(fields:{name:string;quantity:string;unit:string}) {
+    if (activationLocked) return
     setEditingName(fields.name);setEditingQuantity(fields.quantity);setEditingUnit(fields.unit)
     const base=editorBase.current
     if(!base||!accountId||!semanticEnabled)return
@@ -970,7 +973,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     }catch(error){setEditorError((error as Error).message)}
   }
   async function resolveRecoveredEditor(draft:AccountEditorDraft,save:boolean){
-    if(!accountId||recoveringEditor)return
+    if(activationLocked||!accountId||recoveringEditor)return
     setRecoveringEditor(true);setEditorError('')
     try{
       if(save){
@@ -1027,7 +1030,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     const state = syncView.items.get(item.id)?.state
     const editable = (storage.scOrdinary || allowPendingEdit) && (state === 'waiting' || state === 'running' || storage.scOrdinary&&state==='error') &&
       syncView.work.some(row => row.itemIds?.includes(item.id) && row.itemChange?.editable)
-    return (state !== undefined && state !== 'success' && !editable) ||
+    return activationLocked || (state !== undefined && state !== 'success' && !editable) ||
       (accountId !== null && !!cloudBoundLists[item.listId] && !syncView.ready && !(storage.scOrdinary&&editable))
   }
   function openItemSync(itemId: string) { setSyncEntry({listId:active,itemId}) }
@@ -1071,9 +1074,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const canEditList = accountId === null || !!onChangeCloudList
   const operations = localCopy ? [] : listOperations
   const isDraft = (id: ListId) => drafts.some(draft => draft.id === id)
-  const canEditMetadata = (id: ListId) => isDraft(id) ? (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict && !row.sc?.importId) : canEditList
-  const canWriteItems = (id: ListId) => accountId === null || !!cloudBoundLists[id] || isDraft(id)
-  const listActionsBusy = changingList || cloudListBusy
+  const canEditMetadata = (id: ListId) => !activationLocked && (isDraft(id) ? (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) && drafts.some(row => row.id === id && row.neverDispatched === true && !row.nameConflict && !row.sc?.importId) : canEditList)
+  const canWriteItems = (id: ListId) => !activationLocked && (accountId === null || !!cloudBoundLists[id] || isDraft(id))
+  const listActionsBusy = activationLocked || changingList || cloudListBusy
   const listMutationBusy = shopping.loading || shopping.busy || listActionsBusy || creatingList
   function listLocked(id: ListId) {
     return drafts.some(row=>row.id===id&&!!row.sc?.importId)||mergedLists.has(id) || pendingCompletions.has(id) || operations.some(operation => operation.localListId === id && (operation.phase !== 'error' || !!operation.retry)) ||
@@ -1188,6 +1191,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       if(item) setSyncNavigationTarget({listId,itemId:item.id})
       return
     }
+    if (activationLocked) throw new Error('Проверяем актуальность списков.')
     if((actionId==='metadata-keep'||actionId==='metadata-apply')&&accountId&&work?.metadataConflict){
       const lifetime=semanticLifetime.current
       const current=(await storage.readLocalListChanges(accountId)).find(change=>change.operationId===rowId)
@@ -1300,7 +1304,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     await shopping.setPurchasedMany(target, purchased)
   }
   function canComplete(id: ListId) {
-    return !listLocked(id) && (accountId === null || isDraft(id) ||
+    return !activationLocked && !listLocked(id) && (accountId === null || isDraft(id) ||
       (!!cloudBoundLists[id] && (localCopy || !!onCompleteCloudList)))
   }
   function canDelete(id: ListId) {
@@ -1500,7 +1504,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
   const renameList = renaming && visibleLists.find(row => row.id === renaming)
   async function submitListEdit(event: FormEvent) {
     event.preventDefault()
-    if (!renameList || !renameName.trim() || listSaveInFlight.current || listLocked(renameList.id)) return
+    if (activationLocked || !renameList || !renameName.trim() || listSaveInFlight.current || listLocked(renameList.id)) return
     listSaveInFlight.current = true
     setSavingList(true)
     setListError(null)
@@ -1559,7 +1563,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
     setMenuTarget(menuTarget?.id === id && menuTarget.source === source ? null : { id, source })
   }
   const createListTile = <button type="button" className="create-list-tile" aria-label="Новый список"
-    disabled={creatingList || cloudListBusy || (accountId === null ? localLists === null : !draftsRead || (!localCopy && !onCreateCloudList))}
+    disabled={activationLocked || creatingList || cloudListBusy || (accountId === null ? localLists === null : !draftsRead || (!localCopy && !onCreateCloudList))}
     onClick={() => void createNewList()}>
     <span className="create-plus" aria-hidden="true">+</span><span className="list-name">Новый список</span>
   </button>
@@ -1638,7 +1642,8 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       </div>
       <div className="header-copy"><h1>Надо купить</h1><p>Версия {version}</p></div>
     </header>
-    {accountId && syncEntry && <SyncWorkspace rows={syncRows} readiness={syncReadiness} entry={syncEntry}
+    {activationLocked && <p role="status">Проверяем актуальность списков…</p>}
+    {accountId && syncEntry && <SyncWorkspace rows={activationLocked ? syncRows.map(row=>({...row,actions:row.actions?.map(action=>({...action,disabled:action.disabled||!action.id.startsWith('open-')}))})) : syncRows} readiness={syncReadiness} entry={syncEntry}
       accountRecovery={onRetryAccountSync && itemSyncOnline && (
         profileSyncState === 'checking' || profileSyncState === 'unavailable' ||
         !syncRows.some(row => row.actions?.some(action => action.label === 'Повторить синхронизацию'))
@@ -1770,7 +1775,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       <h2>{draftRename.equivalenceProtocol?'Сохранить оба списка':'Переименовать локальный список'}</h2>
       <form onSubmit={async event => {
         event.preventDefault()
-        if (creatingList) return
+        if (activationLocked || creatingList) return
         setCreatingList(true)
         try {
           if(draftRename.equivalenceProtocol){
@@ -1788,7 +1793,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       }}>
         <label>Новое имя<input value={draftName} onChange={event => setDraftName(event.target.value)} maxLength={120} required /></label>
         {listError && <p role="alert">{listError}</p>}
-        <button type="submit" disabled={creatingList || !draftName.trim()}>Сохранить</button>
+        <button type="submit" disabled={activationLocked || creatingList || !draftName.trim()}>Сохранить</button>
         <button type="button" disabled={creatingList} onClick={() => setDraftRename(undefined)}>Отмена</button>
       </form>
     </WorkspaceDialog>}
@@ -1882,9 +1887,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
         </div>}
 
       {activeListLocked && <p role="status">Обычные действия недоступны до завершения операции или её безопасной отмены. <button type="button" onClick={()=>setSyncEntry({listId:active})}>Открыть синхронизацию</button></p>}
-      {list && !canWriteItems(active) && <p role="status">Облачный список доступен для просмотра. Добавление товаров станет доступно после подтверждённой привязки к локальному хранилищу.</p>}
+      {list && !activationLocked && !canWriteItems(active) && <p role="status">Облачный список доступен для просмотра. Добавление товаров станет доступно после подтверждённой привязки к локальному хранилищу.</p>}
       {/* Purchase entry is not a native submitted form or a contact field. Keep native text prediction. */}
-      <div><div className="input-row"><textarea autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck inputMode="text" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={shopping.loading || shopping.busy || activeListLocked}/><button type="button" className="add" onClick={() => void submitPurchase()} disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
+      <div><div className="input-row"><textarea autoComplete="off" autoCorrect="on" autoCapitalize="sentences" spellCheck inputMode="text" aria-label="Что нужно купить? (можно несколько строк)" value={name} onChange={event => {setName(event.target.value);setItemNotice('');setItemInputError('');shopping.clearError()}} placeholder="Добавьте покупку" rows={2} disabled={activationLocked || shopping.loading || shopping.busy || activeListLocked}/><button type="button" className="add" onClick={() => void submitPurchase()} disabled={shopping.loading || shopping.busy || activeListLocked || !name.trim() || !canWriteItems(active)} aria-label="Добавить товар">+</button></div><div className="item-sort-row">{(rows.length > 1 || sort !== 'recent') && <label className="item-sort" title="Сортировка товаров">
             <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 6h9M4 12h7M4 18h5M17 5v14m-3-3 3 3 3-3"/>
             </svg>
@@ -1983,10 +1988,10 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, guestProfileId, on
       <p>Остались несохранённые изменения товара «{recoveredEditor.name}»{recoveredEditor.quantity&&
         ` · ${recoveredEditor.quantity} ${recoveredEditor.unit}`}.</p>
       {editorError && <p role="alert">{editorError}</p>}
-      <button type="button" disabled={recoveringEditor||!contextLists.some(row=>row.id===recoveredEditor.localListId)||
+      <button type="button" disabled={activationLocked||recoveringEditor||!contextLists.some(row=>row.id===recoveredEditor.localListId)||
         cloudBoundLists[recoveredEditor.localListId]!==recoveredEditor.listId}
         onClick={()=>void resolveRecoveredEditor(recoveredEditor,true)}>Сохранить как новую покупку</button>
-      <button type="button" disabled={recoveringEditor}
+      <button type="button" disabled={activationLocked||recoveringEditor}
         onClick={()=>void resolveRecoveredEditor(recoveredEditor,false)}>Отказаться от изменений</button>
     </WorkspaceDialog>}
     {semanticNotice && semanticNoticeKey && <SyncContextNotice key={semanticNoticeKey} notice={semanticNotice}

@@ -132,7 +132,9 @@ export function createDeferredWorkspaceClient(
     get(_target, property) {
       if (!sdk) {
         if (!permits()) throw new Error('Cloud workspace is not activated')
-        sdk = createCloudClient(config.url, config.publishableKey, 'workspace', { permits })!
+        sdk = createCloudClient(config.url, config.publishableKey, 'workspace', {
+          permits: () => permits() && (typeof navigator === 'undefined' || navigator.onLine !== false)
+        })!
         ready = sdk.auth.initialize()
         applyRefresh()
       }

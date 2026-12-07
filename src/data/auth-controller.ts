@@ -418,6 +418,16 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       return usable ? identity : undefined
     },
     setAutomatic,
+    // Restore UI intent without claiming a fresh server identity. Only the
+    // controller's matching saved view can be selected here.
+    activateSavedCopy(account: string) {
+      if (!active || automatic || signingOut || intentionallySignedOut || guard?.isPending() ||
+          (view.status !== 'account' && view.status !== 'offline-account') || view.accountId !== account) return false
+      generation++; intent++; proofEpoch++
+      preparationIdentity = undefined
+      emit({status:'offline-account',accountId:account})
+      return true
+    },
     status: () => view.status,
     // Invalidation-only guard for an already admitted archive operation.
     // This does not establish server identity or replace a fresh check.
