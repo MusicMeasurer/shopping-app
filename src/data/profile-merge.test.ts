@@ -130,3 +130,35 @@ it('SC-5 refuses a legacy pending profile transfer without reinterpreting its so
     expect(await storage.readProfileItems(source)).toEqual([item])
   }finally{await storage.close()}
 })
+
+
+for (const sc of [false,true]) it('AR-10.2 stages only an explicit independent source into the currently selected linked target, sc='+sc,async()=>{
+  const storage=createStorage('ar102-'+crypto.randomUUID(),sc)
+  const source=await storage.migrateLegacyGuestToProfile()
+  await storage.markGuestCutoverReady()
+  const item=createItem('groceries','Preserve source AR-10.2')
+  await storage.saveProfileItem(source,item)
+  const account=crypto.randomUUID(),other=crypto.randomUUID()
+  const target=(await storage.ensureVerifiedAccountProfile(account)).activeProfileId
+  const otherId=(await storage.ensureVerifiedAccountProfile(other)).activeProfileId
+  await expect(storage.switchLocalProfile(target,source)).rejects.toThrow('selection changed')
+  await storage.switchLocalProfile(source)
+  await storage.switchLocalProfile(target,source)
+  await storage.selectSavedCloudWorkspace(target,account)
+  const args=sc?{scConsent:true as const}:{collisionMode:'separate' as const}
+  const selection={profileId:target,mode:'cloud' as const,linkedSourceProfileId:source,isCurrent:()=>true}
+  await expect(storage.ensureVerifiedAccountProfile(account,{...args,sourceProfileId:source})).rejects.toThrow('consent required')
+  await expect(storage.ensureVerifiedAccountProfile(account,{...args,sourceProfileId:otherId,activationSelection:{...selection,linkedSourceProfileId:otherId}})).rejects.toThrow('consent required')
+  await expect(storage.ensureVerifiedAccountProfile(other,{...args,sourceProfileId:source,activationSelection:selection})).rejects.toThrow('selection changed')
+  await expect(storage.ensureVerifiedAccountProfile(account,{...args,sourceProfileId:source,activationSelection:{...selection,isCurrent:()=>false}})).rejects.toThrow('selection changed')
+  expect(await storage.readGuestImports(account)).toEqual([])
+  expect(await storage.readProfileItems(source)).toEqual([item])
+  await storage.ensureVerifiedAccountProfile(account,{...args,sourceProfileId:source,activationSelection:selection})
+  const [batch]=await storage.readGuestImports(account)
+  expect(batch).toMatchObject({key:source,accountId:account,removeSource:true,imported:false,items:[item]})
+  expect(await storage.readProfileItems(source)).toEqual([item])
+  await storage.ensureVerifiedAccountProfile(account,{...args,sourceProfileId:source,activationSelection:selection})
+  expect(await storage.readGuestImports(account)).toEqual([batch])
+  expect(await storage.readGuestImports(other)).toEqual([])
+  await storage.close()
+})

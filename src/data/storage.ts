@@ -1286,10 +1286,11 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       }
       await tx.done
     },
-    /** Consent is explicit and belongs to the active unbound source, never another account. */
+    /** Consent is explicit and belongs to the active unbound source or the
+     * independent source captured by an explicit linked activation, never another account. */
     async ensureVerifiedAccountProfile(verifiedAccountId: string, options: {
       login?: string; sourceProfileId?: string; collisionMode?: 'separate' | 'merge'; scConsent?: true
-      activationSelection?: { profileId: string; mode: WorkspaceMode | undefined; isCurrent: () => boolean }
+      activationSelection?: { profileId: string; mode: WorkspaceMode | undefined; isCurrent: () => boolean; linkedSourceProfileId?: string }
     } = {}): Promise<LocalProfileRegistry> {
       if (!verifiedAccountId.trim()) throw new Error('Verified account required')
       const db = await database
@@ -1305,13 +1306,17 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
           p.cloudAccountId ? p : { ...p, name: profileName(p, index) }) }
         const existing = current.registry.profiles.find(p => p.cloudAccountId === verifiedAccountId)
         const selection = options.activationSelection
+        const linkedConsent = !!selection?.linkedSourceProfileId &&
+          selection.mode === 'cloud' && existing?.id === selection.profileId &&
+          selection.linkedSourceProfileId === options.sourceProfileId
         if (selection && (!selection.isCurrent() || current.registry.activeProfileId !== selection.profileId ||
             current.registry.workspaceMode !== selection.mode ||
-            (selection.mode === 'cloud' && (options.sourceProfileId || existing?.id !== selection.profileId))))
+            (selection.mode === 'cloud' && (existing?.id !== selection.profileId || (!!options.sourceProfileId && !linkedConsent))) ||
+            (!!selection.linkedSourceProfileId && !linkedConsent)))
           throw new Error('Cloud activation selection changed')
         if (options.sourceProfileId) {
           const source = current.registry.profiles.find(p => p.id === options.sourceProfileId)
-          if (!source || source.cloudAccountId || current.registry.activeProfileId !== source.id || (scMode?!options.scConsent||!!options.collisionMode:!options.collisionMode||!!options.scConsent))
+          if (!source || source.cloudAccountId || (!linkedConsent && current.registry.activeProfileId !== source.id) || (scMode?!options.scConsent||!!options.collisionMode:!options.collisionMode||!!options.scConsent))
             throw new Error('Transfer source changed; consent required')
           const prior = await tx.objectStore('guestImports').get(source.id)
           if (prior && !prior.imported && prior.accountId !== verifiedAccountId) throw new Error('Profile transfer already assigned')
@@ -1526,7 +1531,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       }
     },
     /** Persist the active local profile. Does not authenticate or rebind cloud accounts. */
-    async switchLocalProfile(profileId: string): Promise<LocalProfileRegistry> {
+    async switchLocalProfile(profileId: string, expectedIndependentSourceId?: string): Promise<LocalProfileRegistry> {
       if (!profileId.trim()) throw new Error('Profile ID required')
       const db = await database
       const tx = db.transaction(['localProfileRegistry', 'profileCutover'], 'readwrite')
@@ -1537,6 +1542,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         if (!current) throw new Error('Local profiles not initialized')
         const cutover = await tx.objectStore('profileCutover').get('legacy-guest-v1')
         if (!cutover) throw new Error('Profile cutover is not active')
+        if (expectedIndependentSourceId && (current.registry.workspaceMode === 'cloud' ||
+          current.registry.activeProfileId !== expectedIndependentSourceId ||
+          !current.registry.profiles.some(p=>p.id===expectedIndependentSourceId&&!p.cloudAccountId)))
+          throw new Error('Local profile selection changed')
         const registry = switchProfile(current.registry, profileId, Date.now())
         await tx.objectStore('localProfileRegistry').put({ key: 'device', registry })
         await done

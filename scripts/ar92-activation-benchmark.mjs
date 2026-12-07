@@ -291,7 +291,9 @@ async function run(revision,iteration,consent=false){
     if(custom==='ar101'){
       // Reuse the AR-9.4 loopback server and 45ms transport. Check only
       // affected activations rather than rerunning the whole AR-9 matrix.
-      await fillLogin(email);await action('Войти').click();await action('Не синхронизировать').click()
+      await fillLogin(email);await action('Войти').click()
+      await page.getByRole('checkbox',{name:/Больше не спрашивать/}).check()
+      await action('Не синхронизировать').click()
       await done(account);await settle()
       const measured=[]
       const traffic=(name,result,http,auth,pull,refresh=0)=>{

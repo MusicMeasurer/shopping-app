@@ -251,6 +251,7 @@ test('reopens the signed-in account by its profile row with several empty local 
   })
   await row(email).click()
   await expect(menu).toHaveAttribute('data-profile-mode','offline')
+  await transfer.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
   await expect.poll(()=>profileCalls).toBeGreaterThan(0)
   await expect(menu.locator('[data-sync]')).toHaveAttribute('data-sync','unavailable')
   const beforeRetry=profileCalls
@@ -274,6 +275,7 @@ test('reopens the signed-in account by its profile row with several empty local 
   expect(calls.filter(call => call.path === '/auth/v1/logout')).toHaveLength(0)
   await page.getByRole('button', { name: 'Ещё', exact: true }).click()
   await row(email).click()
+  await transfer.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
   await expect(menu).toHaveAttribute('data-profile-mode', 'cloud')
   await expect(transfer).toHaveCount(0)
   await page.reload()
@@ -821,7 +823,7 @@ const syncSnapshot = {
     { id:syncBread,list_id:itemSyncList,name:'Хлеб',purchased:false,quantity:null,unit:null,version:1,created_at:syncCreated },
   ],
 }
-async function openItemSyncFixture(page: Page) {
+async function openItemSyncFixture(page: Page, rememberDecline = true) {
   const calls = await mockCloud(page)
   await page.route(`**${fixturePath}/rest/v1/rpc/snapshot_e4_account_changes**`, route => route.fulfill({ json:syncSnapshot }))
   await page.goto('/shopping-app/')
@@ -830,6 +832,7 @@ async function openItemSyncFixture(page: Page) {
   await page.getByLabel('Email', {exact:true}).fill(email)
   await page.getByLabel('Пароль', {exact:true}).fill(password)
   await page.getByRole('button', {name:'Войти',exact:true}).click()
+  if (rememberDecline) await page.getByRole('checkbox',{name:/Больше не спрашивать/}).check()
   await page.getByRole('button', {name:'Не синхронизировать',exact:true}).click()
   await expect(profile).toHaveAttribute('data-profile-mode','cloud')
   await page.getByRole('button', {name:'Проверка товаров',exact:true}).click()
@@ -1372,6 +1375,7 @@ test('AR-2 cold local restart with a saved session makes no cloud requests until
   expect(calls.slice(before)).toEqual([])
   await profile.click()
   await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+  await page.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
   await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
   expect(calls.slice(before).some(call => call.path === '/auth/v1/user')).toBe(true)
 })
@@ -1936,4 +1940,40 @@ test('AR-10.1 cold local activation cancels on local choice and does not revive 
     expect(calls.slice(before).filter(c=>c.path==='/auth/v1/logout'||c.path==='/auth/v1/token')).toEqual([])
     await expect(page.getByRole('dialog',{name:'Вход в аккаунт'})).toHaveCount(0)
   }finally{release()}
+})
+
+
+test('AR-10.2 linked refusal, remembered preference and reset without password or hidden transfer',async({page})=>{
+  const calls=await openItemSyncFixture(page,false)
+  const profile=page.locator('.profile-menu-trigger'),sync=profile.locator('[data-sync]')
+  const consent=page.getByRole('dialog',{name:'Синхронизация локального профиля'})
+  const remember=consent.getByRole('checkbox',{name:/Больше не спрашивать/})
+  const local=async()=>{await profile.click();await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click();await expect(profile).toHaveAttribute('data-profile-mode','local')}
+  const linked=async()=>{await profile.click();await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()}
+  const settled=async()=>{await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT});await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})}
+  await settled();await local()
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Независимый чай AR-10.2')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Независимый чай AR-10.2',exact:true})).toBeVisible()
+  const before=calls.length
+  await linked()
+  await expect(consent).toContainText('Мои покупки')
+  await consent.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
+  await settled();await local()
+  await expect(page.getByRole('checkbox',{name:'Независимый чай AR-10.2',exact:true})).toBeVisible()
+  await linked();await remember.check()
+  await consent.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
+  await settled();await local()
+  await linked();await settled();await expect(consent).toHaveCount(0)
+  await local();await profile.click()
+  await page.getByRole('checkbox',{name:'Не спрашивать о синхронизации этого профиля'}).uncheck()
+  await page.getByRole('button',{name:'Закрыть окно аккаунта'}).click()
+  await linked();await expect(consent).toBeVisible()
+  await fixtureOnline(page,false)
+  await expect(consent).toHaveCount(0)
+  await fixtureOnline(page,true);await settled()
+  await expect(consent).toHaveCount(0)
+  await page.reload();await settled();await expect(consent).toHaveCount(0)
+  await local();await expect(page.getByRole('checkbox',{name:'Независимый чай AR-10.2',exact:true})).toBeVisible()
+  expect(calls.slice(before).filter(c=>/import_e4_profile_merge|import_sc_archive|\/auth\/v1\/token|\/auth\/v1\/logout/.test(c.path))).toEqual([])
 })

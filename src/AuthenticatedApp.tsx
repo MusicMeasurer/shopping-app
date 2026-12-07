@@ -130,6 +130,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const [verifiedEmail, setVerifiedEmail] = useState('')
   const localReturnProfile = useRef<string | undefined>(undefined)
   const offerTransfer = useRef(false)
+  type LinkedTransfer = {account:string; sourceId:string; targetId:string; action:number}
+  const linkedTransfer = useRef<LinkedTransfer | undefined>(undefined)
   function selectLocalBrowsing(value: boolean) {
     localBrowsingRef.current = value
     if (value) {
@@ -137,6 +139,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       activeAccount.current = null
       expectedAccount.current = null
       deletionActivation.current = undefined
+      linkedTransfer.current = undefined
       setInitialRead(null)
       setReadyAccount(null)
       setReadyOfflineAccount(null)
@@ -311,7 +314,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const [profileAttempt, setProfileAttempt] = useState(0)
   const retryProfilePreparation = useRef<string | null>(null)
   const [transferError, setTransferError] = useState('')
-  const [transferPrompt, setTransferPrompt] = useState<{ phase: 'consent' | 'collision'; name: string; existing: boolean; collisions: string[] } | null>(null)
+  const [transferPrompt, setTransferPrompt] = useState<{ phase: 'consent' | 'collision'; name: string; existing: boolean; collisions: string[]; linked?: boolean } | null>(null)
   const [rememberDecline, setRememberDecline] = useState(false)
   type TransferAnswer = 'skip' | 'skip-saved' | 'separate' | 'merge' | 'yes'
   const declineTransferButton = useRef<HTMLButtonElement>(null)
@@ -321,6 +324,21 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     transferAnswer.current = null
     setTransferPrompt(null)
   }
+  // No uncommitted linked consent survives connectivity or context loss.
+  // The persisted outbox, if already committed, is owned by normal recovery.
+  useEffect(() => {
+    const cancel = () => {
+      if (!linkedTransfer.current) return
+      linkedTransfer.current = undefined
+      transferAnswer.current?.('skip')
+      transferAnswer.current = null
+      setTransferPrompt(current => current?.linked ? null : current)
+    }
+    const visibility = () => { if (document.visibilityState !== 'visible') cancel() }
+    window.addEventListener('offline', cancel)
+    document.addEventListener('visibilitychange',visibility)
+    return () => { window.removeEventListener('offline',cancel); document.removeEventListener('visibilitychange',visibility) }
+  }, [])
   // A durable selected binding is sufficient for LOCAL display only.
   // Keep this read independent of Auth status transitions for the same UUID.
   const [localBindingError,setLocalBindingError] = useState('')
@@ -363,10 +381,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     markAuthStage('profile_open_start')
     const preparationGeneration = scopeGeneration.current
     const preparationIntent = archiveActionGeneration.current
+    const linked = linkedTransfer.current
     const activation = initialRead
     const preparationCurrent = () => !cancelled && permitsCloud() && !localBrowsingRef.current &&
       expectedAccount.current === currentAccount && scopeGeneration.current === preparationGeneration &&
       archiveActionGeneration.current === preparationIntent
+    const linkedCurrent = () => !!linked && linkedTransfer.current === linked &&
+      linked.account === currentAccount && linked.action === preparationIntent && navigator.onLine && preparationCurrent()
     const inherited = controller?.takePreparationIdentity(currentAccount)
     const preparationActive = preparationCurrent
     preparedRecoveryProof.current = undefined
@@ -415,31 +436,36 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       }
       const registry = await storage.readLocalProfiles()
       if (!registry) throw new SessionInterrupted()
-      const source = registry.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
+      const linkedSource = linkedCurrent() && registry.workspaceMode === 'cloud' &&
+        registry.activeProfileId === linked!.targetId &&
+        registry.profiles.some(p=>p.id===linked!.targetId&&p.cloudAccountId===currentAccount)
+        ? registry.profiles.find(p=>p.id===linked!.sourceId&&!p.cloudAccountId) : undefined
+      const source = linkedSource ?? registry.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
       const pending = await storage.readGuestImports(currentAccount)
       let collisionMode: 'separate' | 'merge' | undefined
       let scConsent=false
-      if (source && offerTransfer.current && !source.skipTransferPrompt && !pending.some(batch => !batch.archiveOnly)) {
+      if (source && (linkedSource ? linkedCurrent() : offerTransfer.current) && !source.skipTransferPrompt && !pending.some(batch => !batch.archiveOnly)) {
         const prompt = { name: profileName(source, registry!.profiles.indexOf(source)),
           existing: registry!.profiles.some(p => p.cloudAccountId === currentAccount), collisions: [] as string[] }
         const ask = (phase: 'consent' | 'collision', collisions: string[] = []) => new Promise<TransferAnswer>(resolve => {
-          if (cancelled) { resolve('skip'); return }
+          if (cancelled || (linkedSource && !linkedCurrent())) { resolve('skip'); return }
           transferAnswer.current = resolve
           setRememberDecline(false)
-          setTransferPrompt({ ...prompt, phase, collisions })
+          setTransferPrompt({ ...prompt, phase, collisions, linked:!!linkedSource })
         })
         const answer = await ask('consent')
         if (!preparationActive()) return
-        if (answer === 'skip-saved') await storage.setProfileTransferPromptSkipped(source.id, true)
-        if(answer==='yes'&&storage.scOrdinary)scConsent=true
-        else if (answer === 'yes') {
+        const validAnswer = !linkedSource || linkedCurrent()
+        if (validAnswer && answer === 'skip-saved') await storage.setProfileTransferPromptSkipped(source.id, true)
+        if(validAnswer&&answer==='yes'&&storage.scOrdinary)scConsent=true
+        else if (validAnswer && answer === 'yes') {
           await ensureAdmission()
           const [local, remote] = await Promise.all([storage.readProfileLists(source.id), fetchCloudListMetadata(client, currentAccount)])
           if (!preparationActive()) return
           const collisions = local.filter(list => remote.some(row => row.name.trim().toLowerCase() === list.name.trim().toLowerCase())).map(list => list.name)
           const choice = collisions.length ? await ask('collision', collisions) : 'separate'
           if (!preparationActive()) return
-          if (choice === 'separate' || choice === 'merge') collisionMode = choice
+          if ((!linkedSource || linkedCurrent()) && (choice === 'separate' || choice === 'merge')) collisionMode = choice
         }
       }
       if (!preparationActive()) return
@@ -447,10 +473,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       // proof. Renew only the invalidated proof, not the completed steps.
       const bindingProof = await ensureAdmission()
       if (!preparationActive()) return
+      const consent = source && (!linkedSource || linkedCurrent()) && (scConsent || collisionMode)
+      const linkedConsent = !!linkedSource && !!consent
       await storage.ensureVerifiedAccountProfile(currentAccount, { login: bindingProof.user.email,
         activationSelection: {profileId: registry.activeProfileId, mode: registry.workspaceMode,
-          isCurrent: () => preparationCurrent() && bindingProof.current()},
-        ...(source && scConsent ? {sourceProfileId:source.id,scConsent:true as const}:source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
+          ...(linkedConsent ? {linkedSourceProfileId:linkedSource!.id} : {}),
+          isCurrent: () => preparationCurrent() && bindingProof.current() && (!linkedConsent || linkedCurrent())},
+        ...(consent && source ? (scConsent ? {sourceProfileId:source.id,scConsent:true as const} : {sourceProfileId:source.id,collisionMode}) : {}) })
+      if (linkedTransfer.current === linked) linkedTransfer.current = undefined
       if (!preparationActive()) return
       setVerifiedEmail(bindingProof.user.email ?? '')
       if (registeredAt !== undefined) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud(), registeredAt)
@@ -575,6 +605,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       }
     })().catch(async (cause: unknown) => {
       markAuthStage('profile_open_failed', cause)
+      if (linkedTransfer.current === linked) linkedTransfer.current = undefined
       if (!cancelled && deletionApi && permitsCloud())
         await checkDeletionStatus(currentAccount, () => !cancelled && permitsCloud(), false)
       if (!cancelled) {
@@ -584,6 +615,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     })
     return () => {
       cancelled = true
+      if (linked && linkedTransfer.current === linked) linkedTransfer.current = undefined
       transferAnswer.current?.('skip')
       transferAnswer.current = null
       setTransferPrompt(null)
@@ -777,6 +809,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }, nextView => {
       setView(nextView)
       if (nextView.status === 'guest') {
+        linkedTransfer.current = undefined
         setInitialRead(null)
         setReadyOfflineAccount(null)
         setReadyAccount(null)
@@ -1355,7 +1388,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     selectLocalBrowsing(true)
     setAccountDialogOpen(false)
   }
-  async function openLinkedWorkspace(profile: LocalProfile, previousProfileId?: string) {
+  async function openLinkedWorkspace(profile: LocalProfile, previousProfileId?: string, independentSourceId?: string) {
     const account = profile.cloudAccountId
     if (!account || !controller || busy) return
     enterLocalWorkspace()
@@ -1379,10 +1412,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       localReturnProfile.current = previousProfileId
       setInitialRead(navigator.onLine ? {account,until:started+3000} : null)
       if (!controller.activateSavedCopy(account)) throw new SessionInterrupted()
+      if (independentSourceId && independentSourceId === previousProfileId && navigator.onLine)
+        linkedTransfer.current = {account,sourceId:independentSourceId,targetId:profile.id,action}
       selectLocalBrowsing(false)
     } catch {
       if (!actionCurrent()) return
       setInitialRead(null)
+      linkedTransfer.current = undefined
       expectedAccount.current = null
       await storage.selectLocalWorkspace().catch(()=>{})
       if (!actionCurrent()) return
@@ -2491,8 +2527,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   }
   if (removingLocalCopy) return <main><p role="status">Выходим из аккаунта и удаляем локальную копию…</p></main>
   if (deletion.booting) return <main><p role="status">Проверяем сохранённые профили…</p></main>
-  if (workspaceAccount && (transferPrompt || (!localWorkspaceReady && (readyAccount !== workspaceAccount || profileError)))) return <main>
-    {transferPrompt && <WorkspaceDialog label={transferPrompt.phase === 'consent' ? 'Синхронизация локального профиля' : 'Совпадают названия списков'} className="e4-create profile-transfer-dialog"
+  const transferDialog = transferPrompt && <WorkspaceDialog label={transferPrompt.phase === 'consent' ? 'Синхронизация локального профиля' : 'Совпадают названия списков'} className="e4-create profile-transfer-dialog"
       initialFocusRef={declineTransferButton} onDismiss={() => answerTransfer('skip')}>
       {transferPrompt.phase === 'consent' ? <>
         <h2>Синхронизировать профиль «{transferPrompt.name}» с аккаунтом?</h2>
@@ -2513,7 +2548,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         <p>При объединении сохранятся все товары, включая одноимённые. Тип существующего облачного списка не изменится.</p>
         <button type="button" onClick={() => answerTransfer('skip')}>Отменить перенос</button>
       </>}
-    </WorkspaceDialog>}
+    </WorkspaceDialog>
+  if (workspaceAccount && ((!transferPrompt?.linked && transferPrompt) || (!localWorkspaceReady && (readyAccount !== workspaceAccount || profileError)))) return <main>
+    {transferDialog}
     {profileError || localBindingError ? <p role="alert">{profileError || localBindingError}</p> : <p role="status">Подготавливаем локальный профиль аккаунта…</p>}
     {(profileError || localBindingError) && <>
       <button type="button" onClick={() => setProfileAttempt(value => value + 1)}>Повторить открытие</button>
@@ -2799,6 +2836,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         </>}
         </>,
       } : undefined} />
+    {transferDialog}
     {currentAccount && transferError && <p role="status">{transferError}</p>}
     {currentAccount && !displayPaused && syncOnline && syncFailed && !dismissedSyncError && <section className="sync-error" aria-label="Ошибка синхронизации">
       <p role="alert">{ownRecovery === 'error' ? 'Не удалось проверить подключение к аккаунту. Повторите синхронизацию.'
