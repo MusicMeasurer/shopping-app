@@ -449,3 +449,6 @@ SC бюджет не расширен; при здоровом cold/linked со�
 
 
 - 5150f70 exact CI 47929016414: 2/3 jobs; account-email job 147012072513, step7 failure, 38/39, та же временная Auth ошибка, lifecycle pageshow wake не привёл к cloud за 15s. Step9 SC skipped. c500314 test-only diagnostic/explicit retry, [CI 47929875883](https://github.com/MusicMeasurer/shopping-app/actions/runs/47929875883) запущен, результат ещё не подтверждён.
+
+
+- c500314 CI 47929875883: unit/build, E4, account-email step7 39/39 success; SC step9 failure на ar101-deleted-active-list iteration1, locator.click 5000ms после cloud/synced, 7 HTTP; не засчитывать частичный SC. 7debeac exact CI 47930676539 unit/build success, browser/SC в проверке; exact Hosted 47930676580 SC job 147017931231, 1/1 success без skips, fixture 52a6bf71-6f76-4429-8041-7fe1350bac04; guarded HTTP, exact replay, feed, immutable archive, A/B isolation. V2 skipped by design.
