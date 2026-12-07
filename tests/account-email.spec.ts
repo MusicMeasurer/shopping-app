@@ -1975,5 +1975,22 @@ test('AR-10.2 linked refusal, remembered preference and reset without password o
   await expect(consent).toHaveCount(0)
   await page.reload();await settled();await expect(consent).toHaveCount(0)
   await local();await expect(page.getByRole('checkbox',{name:'Независимый чай AR-10.2',exact:true})).toBeVisible()
+  // An unsuccessful Auth check must not turn a declined/unshown offer into
+  // a background prompt when the existing recovery runner later succeeds.
+  let authAvailable=false,attempted=false
+  await page.route(`**${fixturePath}/auth/v1/user**`,async route=>{
+    if(!authAvailable){attempted=true;return route.abort('failed')}
+    await route.fallback()
+  })
+  await linked()
+  await expect.poll(()=>attempted).toBe(true)
+  await expect(sync).toHaveAttribute('data-sync','unavailable',{timeout:AUTH_TIMEOUT})
+  await expect(consent).toHaveCount(0)
+  authAvailable=true
+  await settled()
+  await expect(consent).toHaveCount(0)
+  await local();await linked();await expect(consent).toBeVisible()
+  await consent.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
+  await settled()
   expect(calls.slice(before).filter(c=>/import_e4_profile_merge|import_sc_archive|\/auth\/v1\/token|\/auth\/v1\/logout/.test(c.path))).toEqual([])
 })

@@ -130,8 +130,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const [verifiedEmail, setVerifiedEmail] = useState('')
   const localReturnProfile = useRef<string | undefined>(undefined)
   const offerTransfer = useRef(false)
-  type LinkedTransfer = {account:string; sourceId:string; targetId:string; action:number}
+  type LinkedTransfer = {account:string; sourceId:string; targetId:string; action:number; until:number; offered:boolean}
   const linkedTransfer = useRef<LinkedTransfer | undefined>(undefined)
+  function cancelUnshownLinked(candidate: LinkedTransfer | undefined) {
+    if (candidate && !candidate.offered && linkedTransfer.current === candidate)
+      linkedTransfer.current = undefined
+  }
   function selectLocalBrowsing(value: boolean) {
     localBrowsingRef.current = value
     if (value) {
@@ -387,7 +391,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       expectedAccount.current === currentAccount && scopeGeneration.current === preparationGeneration &&
       archiveActionGeneration.current === preparationIntent
     const linkedCurrent = () => !!linked && linkedTransfer.current === linked &&
-      linked.account === currentAccount && linked.action === preparationIntent && navigator.onLine && preparationCurrent()
+      linked.account === currentAccount && linked.action === preparationIntent &&
+      (linked.offered || performance.now() < linked.until) && navigator.onLine && preparationCurrent()
     const inherited = controller?.takePreparationIdentity(currentAccount)
     const preparationActive = preparationCurrent
     preparedRecoveryProof.current = undefined
@@ -449,6 +454,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           existing: registry!.profiles.some(p => p.cloudAccountId === currentAccount), collisions: [] as string[] }
         const ask = (phase: 'consent' | 'collision', collisions: string[] = []) => new Promise<TransferAnswer>(resolve => {
           if (cancelled || (linkedSource && !linkedCurrent())) { resolve('skip'); return }
+          if (linkedSource && linked) linked.offered = true
           transferAnswer.current = resolve
           setRememberDecline(false)
           setTransferPrompt({ ...prompt, phase, collisions, linked:!!linkedSource })
@@ -796,12 +802,20 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const next = createAuthController({
       getSession: async (current = () => true) => {
         const expected = expectedAccount.current
-        if (!localBrowsingRef.current && expected && await checkActivation(expected, current))
-          return { data: { session: null }, error: null }
-        if (!current()) throw new SessionInterrupted()
-        const result = await readCloudSession(client.auth, current)
-        if (!current()) throw new SessionInterrupted()
-        return { data: { session: result.data.session as SessionCandidate | null }, error: result.error }
+        const candidate = linkedTransfer.current
+        try {
+          if (!localBrowsingRef.current && expected && await checkActivation(expected, current))
+            return { data: { session: null }, error: null }
+          if (!current()) throw new SessionInterrupted()
+          const result = await readCloudSession(client.auth, current)
+          if (!current()) throw new SessionInterrupted()
+          if (result.error) cancelUnshownLinked(candidate)
+          return { data: { session: result.data.session as SessionCandidate | null }, error: result.error }
+        } catch (cause) {
+          if (!(cause instanceof SessionInterrupted) && (current() || cause instanceof SessionTimeout))
+            cancelUnshownLinked(candidate)
+          throw cause
+        }
       },
       onAuthStateChange: callback => client.auth.onAuthStateChange((event, session) => callback(event, session as SessionCandidate | null)),
       signInWithPassword: credentials => client.auth.signInWithPassword(credentials),
@@ -844,9 +858,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (!allowed()) throw new SessionInterrupted()
       if (id && !localBrowsingRef.current && id === expectedAccount.current && await checkActivation(id, allowed)) return null
       if (!allowed()) throw new SessionInterrupted()
-      const confirmed = await verifySessionUser(client, session, allowed)
-      if (!allowed()) throw new SessionInterrupted()
-      return confirmed
+      const candidate = linkedTransfer.current
+      try {
+        const confirmed = await verifySessionUser(client, session, allowed)
+        if (!allowed()) throw new SessionInterrupted()
+        return confirmed
+      } catch (cause) {
+        if (!(cause instanceof SessionInterrupted) && (allowed() || cause instanceof SessionTimeout))
+          cancelUnshownLinked(candidate)
+        throw cause
+      }
     }, async session => {
       if (guard.isPending()) return null
       const id = session.user?.id?.toLowerCase()
@@ -1413,7 +1434,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       setInitialRead(navigator.onLine ? {account,until:started+3000} : null)
       if (!controller.activateSavedCopy(account)) throw new SessionInterrupted()
       if (independentSourceId && independentSourceId === previousProfileId && navigator.onLine)
-        linkedTransfer.current = {account,sourceId:independentSourceId,targetId:profile.id,action}
+        linkedTransfer.current = {account,sourceId:independentSourceId,targetId:profile.id,action,
+          until:started+sessionTimeoutMs,offered:false}
       selectLocalBrowsing(false)
     } catch {
       if (!actionCurrent()) return
