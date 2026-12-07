@@ -2223,6 +2223,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             retryProfilePreparation.current = null
             setProfileAttempt(value => value + 1)
           }
+          // Auth has finished; profile preparation now owns readiness.
+          // Do not leave a completed check masking a preparation failure.
+          setRecoveryState(previous => previous?.account === account && previous.status === 'checking'
+            ? undefined : previous)
           finish('deferred', { reason: 'profile-not-ready' })
           return 'paused'
         }
