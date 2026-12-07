@@ -680,7 +680,7 @@ test('recovers archive identity failure through common retry and resume without 
     const requestedPhase = phase
     archiveReads.push(requestedPhase)
     await route.fulfill({ json: requestedPhase === 0 ? [] : [{
-      id: completionIds[requestedPhase - 1], source_list_id: '46000000-0000-4000-8000-000000000310',
+      id: completionIds[requestedPhase - 1], owner_id: accountId, source_list_id: '46000000-0000-4000-8000-000000000310',
       source_list_name: 'Проверка восстановления архива', completed_at: '2026-11-27T03:00:00Z',
     }] })
   })
@@ -1597,7 +1597,7 @@ test('AR-5 explicitly transfers a single archive from local mode with a retained
     const body=route.request().postDataJSON()
     sent.push(body)
     const source=body.p_snapshot.archives[0]
-    completion={id:archiveId,source_list_id:source.sourceListId,source_list_name:source.name,
+    completion={id:archiveId,owner_id:accountId,source_list_id:source.sourceListId,source_list_name:source.name,
       completed_at:new Date(source.completedAt).toISOString(),operation_id:body.p_operation}
     archiveItems=source.items.map((row:{name:string;quantity?:number;unit?:string},ordinal:number)=>({
       completion_id:archiveId,ordinal,name:row.name,quantity:row.quantity??null,unit:row.unit??null}))

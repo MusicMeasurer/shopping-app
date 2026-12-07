@@ -1911,7 +1911,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     if (!client || !currentAccount || activeAccount.current !== currentAccount) return
     const accountId = currentAccount
     const generation = scopeGeneration.current
-    const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation
+    const action = archiveActionGeneration.current
+    const stillActive = () => activeAccount.current === accountId && scopeGeneration.current === generation &&
+      archiveActionGeneration.current === action && permitsCloud() && !localBrowsingRef.current
     const running = archiveWorkers.current.get(accountId)
     if (running) {
       if (refresh || running.generation !== generation) archiveRefreshRequested.current.set(accountId, generation)
@@ -1924,14 +1926,28 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const task = (async () => {
     try {
       // Verify the active identity; never show snapshots from an old account.
-      if (await (verify ?? (() => verifiedAccountId(client)))() !== currentAccount) throw new Error('Аккаунт не подтверждён')
+      if (await (verify ?? (() => verifiedAccountId(client, stillActive)))() !== accountId) throw new Error('Аккаунт не подтверждён')
       if (!stillActive()) return
-      const snapshots = await fetchCloudArchive(client)
-      if (!stillActive()) return
-      if (await verifiedAccountId(client) !== currentAccount) throw new Error('Аккаунт изменился')
-      if (!stillActive()) return
-      const cached = await storage.cacheAccountArchive(currentAccount, snapshots)
-      if (cached && stillActive()) {
+      // Local session equality is only a guard, not server identity proof.
+      const authCurrent = controller?.captureSessionScope(accountId) ?? (() => false)
+      const live = () => stillActive() && authCurrent()
+      const initial = await readCloudSession(client.auth, live)
+      const session = initial.data.session
+      if (!live() || initial.error || !session || accountIdFromSessionCandidate(session) !== accountId ||
+          session.expires_at === undefined) throw new SessionInterrupted()
+      const candidate: SessionCandidate = {user:{id:accountId},access_token:session.access_token,expires_at:session.expires_at}
+      const current = () => live() && accountIdFromSessionCandidate(candidate) === accountId
+      const snapshots = await fetchCloudArchive(client, true, {ownerId:accountId,accessToken:candidate.access_token,isCurrent:current})
+      if (!current()) return
+      // A JWT may still authorize Data API reads after server-side logout.
+      // Keep independent Auth confirmation of the exact request token.
+      if ((await verifySessionUser(client, candidate, current))?.id !== accountId) throw new Error('Аккаунт изменился')
+      const latest = await readCloudSession(client.auth, current)
+      if (!current() || latest.error || accountIdFromSessionCandidate(latest.data.session) !== accountId ||
+          latest.data.session?.access_token !== candidate.access_token || latest.data.session?.expires_at !== candidate.expires_at)
+        throw new SessionInterrupted()
+      const cached = await storage.cacheAccountArchive(accountId, snapshots, current)
+      if (cached && current()) {
         archiveOutcome = 'ok'
         setLoadedArchive({ accountId: currentAccount, snapshots: cached })
       }

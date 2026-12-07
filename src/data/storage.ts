@@ -2098,13 +2098,24 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       })
     },
     // Guest items remain in the original store until explicit migration.
-    async cacheAccountArchive(accountId: string, snapshots: CloudArchiveCompletion[]): Promise<CloudArchiveCompletion[] | null> {
-      const tx = (await database).transaction(['localProfileRegistry', 'accountArchiveCache'], 'readwrite')
+    async cacheAccountArchive(accountId: string, snapshots: CloudArchiveCompletion[], isCurrent?: () => boolean): Promise<CloudArchiveCompletion[] | null> {
+      const db = await database
+      if (isCurrent && !isCurrent()) return null
+      const tx = db.transaction(['localProfileRegistry', 'accountArchiveCache', 'accountDeletions'], 'readwrite')
+      const done = tx.done
+      void done.catch(() => {})
+      const checkCurrent = () => { if (isCurrent && !isCurrent()) throw new Error('Аккаунт изменился') }
+      try {
       const registry = (await tx.objectStore('localProfileRegistry').get('device'))?.registry
+      checkCurrent()
+      const deleted = await tx.objectStore('accountDeletions').get(accountId)
+      checkCurrent()
       let saved: CloudArchiveCompletion[] | null = null
-      if (registry?.profiles.some(profile => profile.cloudAccountId === accountId)) {
+      if (!deleted && registry?.profiles.some(profile => profile.cloudAccountId === accountId &&
+          (!isCurrent || (registry.workspaceMode === 'cloud' && registry.activeProfileId === profile.id)))) {
         const store = tx.objectStore('accountArchiveCache')
         const existing = await store.get(accountId)
+        checkCurrent()
         const incoming = new Set(snapshots.map(row => row.id))
         const awaitingRefresh = existing?.awaitingRefresh?.filter(id => !incoming.has(id)) ?? []
         const verified=new Set(existing?.verifiedReceiptIds??[])
@@ -2113,9 +2124,15 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         saved = [...snapshots.map(row=>verified.has(row.id)&&oldById.has(row.id)?mergeVerifiedArchive(oldById.get(row.id)!,row):row),
           ...(existing?.snapshots.filter(row => retained.has(row.id)&&!incoming.has(row.id)) ?? [])]
         await store.put({ accountId, awaitingRefresh, snapshots: saved,verifiedReceiptIds:[...verified] })
+        checkCurrent()
       }
-      await tx.done
+      await done
       return saved
+      } catch (error) {
+        try { tx.abort() } catch { /* closed */ }
+        await done.catch(() => {})
+        throw error
+      }
     },
     async readAccountArchive(accountId: string): Promise<CloudArchiveCompletion[] | null> {
       return (await (await database).get('accountArchiveCache', accountId))?.snapshots ?? null

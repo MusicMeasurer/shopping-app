@@ -859,3 +859,19 @@ describe('AR-8.1 one-shot startup proof', () => {
     }
   })
 })
+
+it('AR-8.3 archive scope cannot revive after A to B to A or token refresh', async () => {
+  const fake=fakeClient(session)
+  const controller=createAuthController(fake.client,()=>{})
+  await controller.initialize()
+  const current=controller.captureSessionScope(id)
+  expect(current()).toBe(true)
+  fake.notify('SIGNED_IN',{user:{id:secondId},access_token:'other'})
+  fake.notify('SIGNED_IN',session)
+  expect(current()).toBe(false)
+  const next=controller.captureSessionScope(id)
+  expect(next()).toBe(true)
+  fake.notify('TOKEN_REFRESHED',{...session,access_token:'new'})
+  expect(next()).toBe(false)
+  controller.dispose()
+})

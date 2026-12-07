@@ -5,10 +5,11 @@ import type { ListIntentReceipt } from './list-intent-origin'
 
 function fakeClient(completions: unknown[] | null, items: unknown[] | null, errorAt?: 'completions' | 'items') {
   function builder(data: unknown[] | null, error: Error | null) {
-    const query = { select: vi.fn(), in: vi.fn(), eq:vi.fn(), order: vi.fn(), range: vi.fn().mockResolvedValue({ data, error }) }
+    const query = { select: vi.fn(), in: vi.fn(), eq:vi.fn(), setHeader:vi.fn(), order: vi.fn(), range: vi.fn().mockResolvedValue({ data, error }) }
     query.select.mockReturnValue(query)
     query.in.mockReturnValue(query)
     query.eq.mockReturnValue(query)
+    query.setHeader.mockReturnValue(query)
     query.order.mockReturnValue(query)
     return query
   }
@@ -70,4 +71,42 @@ it('reads only receipt-referenced archive IDs and rejects missing or changed imm
   }
   const foreign=fakeClient([{...completion,owner_id:uid()}],[row])
   await expect(fetchReceiptArchives(foreign.client,receipt,ownerId,()=>true)).rejects.toThrow()
+})
+
+describe('AR-8.3 scoped full archive', () => {
+  const ownerId = 'account-a'
+  const scope = (isCurrent = () => true) => ({ownerId,accessToken:'fixed-token',isCurrent})
+  const row = {id:'archive-a',owner_id:ownerId,source_list_id:'list-a',source_list_name:'A',completed_at:'2026-12-07T00:00:00Z'}
+  it('pins every completion page and item batch to the exact token and owner', async () => {
+    const rows = Array.from({length:500},(_,i)=>({...row,id:'archive-'+i}))
+    const f = fakeClient([],[])
+    f.first.range.mockResolvedValueOnce({data:rows,error:null}).mockResolvedValueOnce({data:[row],error:null})
+    const snapshots = await fetchCloudArchive(f.client,true,scope())
+    expect(snapshots).toHaveLength(501)
+    expect(f.first.eq).toHaveBeenCalledTimes(2)
+    expect(f.first.eq).toHaveBeenCalledWith('owner_id',ownerId)
+    expect(f.first.setHeader).toHaveBeenCalledTimes(2)
+    expect(f.second.setHeader).toHaveBeenCalledTimes(6)
+    for (const call of [...f.first.setHeader.mock.calls,...f.second.setHeader.mock.calls])
+      expect(call).toEqual(['Authorization','Bearer fixed-token'])
+  })
+  it('rejects foreign completion and foreign item before returning any snapshots',async()=>{
+    const f = fakeClient([{...row,owner_id:'account-b'}],[])
+    await expect(fetchCloudArchive(f.client,true,scope())).rejects.toThrow('Владелец')
+    expect(f.second.range).not.toHaveBeenCalled()
+    const g = fakeClient([row],[{completion_id:'archive-b',ordinal:0,name:'B',quantity:null,unit:null}])
+    await expect(fetchCloudArchive(g.client,true,scope())).rejects.toThrow('Позиция')
+  })
+  it('rejects a late empty response or a scope change during pagination',async()=>{
+    for (const firstPage of [[],Array.from({length:500},(_,i)=>({...row,id:'archive-'+i}))]) {
+      let live = true
+      const f = fakeClient([],[])
+      f.first.range.mockImplementationOnce(async()=>{
+        if (!firstPage.length) live=false
+        return {data:firstPage,error:null}
+      }).mockImplementationOnce(async()=>{live=false;return {data:[],error:null}})
+      await expect(fetchCloudArchive(f.client,true,scope(()=>live))).rejects.toThrow('Аккаунт изменился')
+      expect(f.second.range).not.toHaveBeenCalled()
+    }
+  })
 })

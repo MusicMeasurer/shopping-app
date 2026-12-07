@@ -387,6 +387,13 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     },
     setAutomatic,
     status: () => view.status,
+    // Invalidation-only guard for an already admitted archive operation.
+    // This does not establish server identity or replace a fresh check.
+    captureSessionScope(account: string) {
+      const startedGeneration = generation, startedIntent = intent
+      return () => active && automatic && !signingOut && !intentionallySignedOut && !guard?.isPending() &&
+        generation === startedGeneration && intent === startedIntent && view.status === 'account' && view.accountId === account
+    },
     confirmSession,
     recheckSession,
     async signIn(email: string, password: string, isCurrent: () => boolean = () => true) {

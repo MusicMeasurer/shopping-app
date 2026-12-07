@@ -915,3 +915,21 @@ it('AR-8.1 restored-profile proof cannot activate a changed local selection or c
     expect((await storage.readLocalProfiles())?.activeProfileId).toBe(source)
   } finally {await storage.close()}
 })
+
+it('AR-8.3 scoped archive cache rejects stale selection and aborts a late write', async () => {
+  const storage=createStorage('archive-scope-'+crypto.randomUUID())
+  await storage.migrateLegacyGuestToProfile()
+  await storage.markGuestCutoverReady()
+  await storage.ensureVerifiedAccountProfile('account-a')
+  const old=[{id:'old',sourceListId:'l',sourceListName:'Old',completedAt:new Date(0).toISOString(),items:[]}]
+  const incoming=[{...old[0],id:'new'}]
+  await storage.cacheAccountArchive('account-a',old)
+  let calls=0
+  await expect(storage.cacheAccountArchive('account-a',incoming,()=>++calls<5)).rejects.toThrow('Аккаунт изменился')
+  expect(await storage.readAccountArchive('account-a')).toEqual(old)
+  await storage.ensureVerifiedAccountProfile('account-b')
+  expect(await storage.cacheAccountArchive('account-a',incoming,()=>true)).toBeNull()
+  expect(await storage.readAccountArchive('account-a')).toEqual(old)
+  expect(await storage.readAccountArchive('account-b')).toBeNull()
+  await storage.close()
+})

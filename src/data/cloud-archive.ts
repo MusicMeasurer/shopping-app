@@ -13,18 +13,36 @@ export interface CloudArchiveCompletion {
 
 /**
  * Read-only archive adapter for E4. The database enforces owner-scoped RLS.
- * Never accept an arbitrary ownerId: the authenticated session is the identity.
+ * An optional scoped read pins every request to the caller's verified session.
+ * The owner filter is defense in depth; server RLS remains authoritative.
  */
-export async function fetchCloudArchive(client: SupabaseClient, paginate = true): Promise<CloudArchiveCompletion[]> {
-  const readCompletions = () => client
-    .from('e4_archive_completions')
-    .select('id,source_list_id,source_list_name,completed_at,operation_id')
-    .order('completed_at', { ascending: false })
+export interface ArchiveReadScope {
+  ownerId: string
+  accessToken: string
+  isCurrent: () => boolean
+}
+export async function fetchCloudArchive(client: SupabaseClient, paginate = true, scope?: ArchiveReadScope): Promise<CloudArchiveCompletion[]> {
+  const active = () => { if (scope && !scope.isCurrent()) throw new Error('Аккаунт изменился') }
+  const checkOwners = (rows: {owner_id?: unknown}[] | null) => {
+    if (scope && (!Array.isArray(rows) || rows.some(row => row.owner_id !== scope.ownerId)))
+      throw new Error('Владелец архива не подтверждён')
+  }
+  const readCompletions = () => {
+    active()
+    const query = client.from('e4_archive_completions')
+      .select('id,owner_id,source_list_id,source_list_name,completed_at,operation_id')
+    if (scope) query.eq('owner_id', scope.ownerId).setHeader('Authorization', 'Bearer ' + scope.accessToken)
+    return query.order('completed_at', { ascending: false })
+  }
   let { data: completions, error: completionError } = await (paginate ? readCompletions().order('id').range(0, 499) : readCompletions())
+  active()
+  if (!completionError) checkOwners(completions)
   if (paginate && !completionError && completions?.length === 500) {
     for (let from = 500; ; from += 500) {
       const page = await readCompletions().order('id').range(from, from + 499)
+      active()
       if (page.error) { completionError = page.error; break }
+      checkOwners(page.data)
       completions.push(...(page.data ?? []))
       if ((page.data?.length ?? 0) < 500) break
     }
@@ -32,21 +50,32 @@ export async function fetchCloudArchive(client: SupabaseClient, paginate = true)
   if (completionError) throw new Error('Не удалось загрузить облачный архив', { cause: completionError })
   if (!completions?.length) return []
   const ids = completions.map(row => row.id as string)
-  const readItems = (batch: string[]) => client.from('e4_archive_items')
-    .select('completion_id,ordinal,name,quantity,unit').in('completion_id', batch).order('ordinal', { ascending: true })
+  const readItems = (batch: string[]) => {
+    active()
+    const query = client.from('e4_archive_items')
+      .select('completion_id,ordinal,name,quantity,unit').in('completion_id', batch)
+    if (scope) query.setHeader('Authorization', 'Bearer ' + scope.accessToken)
+    return query.order('ordinal', { ascending: true })
+  }
   let { data: items, error: itemError } = paginate ? { data: [] as { completion_id: string; ordinal: number; name: string; quantity: number | null; unit: string | null }[], error: null as unknown } : await readItems(ids)
   if (paginate) {
     for (let offset = 0; offset < ids.length; offset += 100) {
       for (let from = 0; ; from += 500) {
         const page = await readItems(ids.slice(offset, offset + 100)).order('completion_id').range(from, from + 499)
+        active()
         if (page.error) { itemError = page.error; break }
+        if (scope && (!Array.isArray(page.data) || page.data.some(row => !ids.slice(offset, offset + 100).includes(row.completion_id))))
+          throw new Error('Позиция не принадлежит запрошенному архиву')
         items!.push(...(page.data ?? []))
         if ((page.data?.length ?? 0) < 500) break
       }
       if (itemError) break
     }
   }
+  active()
   if (itemError) throw new Error('Не удалось загрузить позиции облачного архива', { cause: itemError })
+  if (scope && (!Array.isArray(items) || items.some(row => !ids.includes(row.completion_id))))
+    throw new Error('Позиция не принадлежит запрошенному архиву')
   const byCompletion = new Map<string, CloudArchiveCompletion['items']>()
   for (const item of items ?? []) {
     const id = item.completion_id as string
