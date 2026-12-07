@@ -17,6 +17,7 @@ import { isAuthApiError, isAuthRetryableFetchError, type SupabaseClient } from '
 import { WorkspaceDialog } from './WorkspaceDialog'
 import { AccountDeletionDialog } from './AccountDeletionDialog'
 import { useAccountDeletion } from './hooks/useAccountDeletion'
+import { deletionCheckDelay } from './data/account-deletion'
 import { AccountEmailDialog, type AccountEmailMode } from './AccountEmailDialog'
 import { beginWorkspaceCloudAction, createAccountEmailClient, setWorkspaceCloudActive } from './data/cloud-client'
 import { LocalProfileLimitError, profileName, type LocalProfile } from './data/local-profiles'
@@ -315,11 +316,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const identity = await client.auth.getUser()
       if (cancelled) return
       if (identity.error || identity.data.user?.id.toLowerCase() !== currentAccount) throw new Error('Account verification changed')
+      let registeredAt: number | undefined
       if (deletionApi) {
         try {
           const device = await storage.readInstallationIdentity()
           if (cancelled) return
           await deletionApi.register(currentAccount, device)
+          registeredAt = Date.now()
         } catch {
           if (cancelled) return
           throw new Error('Could not register installation')
@@ -359,6 +362,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (cancelled) return
       await storage.ensureVerifiedAccountProfile(currentAccount, { login: identity.data.user.email,
         ...(source && scConsent ? {sourceProfileId:source.id,scConsent:true as const}:source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
+      if (registeredAt !== undefined) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud(), registeredAt)
+      if (cancelled) return
       try {
         markAuthStage('merge_sync_start')
         if(storage.scOrdinary){
@@ -421,8 +426,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setReadyAccount(currentAccount)
       localReturnProfile.current = undefined
       }
-    })().catch((cause: unknown) => {
+    })().catch(async (cause: unknown) => {
       markAuthStage('profile_open_failed', cause)
+      if (!cancelled && deletionApi && permitsCloud())
+        await checkDeletionStatus(currentAccount, () => !cancelled && permitsCloud(), false)
       if (!cancelled) {
         if (!(cause instanceof LocalProfileLimitError)) retryProfilePreparation.current = currentAccount
         setProfileError(cause instanceof LocalProfileLimitError ? cause.message : 'Не удалось безопасно открыть локальный профиль аккаунта. Покупки сохранены; повторите открытие.')
@@ -1255,6 +1262,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     let submittingCredentials = false
     const release = beginCloudAction()
     try {
+      deletionActivation.current = undefined
       if (target && await checkActivation(target)) {
         setDeletionNotice(true)
         return
@@ -1890,6 +1898,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           : await controller.recheckSession(account, valid, value => { proof = value })
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!confirmed) {
+          if (account && deletionApi && valid() && controller.status() !== 'guest' && navigator.onLine &&
+              document.visibilityState === 'visible')
+            await checkDeletionStatus(account, () => valid() && !localBrowsingRef.current, false)
+          if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
           if (!navigator.onLine || document.visibilityState !== 'visible') {
             setRecoveryState(undefined)
             finish('deferred', { reason: navigator.onLine ? 'hidden' : 'offline' })
@@ -1941,8 +1953,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const pulled = canSync() && needPull ? await requestCloudRefresh.current?.(false) : undefined
         // A guarded feed confirms status without a second HTTP call. If
         // transport or rights are uncertain, fall back to installation proof.
-        if (canSync() && deletionApi && ((needPull && pulled !== 'done') || sent === 'error' || sent === 'retry'))
-          await checkDeletionStatus(account, canSync, false)
+        if (canSync() && deletionApi) {
+          const uncertain = (needPull && pulled !== 'done') || sent === 'error' || sent === 'retry'
+          // A legacy path with no validated account feed cannot indefinitely
+          // postpone the 24h status check simply by returning a local success.
+          const due = !uncertain && full &&
+            deletionCheckDelay(await storage.readAccountDeletionConfirmation(account), Date.now()) === 0
+          if (canSync() && (uncertain || due)) await checkDeletionStatus(account, canSync, false)
+        }
         if (canSync() && full) {
           // A cached offline archive is not the first cloud read of this
           // generation; preserve the readiness read without a second owner.

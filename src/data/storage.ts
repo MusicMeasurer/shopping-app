@@ -1278,7 +1278,8 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
       const [saved, marker] = await Promise.all([registries.get('device'),tx.objectStore('accountDeletions').get(accountId)])
       if (saved && !marker && isCurrent() && saved.registry.profiles.some(row => row.cloudAccountId === accountId)) {
         await registries.put({ key:'device', registry:{ ...saved.registry, profiles:saved.registry.profiles.map(row =>
-          row.cloudAccountId === accountId ? {...row,deletionConfirmedAt:Math.max(row.deletionConfirmedAt ?? 0, at)} : row) } })
+          row.cloudAccountId === accountId ? {...row,deletionConfirmedAt:
+            Math.max((row.deletionConfirmedAt ?? 0) <= Date.now() ? row.deletionConfirmedAt ?? 0 : 0, at)} : row) } })
       }
       await tx.done
     },

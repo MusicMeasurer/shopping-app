@@ -16,7 +16,7 @@ const session = { access_token: token({ alg: 'HS256', typ: 'JWT' }) + '.' +
     token({ sub: accountId, exp: Math.floor(Date.now() / 1000) + 3600 }) + '.test',
   refresh_token: 'test-refresh', expires_in: 3600, token_type: 'bearer', user }
 
-async function mockCloud(page: Page, duplicate = false, deletion = { removed: false }) {
+async function mockCloud(page: Page, duplicate = false, deletion = { removed: false }, identity = { user, session }) {
   const calls: { method: string; path: string; body: Record<string, unknown> }[] = []
   // Route fake Auth calls to a local endpoint before the browser does DNS.
   // WebKit can resolve a cross-origin hostname before Playwright intercepts it.
@@ -49,10 +49,10 @@ async function mockCloud(page: Page, duplicate = false, deletion = { removed: fa
       } else if (body.password === 'simulate-network-error') {
         await route.abort('failed')
       } else {
-        await respond(session)
+        await respond(identity.session)
       }
     } else if (path === '/auth/v1/user') {
-      await respond(user)
+      await respond(identity.user)
     } else if (path === '/auth/v1/recover' || path === '/auth/v1/resend' || path === '/auth/v1/logout') {
       await respond({})
     } else if (path === '/rest/v1/rpc/account_deletion_installation_status') {
@@ -1342,4 +1342,134 @@ test('AR-3 repeated lifecycle wakes join a held recovery pull without a redundan
     await page.clock.runFor(400)
     expect(pulls).toBe(1)
   } finally { release() }
+})
+
+test('AR-4 activation probes only its UUID and successful guarded sync does not repeat status', async ({page}) => {
+  const calls = await openItemSyncFixture(page)
+  const profile = page.locator('.profile-menu-trigger')
+  const sync = profile.locator('[data-sync]')
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  const inactive = '66000000-0000-4000-8000-000000000101'
+  // Add a second linked profile to this disposable browser fixture only.
+  await page.evaluate(account => new Promise<void>((resolve,reject) => {
+    const opening = indexedDB.open('shopping-app')
+    opening.onerror = () => reject(opening.error)
+    opening.onsuccess = () => {
+      const db = opening.result
+      const tx = db.transaction('localProfileRegistry','readwrite')
+      const store = tx.objectStore('localProfileRegistry')
+      const get = store.get('device')
+      get.onsuccess = () => {
+        const saved = get.result
+        saved.registry.profiles.push({id:crypto.randomUUID(),cloudAccountId:account,
+          login:'inactive@example.test',createdAt:Date.now()})
+        store.put(saved)
+      }
+      tx.oncomplete = () => { db.close(); resolve() }
+      tx.onerror = () => { db.close(); reject(tx.error) }
+    }
+  }),inactive)
+  const statuses = () => calls.filter(c => c.path.endsWith('/account_deletion_installation_status'))
+  const before = statuses().length
+  await page.reload()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  expect(statuses().slice(before).map(c=>c.body.p_account)).toEqual([accountId])
+  const prior = statuses().length
+  let pulls = 0
+  await page.route(`**${fixturePath}/rest/v1/rpc/pull_e4_account_changes**`, async route => {
+    pulls++
+    await route.fallback()
+  })
+  await fixtureOnline(page,false)
+  await fixtureOnline(page,true)
+  await expect.poll(()=>pulls,{timeout:REMOTE_UPDATE_TIMEOUT}).toBeGreaterThan(0)
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:REMOTE_UPDATE_TIMEOUT})
+  expect(statuses()).toHaveLength(prior)
+  await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await page.clock.install()
+  const localBefore = statuses().length
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.clock.runFor(65_000)
+  expect(statuses()).toHaveLength(localBefore)
+})
+
+test('AR-4 same-email new UUID blocks unknown old status and purges only a confirmed deleted copy', async ({page}) => {
+  const identity = {user,session}
+  const calls = await mockCloud(page,false,{removed:false},identity)
+  await page.goto('/shopping-app/')
+  const profile = page.locator('.profile-menu-trigger')
+  await profile.click()
+  await page.getByLabel('Email',{exact:true}).fill(email)
+  await page.getByLabel('Пароль',{exact:true}).fill(password)
+  await page.getByRole('button',{name:'Войти',exact:true}).click()
+  await page.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud')
+  await profile.click()
+  await page.getByRole('button',{name:'Выйти',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','linked')
+  await createNamedList(page,'Старый локальный список AR-4')
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Не переносить старый UUID')
+  await page.getByRole('button',{name:'Добавить товар'}).click()
+  await expect(page.getByRole('checkbox',{name:'Не переносить старый UUID'})).toBeVisible()
+  await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  const newAccount = '66000000-0000-4000-8000-000000000102'
+  identity.user = {...user,id:newAccount}
+  identity.session = {...session,user:identity.user,refresh_token:'new-refresh',
+    access_token:token({alg:'HS256',typ:'JWT'})+'.'+token({sub:newAccount,exp:Math.floor(Date.now()/1000)+3600})+'.test'}
+  let oldStatus: 'unconfirmed' | 'deleted' = 'unconfirmed'
+  const queries: string[] = []
+  await page.route(`**${fixturePath}/rest/v1/rpc/account_deletion_installation_status`, route => {
+    const account = route.request().postDataJSON().p_account as string
+    queries.push(account)
+    return route.fulfill({json:account===accountId?oldStatus:'unconfirmed'})
+  })
+  const localState = () => page.evaluate(old => new Promise<{linked:string[];oldWork:number}>((resolve,reject) => {
+    const opening=indexedDB.open('shopping-app')
+    opening.onerror=()=>reject(opening.error)
+    opening.onsuccess=()=>{
+      const db=opening.result
+      const tx=db.transaction(['localProfileRegistry','accountOperations','accountDraftLists','accountItems'])
+      const registry=tx.objectStore('localProfileRegistry').get('device')
+      const ops=tx.objectStore('accountOperations').index('byAccount').count(old)
+      const drafts=tx.objectStore('accountDraftLists').index('byAccount').count(old)
+      const items=tx.objectStore('accountItems').index('byAccount').count(old)
+      tx.oncomplete=()=>{
+        const linked=registry.result.registry.profiles.flatMap((p:{cloudAccountId:string|null})=>p.cloudAccountId?[p.cloudAccountId]:[])
+        const oldWork=ops.result+drafts.result+items.result
+        db.close();resolve({linked,oldWork})
+      }
+      tx.onerror=()=>{db.close();reject(tx.error)}
+    }
+  }),accountId)
+  const previous = await localState()
+  expect(previous.linked).toContain(accountId)
+  expect(previous.oldWork).toBeGreaterThan(0)
+  await profile.click()
+  const panel=page.getByRole('dialog',{name:'Вход в аккаунт'})
+  await panel.getByLabel('Email',{exact:true}).fill(email)
+  await panel.getByLabel('Пароль',{exact:true}).fill('invalid-password')
+  await panel.getByRole('button',{name:'Войти',exact:true}).click()
+  await expect(panel.getByRole('alert')).toHaveText('Неверный email или пароль.')
+  expect(queries).toEqual([])
+  await panel.getByLabel('Пароль',{exact:true}).fill(password)
+  await panel.getByRole('button',{name:'Войти',exact:true}).click()
+  await expect(panel.getByRole('alert')).toContainText('Не удалось подтвердить удаление прежнего аккаунта')
+  expect(queries).toEqual([accountId])
+  expect(await localState()).toEqual(previous)
+  oldStatus='deleted'
+  await panel.getByLabel('Пароль',{exact:true}).fill(password)
+  await panel.getByRole('button',{name:'Войти',exact:true}).click()
+  const decline=page.getByRole('button',{name:'Не синхронизировать',exact:true})
+  const cloud=page.getByRole('button',{name:/Открыть аккаунт/})
+  await expect(decline.or(cloud)).toBeVisible({timeout:AUTH_TIMEOUT})
+  if(await decline.isVisible())await decline.click()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
+  await expect.poll(localState).toEqual({linked:[newAccount],oldWork:0})
+  expect(queries.filter(id=>id===accountId)).toHaveLength(2)
+  expect(calls.some(c=>c.path.endsWith('/acknowledge_account_deletion_installation'))).toBe(false)
 })

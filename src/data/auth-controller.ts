@@ -66,10 +66,14 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
   }
   function invalidateSession(isCurrent: () => boolean = () => true) {
     const account = view.status === 'account' || view.status === 'offline-account' ? view.accountId : null
+    const startedAt = generation
+    const invalidatedView = view
+    const valid = () => active && generation === startedAt && view === invalidatedView &&
+      !signingOut && !intentionallySignedOut && !guard?.isPending()
     onInvalidSession?.()
-    const finish = () => { if (isCurrent()) emit(transitionAuthView(view, { type: 'SESSION_INVALIDATED' })) }
+    const finish = () => { if (valid()) emit(transitionAuthView(view, { type: 'SESSION_INVALIDATED' })) }
     if (account && options.beforeInvalidation)
-      return options.beforeInvalidation(account, isCurrent).catch(() => {}).then(finish)
+      return options.beforeInvalidation(account, () => isCurrent() && valid()).catch(() => {}).then(finish)
     finish()
   }
   async function restoreLocal(session: SessionCandidate, stillCurrent: () => boolean, unavailable: boolean) {

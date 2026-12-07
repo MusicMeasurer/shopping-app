@@ -659,3 +659,21 @@ it('hands off a verified admission only while the same auth and caller scope are
     controller.dispose()
   } finally { vi.useRealTimers() }
 })
+
+it('does not reopen an invalidated session while its independent deletion proof is pending', async () => {
+  const fake = fakeClient(session)
+  let release!: () => void
+  const proof = vi.fn((_account: string, _current: () => boolean) => new Promise<void>(resolve => { release = resolve }))
+  const views: AuthView[] = []
+  const controller = createAuthController(fake.client, v => views.push(v), undefined,
+    async () => id, undefined, undefined, { beforeInvalidation: proof })
+  await controller.initialize()
+  fake.notify('SIGNED_OUT', null)
+  expect(proof).toHaveBeenCalledWith(id, expect.any(Function))
+  controller.setAutomatic(false)
+  expect(proof.mock.calls[0][1]()).toBe(false)
+  release()
+  await Promise.resolve()
+  expect(views.at(-1)).toEqual({status:'account',accountId:id})
+  controller.dispose()
+})

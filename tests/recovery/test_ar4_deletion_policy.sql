@@ -69,6 +69,22 @@ begin
    or public.reserve_account_deletion_reminder(old_mail,lease)
  then raise exception 'Reminder delivery still possible'; end if;
  perform public.retry_rejected_account_deletion_reminder(old_mail,lease);
+ -- Cleanup is still restartable: an injected list failure cannot lift the
+ -- separately persisted revocation, then a later worker removes only A.
+ create function pg_temp.ar4_stop_cleanup() returns trigger language plpgsql as $stop$
+ begin
+   if old.id='66000000-0000-4000-8000-000000000021' then raise exception 'Injected AR-4 failure'; end if;
+   return old;
+ end;
+ $stop$;
+ create trigger ar4_stop_cleanup before delete on public.shopping_lists
+   for each row execute function pg_temp.ar4_stop_cleanup();
+ perform public.process_account_deletions();
+ if (select completed_at from shoppingapp_deletion.tombstones where account_id=a) is not null
+   or public.account_deletion_installation_status(a,device,proof)<>'deleted'
+ then raise exception 'Failed cleanup lost its protective tombstone'; end if;
+ drop trigger ar4_stop_cleanup on public.shopping_lists;
+ update shoppingapp_deletion.tombstones set retry_at=now() where account_id=a;
  perform public.process_account_deletions();
  if exists(select from shoppingapp_deletion.reminders where account_id=a)
    or exists(select from shoppingapp_deletion.mail where kind='reminder')

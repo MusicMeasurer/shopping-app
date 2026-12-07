@@ -100,9 +100,9 @@ begin
   delete from shoppingapp_deletion.mail where expires_at<=now() or kind='reminder';
   update shoppingapp_deletion.tombstones set email_key=null
     where email_key is not null and completed_at + interval '24 hours' <= now();
-  -- An older snapshot may still contain deprecated records. Never reactivate.
+  -- An older snapshot may still contain deprecated reminder records.
+  -- No per-device acknowledgment tracking or periodic 90-day processing.
   delete from shoppingapp_deletion.reminders;
-  update shoppingapp_deletion.devices set acknowledged_at=null where acknowledged_at is not null;
 end;
 $$;
 
@@ -140,6 +140,8 @@ delete from shoppingapp_deletion.mail where kind='reminder';
 delete from shoppingapp_deletion.reminders;
 update shoppingapp_deletion.devices set acknowledged_at=null where acknowledged_at is not null;
 update shoppingapp_deletion.challenges set remind=false where remind;
+-- Compatibility field only: new tombstones no longer get a 90-day lifecycle.
+alter table shoppingapp_deletion.tombstones alter column review_at set default now();
 
 -- Preserve 044's exact public access model and 042's service-only workers.
 revoke execute on function public.acknowledge_account_deletion(uuid,uuid,uuid),

@@ -49,10 +49,10 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
     return task
   }, [storage])
 
-  const markConfirmed = useCallback(async (account: string, isCurrent = alwaysPermitted) => {
+  const markConfirmed = useCallback(async (account: string, isCurrent = alwaysPermitted, at = Date.now()) => {
     if (!api || !isCurrent()) return
     failedChecks.current.delete(account)
-    await storage.recordAccountDeletionConfirmation(account, Date.now(), isCurrent).catch(() => {})
+    await storage.recordAccountDeletionConfirmation(account, at, isCurrent).catch(() => {})
   }, [api, storage])
 
   // Only an explicitly named UUID may be queried. A failed result is never a
@@ -102,6 +102,14 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
       if (active) setBooting(false)
     })
     return () => { active = false }
+  }, [sweep])
+
+  useEffect(() => {
+    // These are strictly local retries of already confirmed markers.
+    const resume = () => { if (document.visibilityState === 'visible') void sweep().catch(() => setCleanupError(true)) }
+    window.addEventListener('online', resume)
+    document.addEventListener('visibilitychange', resume)
+    return () => { window.removeEventListener('online', resume); document.removeEventListener('visibilitychange', resume) }
   }, [sweep])
 
   useEffect(() => {
