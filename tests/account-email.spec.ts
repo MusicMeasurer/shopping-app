@@ -675,6 +675,8 @@ test('recovers archive identity failure through common retry and resume without 
   const completionIds = ['46000000-0000-4000-8000-000000000311', '46000000-0000-4000-8000-000000000312']
   const recoveredNames = ['Архив после ручного повтора', 'Архив после возврата']
   let phase = 0
+  let denyAfterRead = false
+  let fail = false
   const archiveReads: number[] = []
   await page.route(`**${fixturePath}/rest/v1/e4_archive_completions**`, async route => {
     const requestedPhase = phase
@@ -686,6 +688,7 @@ test('recovers archive identity failure through common retry and resume without 
   })
   await page.route(`**${fixturePath}/rest/v1/e4_archive_items**`, async route => {
     const filter = new URL(route.request().url()).searchParams.get('completion_id') ?? ''
+    if (denyAfterRead) fail = true
     await route.fulfill({ json: completionIds.flatMap((completion_id, i) => filter.includes(completion_id)
       ? [{ completion_id, ordinal: 0, name: recoveredNames[i], quantity: null, unit: null }] : []) })
   })
@@ -705,7 +708,7 @@ test('recovers archive identity failure through common retry and resume without 
   await expect(archive.getByText('В облачном архиве пока нет покупок.', { exact: true })).toBeVisible()
   await expect(load).toBeEnabled()
   await expect(sync).toHaveAttribute('data-sync', 'synced')
-  let fail = true
+  fail = true
   await page.route(`**${fixturePath}/auth/v1/user**`, async route => {
     if (fail) await route.abort('failed')
     else await route.fallback()
@@ -756,6 +759,34 @@ test('recovers archive identity failure through common retry and resume without 
   })
   await expectRecovery(2, start)
   await expect(archive.getByText(recoveredNames[0], { exact: true })).toHaveCount(0)
+
+  // A new valid-looking archive response is not enough if independent
+  // post-read Auth is unavailable. The durable old archive must survive.
+  phase = 1
+  denyAfterRead = true
+  fail = false
+  start = calls.length
+  await load.click()
+  await expect(archive.getByRole('alert')).toBeVisible({timeout:REMOTE_UPDATE_TIMEOUT})
+  await expect(load).toBeEnabled()
+  await expect(archive.getByText(recoveredNames[1], {exact:true})).toBeVisible()
+  await expect(archive.getByText(recoveredNames[0], {exact:true})).toHaveCount(0)
+  const paths=calls.slice(start).map(c=>c.path)
+  const itemRead=paths.indexOf('/rest/v1/e4_archive_items')
+  expect(itemRead).toBeGreaterThanOrEqual(0)
+  expect(paths.slice(itemRead+1)).toContain('/auth/v1/user')
+  const ids=await page.evaluate(owner=>new Promise<string[]>((resolve,reject)=>{
+    const open=indexedDB.open('shopping-app')
+    open.onerror=()=>reject(open.error)
+    open.onsuccess=()=>{
+      const db=open.result
+      const read=db.transaction('accountArchiveCache').objectStore('accountArchiveCache').get(owner)
+      read.onsuccess=()=>{resolve((read.result?.snapshots??[]).map((row:{id:string})=>row.id));db.close()}
+      read.onerror=()=>{reject(read.error);db.close()}
+    }
+  }),accountId)
+  expect(ids).toContain(completionIds[1])
+  expect(ids).not.toContain(completionIds[0])
   expect(calls.filter(call => call.path === '/auth/v1/logout')).toHaveLength(0)
 })
 

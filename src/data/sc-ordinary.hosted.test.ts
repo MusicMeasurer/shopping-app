@@ -4,6 +4,7 @@ import 'fake-indexeddb/auto'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { describe, expect, it } from 'vitest'
 import { createStorage } from './storage'
+import { fetchCloudArchive } from './cloud-archive'
 import { flushScOrdinary } from './sc-ordinary-sync'
 import { pullSemanticAccountFeed } from './sync-event-runtime'
 import type { ScCommand, ScPatch } from './sc-ordinary-contract'
@@ -155,6 +156,15 @@ describe.skipIf(env.E4_SC_HOSTED!=='true')('managed SC protocol 3 on schema 065'
       expect(foreignHistory.error).toBeNull();expect(foreignHistory.data).toEqual([])
       const foreignWrite=await b.rpc('import_sc_archive_v3',imported)
       expect(foreignWrite.error).toMatchObject({code:'42501'})
+      // Exercise the production read adapter and actual SDK Authorization
+      // override on ordinary A/B sessions, not just a mocked query builder.
+      const aSession=(await a.auth.getSession()).data.session
+      const bSession=(await b.auth.getSession()).data.session
+      if(!aSession||!bSession)throw new Error('Missing fixture sessions')
+      const scoped=await fetchCloudArchive(b,true,{ownerId:aId,accessToken:aSession.access_token,isCurrent:active})
+      expect(scoped.find(row=>row.id===receipt.archive_id)?.items).toEqual([{name:'SC historical fixture',quantity:null,unit:null,ordinal:0}])
+      const foreign=await fetchCloudArchive(a,true,{ownerId:aId,accessToken:bSession.access_token,isCurrent:active})
+      expect(foreign).toEqual([])
       console.log('SC HTTP: incompatible protocol, exact replay, feed, archive and A/B passed; historical fixtures retained by design')
     }finally{
       if(storage)await storage.close()

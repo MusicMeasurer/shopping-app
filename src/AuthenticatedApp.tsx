@@ -1941,7 +1941,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (!current()) return
       // A JWT may still authorize Data API reads after server-side logout.
       // Keep independent Auth confirmation of the exact request token.
-      if ((await verifySessionUser(client, candidate, current))?.id !== accountId) throw new Error('Аккаунт изменился')
+      // Do not join an identity request started before the archive response.
+      const post = await withSessionBudget(stageCurrent => {
+        if (!stageCurrent()) throw new SessionInterrupted()
+        return traceSync('identity', () => client.auth.getUser(candidate.access_token), {}, result => !result.error)
+      }, current)
+      if (!current() || post.error || post.data.user?.id.toLowerCase() !== accountId)
+        throw new Error('Аккаунт изменился')
       const latest = await readCloudSession(client.auth, current)
       if (!current() || latest.error || accountIdFromSessionCandidate(latest.data.session) !== accountId ||
           latest.data.session?.access_token !== candidate.access_token || latest.data.session?.expires_at !== candidate.expires_at)
