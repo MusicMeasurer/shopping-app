@@ -24,7 +24,7 @@ let serial=0
 const session = identity => ({access_token:encode({alg:'HS256',typ:'JWT'}) + '.' +
   encode({sub:identity.id,exp:Math.floor(Date.now()/1000)+3600,jti:String(++serial)}) + '.test',
   refresh_token:'fixture-refresh-'+identity.id,expires_in:3600,token_type:'bearer',user:identity})
-const snapshot = actor => ({position:'3',lists:Object.values(lists).filter(row=>row.owner_id===actor),
+const snapshot = actor => ({position:actor===account&&ar101Events.length?ar101Events.at(-1).event_position:'3',lists:Object.values(lists).filter(row=>row.owner_id===actor),
   items:Object.values(items).filter(row=>lists[row.list_id]?.owner_id===actor)})
 const identityFor = request => {
   try {
@@ -34,6 +34,7 @@ const identityFor = request => {
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms))
 let calls, items, lists, directory, failure, pullHold, sockets, archives, receipts, failedCommand, holdArchiveResponse, replayOperation, replayPayload, replayCount
+let ar101Events=[]
 const server = http.createServer(async (req,res) => {
   const url = new URL(req.url,origin)
   const endpoint = url.pathname
@@ -77,7 +78,11 @@ const server = http.createServer(async (req,res) => {
   if(body?.p_account&&actor!==body.p_account)return send({code:'42501',message:'Fixture account mismatch'},403)
   if(endpoint.endsWith('/register_account_deletion_installation'))return send(true)
   if(endpoint.endsWith('/snapshot_e4_account_changes'))return send(snapshot(actor))
-  if(endpoint.endsWith('/pull_e4_account_changes_v2'))return send({head:body.p_after,through:body.p_after,events:[]})
+  if(endpoint.endsWith('/pull_e4_account_changes_v2')){
+    const events=actor===account?ar101Events.filter(event=>BigInt(event.event_position)>BigInt(body.p_after)):[]
+    const through=events.at(-1)?.event_position??body.p_after
+    return send({head:through,through,events})
+  }
   const saveArchive = (operationId, name, listId, completedAt, rows) => {
     const id = randomUUID()
     const completion = {id,owner_id:actor,source_list_id:listId,source_list_name:name,
@@ -168,6 +173,7 @@ const settle=async (minimum=650)=>{
 }
 async function run(revision,iteration,consent=false){
   directory=process.env.AR93_DIST??'ar92-sc-dist';archives=[];receipts=new Map();failedCommand=null;holdArchiveResponse=false;replayOperation=null;replayPayload=null;replayCount=0;calls=[];items={};sockets=[];failure=null;pullHold=null;serial=0
+  ar101Events=[]
   lists={
     [list]:{id:list,owner_id:account,name:'Список AR-7',kind:'permanent',position:0,revision:2},
     [otherList]:{id:otherList,owner_id:otherAccount,name:'Список AR-9 B',kind:'permanent',position:0,revision:2}
@@ -241,6 +247,7 @@ async function run(revision,iteration,consent=false){
     const diagnostic=await page.evaluate(()=>JSON.parse(sessionStorage.getItem('shopping-app:auth-stage-trace:v1')??'[]').map(({stage,code,endpoint,request,status})=>({stage,code,endpoint,request,status})))
     console.log(JSON.stringify({revision,iteration,name,http:trace.length,ws:sockets.length-ws,wsTrace:sockets.slice(ws).map(socket=>({at:Math.round(socket.at-started),path:socket.path})),uiMs:uiMs==null?null:Math.round(uiMs),doneMs:doneMs==null?null:Math.round(doneMs),uiAvailable:ui===null&&!navigation?doneMs!=null:uiAvailable,mode:await profile.getAttribute('data-profile-mode').catch(()=>null),status:await syncMode(),error,trace,diagnostic}))
     if(error)throw Error(name+': '+error)
+    return {trace,ws:sockets.length-ws,uiMs,doneMs}
   }
   // AR-9.2 baseline: capture actual HTTP, not just SDK method counts.
   const assertOwner=async expected=>{
@@ -281,6 +288,89 @@ async function run(revision,iteration,consent=false){
   try{
     await page.goto(app);await ready()
     const custom=process.env.AR93_SCENARIO
+    if(custom==='ar101'){
+      // Reuse the AR-9.4 loopback server and 45ms transport. Check only
+      // affected activations rather than rerunning the whole AR-9 matrix.
+      await fillLogin(email);await action('Войти').click();await action('Не синхронизировать').click()
+      await done(account);await settle()
+      const measured=[]
+      const traffic=(name,result,http,auth,pull,refresh=0)=>{
+        measured.push({name,actual:[result.trace.length,result.trace.filter(r=>r.path==='/auth/v1/user').length,
+          result.trace.filter(r=>r.path.endsWith('/pull_e4_account_changes_v2')||r.path.endsWith('/snapshot_e4_account_changes')).length,
+          result.trace.filter(r=>r.path==='/auth/v1/token').length],expected:[http,auth,pull,refresh]})
+        if(http===0)assert.equal(result.ws,0,name+' WS')
+      }
+      const cold=await measure('ar101-cold-cloud',async()=>{await page.reload();await done(account)},{navigation:true})
+      traffic('cold-cloud',cold,7,3,1)
+      assert.ok(cold.uiMs!=null&&cold.uiMs<3000,'healthy cold must release input before UI cap')
+      await toLocal()
+      const local=await measure('ar101-cold-local',async()=>{await page.reload();await mode('local');await ready()},{navigation:true})
+      traffic('cold-local',local,0,0,0)
+      const linked=await measure('ar101-linked',toCloud,{ui:()=>mode('cloud')})
+      traffic('linked',linked,7,3,1)
+      await toLocal()
+      assert.equal(await page.evaluate(()=>{
+        const key=Object.keys(localStorage).find(key=>key.endsWith('-auth-token'))
+        if(!key)return false
+        const saved=JSON.parse(localStorage.getItem(key))
+        localStorage.setItem(key,JSON.stringify({...saved,expires_at:1}))
+        return true
+      }),true)
+      await page.reload();await mode('local');await ready();await settle()
+      traffic('linked-refresh',await measure('ar101-linked-refresh',toCloud,{ui:()=>mode('cloud')}),8,3,1,1)
+      await context.addInitScript(()=>{
+        if(sessionStorage.getItem('ar101-offline')==='1')
+          Object.defineProperty(navigator,'onLine',{configurable:true,get:()=>false})
+      })
+      await page.evaluate(()=>sessionStorage.setItem('ar101-offline','1'))
+      traffic('cold-cloud-offline',await measure('ar101-cold-cloud-offline',async()=>{
+        await page.reload();await mode('offline');await ready()
+      },{navigation:true}),0,0,0)
+      await toLocal()
+      await page.reload();await mode('local');await ready();await settle()
+      traffic('cold-linked-offline',await measure('ar101-cold-linked-offline',async()=>{
+        await profile.click();await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+        await mode('offline');await ready()
+      },{ui:()=>mode('offline')}),0,0,0)
+      await page.evaluate(()=>sessionStorage.removeItem('ar101-offline'))
+      await connected(true);await done(account);await settle()
+      // The selected list was removed remotely while this device slept.
+      // Delay its first applied feed; do not allow input into the stale list.
+      const remaining='46000000-0000-4000-8000-000000000103'
+      const replacement={id:remaining,owner_id:account,name:'Оставшийся список AR-10.1',kind:'permanent',position:0,revision:1}
+      lists[remaining]=replacement
+      delete lists[list]
+      for(const row of Object.values(items))if(row.list_id===list)delete items[row.id]
+      ar101Events=[
+        {event_position:'4',entity:'list',list_id:remaining,entity_id:remaining,deleted:false,snapshot:replacement},
+        {event_position:'5',entity:'list',list_id:list,entity_id:list,deleted:true,snapshot:null,
+          semantics:{operation_id:'46000000-0000-4000-8000-000000000301',event_reason:'deleted',source_name:'Список AR-7'}}
+      ]
+      let releasePull
+      pullHold=new Promise(resolve=>{releasePull=resolve})
+      try{
+        const from=marker()
+        await measure('ar101-deleted-active-list',async()=>{
+          await page.reload()
+          await until(()=>calls.slice(from).some(r=>r.path.endsWith('/pull_e4_account_changes_v2')))
+          await action('Список AR-7').waitFor()
+          assert.equal(await input.isDisabled(),true,'stale list cannot accept input before applied Pull')
+          assert.equal(await page.evaluate(()=>window.__ar7InputReady??null),null)
+          releasePull();pullHold=null
+          const notice=page.getByRole('dialog',{name:'Список удалён',exact:true})
+          await notice.waitFor()
+          assert.equal(await action('Список AR-7').count(),0,'deleted list must disappear')
+          await notice.getByRole('button',{name:'Понятно',exact:true}).click()
+          await action('Оставшийся список AR-10.1').waitFor()
+          await ready()
+          await add('Покупка только в оставшийся список')
+          await until(()=>Object.values(items).some(row=>row.name==='Покупка только в оставшийся список'&&row.list_id===remaining))
+          await synced()
+        },{ui:null})
+      }finally{releasePull();pullHold=null}
+      for(const {name,actual,expected} of measured)assert.deepEqual(actual,expected,name+' HTTP/Auth/Pull/refresh')
+      return
+    }
     if(custom==='history'||custom==='local-history'){
       const count=Number(process.env.AR93_ARCHIVES??2)
       if(custom==='local-history'){
