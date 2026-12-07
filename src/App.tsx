@@ -1421,6 +1421,9 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
           }
           markSync('selection-recovery','queued',{count:selectionRevision})
           clearLostEditor()
+          // Reset the lost context's entry before exposing its replacement.
+          // The later durable-state read must not erase text entered there.
+          setName(''); setItemNotice(''); setItemInputError('')
           pendingViewport.current = result.resetViewport ? { x: 0, y: 0, rail: 0 } : lastLiveViewport.current
           const id = localSyncListId(result.nextListId, latestBindings.current, latestContextLists.current)
           if (id !== null) {
@@ -1486,8 +1489,13 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
       setSemanticNavigation(undefined)
       return
     }
-    setActive(target ?? '')
-    setName(''); setItemNotice(''); setItemInputError('')
+    const next = target ?? ''
+    if (latestActive.current !== next) {
+      // If the target was not available at acknowledgement, this is the
+      // actual list change. Do not clear the already-selected target again.
+      setName(''); setItemNotice(''); setItemInputError('')
+      setActive(next)
+    }
     // Never auto-create a list after remote deletion of the last one.
     setSemanticNavigation(undefined)
   }, [semanticNavigation, semanticLoaded, semanticPending, semanticPresented, semanticState, cloudBoundLists, contextLists])
