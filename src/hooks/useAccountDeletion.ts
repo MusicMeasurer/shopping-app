@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createCloudClient } from '../data/cloud-client'
-import { accountDeletionApi } from '../data/account-deletion'
+import { accountDeletionApi, type DeletionStatus, deletionCheckDelay } from '../data/account-deletion'
 import type { Storage } from '../data/storage'
 
 const alwaysPermitted = () => true
-export function useAccountDeletion(client: SupabaseClient | null, storage: Storage, automatic = true, permits = alwaysPermitted) {
+type CheckResult = DeletionStatus | 'unavailable'
+export function useAccountDeletion(client: SupabaseClient | null, storage: Storage, permits = alwaysPermitted) {
   const api = useMemo(() => {
     if (!client) return null
     const installationClient = createCloudClient(undefined, undefined, 'installation')
@@ -17,6 +18,8 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
   const [activeRemoved, setActiveRemoved] = useState(false)
   const [cleanupError, setCleanupError] = useState(false)
   const cleaning = useRef(new Map<string, Promise<void>>())
+  const checking = useRef(new Map<string, Promise<CheckResult>>())
+  const failedChecks = useRef(new Map<string, number>())
   const channel = useRef<BroadcastChannel>(null)
 
   const remove = useCallback((account: string) => {
@@ -40,62 +43,66 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
         setCleanupError(false)
       } catch {
         setCleanupError(true)
-        return
       }
-      if (!navigator.onLine || !api || !permits()) return
-      try {
-        const identity = await storage.readInstallationIdentity()
-        if (!permits()) return
-        await api.acknowledge(account, identity)
-        await storage.acknowledgeDeletedAccount(account)
-      } catch { /* retry the acknowledgment when connectivity returns */ }
     })().finally(() => cleaning.current.delete(account))
     cleaning.current.set(account, task)
     return task
-  }, [api, storage, permits])
+  }, [storage])
 
-  const check = useCallback(async (account: string) => {
-    if (await storage.isDeletedAccount(account)) return true
-    if (!api || !navigator.onLine || !permits()) return false
-    const status = await storage.readInstallationIdentity().then(identity => permits() ? api.status(account, identity) : 'unavailable' as const).catch(() => 'unavailable')
-    if (status !== 'deleted') return false
-    await remove(account)
-    return true
-  }, [api, remove, storage, permits])
+  const markConfirmed = useCallback(async (account: string, isCurrent = alwaysPermitted) => {
+    if (!api || !isCurrent()) return
+    failedChecks.current.delete(account)
+    await storage.recordAccountDeletionConfirmation(account, Date.now(), isCurrent).catch(() => {})
+  }, [api, storage])
 
-  // Local startup always restores already known deletion barriers, even
-  // when cloud transport is asleep. New network status checks are separate.
-  const sweepLocal = useCallback(async () => {
+  // Only an explicitly named UUID may be queried. A failed result is never a
+  // deletion marker or a successful 24h timestamp. Old confirmed responses
+  // may still finish their own local cleanup after switching workspaces.
+  const checkStatus = useCallback((account: string, isCurrent = alwaysPermitted, force = true): Promise<CheckResult> => {
+    const allowed = () => navigator.onLine && permits() && isCurrent()
+    const previous = checking.current.get(account)
+    if (previous && allowed()) return previous
+    const task = (async (): Promise<CheckResult> => {
+      if (await storage.isDeletedAccount(account)) {
+        await remove(account)
+        return 'deleted'
+      }
+      if (!api || !allowed()) return 'unavailable'
+      const failedAt = failedChecks.current.get(account)
+      if (!force && failedAt !== undefined && Date.now() >= failedAt && Date.now() - failedAt < 60_000)
+        return 'unavailable'
+      const identity = await storage.readInstallationIdentity()
+      if (!allowed()) return 'unavailable'
+      const status = await api.status(account, identity).catch(() => 'unavailable' as const)
+      if (status === 'deleted') await remove(account)
+      else if (status === 'active') await markConfirmed(account, allowed)
+      else failedChecks.current.set(account, Date.now())
+      return status
+    })().catch(() => 'unavailable' as const).finally(() => {
+      if (checking.current.get(account) === task) checking.current.delete(account)
+    })
+    checking.current.set(account, task)
+    return task
+  }, [api, remove, storage, permits, markConfirmed])
+
+  const check = useCallback(async (account: string, isCurrent = alwaysPermitted, force = true) =>
+    await checkStatus(account, isCurrent, force) === 'deleted', [checkStatus])
+
+  // Restore known local deletion barriers regardless of network/mode. No
+  // server sweep, acknowledgment, or query for an inactive UUID.
+  const sweep = useCallback(async () => {
     const markers = await storage.readAccountDeletions()
     if (markers.length) setDeleted(previous => new Set([...previous, ...markers.map(row => row.accountId)]))
     await Promise.allSettled(markers.filter(marker => !marker.purged).map(row => remove(row.accountId)))
   }, [remove, storage])
-  const sweep = useCallback(async () => {
-    await sweepLocal()
-    if (!api || !permits()) return
-    const [registry, markers] = await Promise.all([storage.readLocalProfiles(), storage.readAccountDeletions()])
-    if (!permits()) return
-    const linked = registry?.profiles.flatMap(row => row.cloudAccountId ? [row.cloudAccountId] : []) ?? []
-    await Promise.allSettled([
-      ...markers.filter(marker => !marker.acknowledged).map(row => remove(row.accountId)),
-      ...linked.filter(account => !markers.some(row => row.accountId === account)).map(account => check(account)),
-    ])
-  }, [api, check, remove, storage, sweepLocal, permits])
 
   useEffect(() => {
     let active = true
-    void sweepLocal().catch(() => setCleanupError(true)).finally(() => {
+    void sweep().catch(() => setCleanupError(true)).finally(() => {
       if (active) setBooting(false)
     })
     return () => { active = false }
-  }, [sweepLocal])
-  useEffect(() => {
-    if (!api || !automatic) return
-    const sync = () => { if (permits()) void sweep().catch(() => setCleanupError(true)) }
-    sync()
-    window.addEventListener('online', sync)
-    return () => window.removeEventListener('online', sync)
-  }, [api, automatic, sweep, permits])
+  }, [sweep])
 
   useEffect(() => {
     if (!api || typeof BroadcastChannel === 'undefined') return
@@ -113,15 +120,32 @@ export function useAccountDeletion(client: SupabaseClient | null, storage: Stora
     return () => { channel.current = null; connection.close() }
   }, [api, storage])
 
-  const watch = useCallback((account: string) => {
+  // Only the active foreground account gets a watcher. Joining a channel is
+  // not a deletion signal. The 24h timer wakes the existing recovery owner,
+  // rather than performing an independent network poll.
+  const watch = useCallback((account: string, onDue: () => void) => {
     if (!client || !api || !permits()) return
+    let closed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const allowed = () => !closed && permits()
+    const schedule = async () => {
+      const confirmed = await storage.readAccountDeletionConfirmation(account).catch(() => undefined)
+      if (!allowed()) return
+      const delay = deletionCheckDelay(confirmed, Date.now())
+      timer = setTimeout(() => {
+        if (!allowed()) return
+        void storage.readAccountDeletionConfirmation(account).then(at => {
+          if (allowed() && deletionCheckDelay(at, Date.now()) === 0 && navigator.onLine) onDue()
+        }).catch(() => {}).finally(() => { if (allowed()) void schedule() })
+      }, delay || 60_000)
+    }
+    void schedule()
     const subscription = client.channel('account-deletion:' + account, { config: { private: true } })
-      .on('broadcast', { event: 'account_deleted' }, () => void check(account).catch(() => {}))
-      .subscribe(status => {
-        if (status === 'SUBSCRIBED') void check(account).catch(() => {})
-      })
-    return () => { void client.removeChannel(subscription) }
-  }, [api, check, client, permits])
+      .on('broadcast', { event: 'account_deleted' }, () => { if (allowed()) void check(account, allowed) })
+      .subscribe()
+    return () => { closed = true; clearTimeout(timer); void client.removeChannel(subscription) }
+  }, [api, check, client, permits, storage])
 
-  return { api, booting, deleted, revision, activeRemoved, clearActiveRemoved: () => setActiveRemoved(false), cleanupError, check, remove, sweep, watch }
+  return { api, booting, deleted, revision, activeRemoved, clearActiveRemoved: () => setActiveRemoved(false), cleanupError,
+    check, checkStatus, markConfirmed, remove, sweep, watch }
 }

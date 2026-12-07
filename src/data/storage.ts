@@ -447,7 +447,7 @@ export interface GuestImport {
 interface AccountDeletionRecord {
   accountId: string
   purged: boolean
-  acknowledged: boolean
+  acknowledged?: boolean // Legacy persisted field; no longer written or used.
 }
 interface ShoppingDB extends DBSchema {
   installationIdentity: { key: string; value: { id: string; proof: string } }
@@ -1207,7 +1207,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     },
     async rememberDeletedAccount(accountId: string): Promise<void> {
       const tx = (await database).transaction('accountDeletions', 'readwrite')
-      if (!await tx.store.get(accountId)) await tx.store.add({ accountId, purged: false, acknowledged: false })
+      if (!await tx.store.get(accountId)) await tx.store.add({ accountId, purged: false })
       await tx.done
       listSyncLedger.reset(accountId)
     },
@@ -1267,10 +1267,19 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         throw error
       }
     },
-    async acknowledgeDeletedAccount(accountId: string): Promise<void> {
-      const tx = (await database).transaction('accountDeletions', 'readwrite')
-      const marker = await tx.store.get(accountId)
-      if (marker?.purged) await tx.store.put({ ...marker, acknowledged: true })
+    async readAccountDeletionConfirmation(accountId: string): Promise<number | undefined> {
+      const saved = await (await database).get('localProfileRegistry', 'device')
+      return saved?.registry.profiles.find(row => row.cloudAccountId === accountId)?.deletionConfirmedAt
+    },
+    async recordAccountDeletionConfirmation(accountId: string, at: number, isCurrent: () => boolean = () => true): Promise<void> {
+      if (!Number.isFinite(at) || !isCurrent()) return
+      const tx = (await database).transaction(['localProfileRegistry','accountDeletions'], 'readwrite')
+      const registries = tx.objectStore('localProfileRegistry')
+      const [saved, marker] = await Promise.all([registries.get('device'),tx.objectStore('accountDeletions').get(accountId)])
+      if (saved && !marker && isCurrent() && saved.registry.profiles.some(row => row.cloudAccountId === accountId)) {
+        await registries.put({ key:'device', registry:{ ...saved.registry, profiles:saved.registry.profiles.map(row =>
+          row.cloudAccountId === accountId ? {...row,deletionConfirmedAt:Math.max(row.deletionConfirmedAt ?? 0, at)} : row) } })
+      }
       await tx.done
     },
     /** Consent is explicit and belongs to the active unbound source, never another account. */

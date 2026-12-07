@@ -9,6 +9,8 @@ export interface LocalProfile {
   listsChangedAt?: number
   lastActivatedAt?: number
   lastCloudActivatedAt?: number
+  /** Last successful guarded deletion-status confirmation; not an Auth proof. */
+  deletionConfirmedAt?: number
 }
 export type WorkspaceMode = 'local' | 'cloud'
 export interface LocalProfileRegistry {

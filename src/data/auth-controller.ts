@@ -20,7 +20,7 @@ export interface AuthClient {
  * Adapter around Supabase Auth. No user ID may be supplied by the UI.
  * An auth event is only a local UI signal; Supabase RLS remains authoritative.
  */
-export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate) => Promise<string | null>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void, options: { automatic?: boolean; initialView?: AuthView } = {}) {
+export function createAuthController(client: AuthClient, onChange: (view: AuthView) => void, guard?: SignOutGuard, verifyIdentity?: (session: SessionCandidate) => Promise<string | null>, restoreOffline?: (session: SessionCandidate) => Promise<string | null>, onInvalidSession?: () => void, options: { automatic?: boolean; initialView?: AuthView; beforeInvalidation?: (account: string, isCurrent: () => boolean) => Promise<void> } = {}) {
   let active = true
   let generation = 0
   let pendingSignOut: ReturnType<AuthClient['signOut']> | undefined
@@ -64,9 +64,13 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     view = next
     onChange(next)
   }
-  function invalidateSession() {
+  function invalidateSession(isCurrent: () => boolean = () => true) {
+    const account = view.status === 'account' || view.status === 'offline-account' ? view.accountId : null
     onInvalidSession?.()
-    emit(transitionAuthView(view, { type: 'SESSION_INVALIDATED' }))
+    const finish = () => { if (isCurrent()) emit(transitionAuthView(view, { type: 'SESSION_INVALIDATED' })) }
+    if (account && options.beforeInvalidation)
+      return options.beforeInvalidation(account, isCurrent).catch(() => {}).then(finish)
+    finish()
   }
   async function restoreLocal(session: SessionCandidate, stillCurrent: () => boolean, unavailable: boolean) {
     const offlineId = restoreOffline ? await withSessionDeadline(restoreOffline(session)).catch(() => null) : null
@@ -82,7 +86,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       generation === startedAt && stillCurrent()
     if (!valid()) return
     if (!session) {
-      if (view.status === 'account' || view.status === 'offline-account') invalidateSession()
+      if (view.status === 'account' || view.status === 'offline-account') await invalidateSession(valid)
       else emit({ status: 'guest' })
       return
     }
@@ -104,7 +108,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       markAuthStage('identity_rejected')
       if (restoreOffline && typeof navigator !== 'undefined' && !navigator.onLine)
         await restoreLocal(session, valid, false)
-      else invalidateSession()
+      else await invalidateSession(valid)
     } catch (cause) {
       markAuthStage('identity_unavailable', cause)
       if (valid() && !sameAccount) await restoreLocal(session, valid, true)
@@ -117,8 +121,10 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
     if (event === 'INITIAL_SESSION' && verifyIdentity && initialization) return
     generation++
     if (event === 'SIGNED_OUT' || event === 'USER_DELETED') {
-      if (view.status === 'account' || view.status === 'offline-account') onInvalidSession?.()
-      emit(transitionAuthView(view, { type: 'SIGNED_OUT' }))
+      const startedAt = generation
+      if (view.status === 'account' || view.status === 'offline-account')
+        void invalidateSession(() => active && generation === startedAt && !signingOut && !guard?.isPending())
+      else emit(transitionAuthView(view, { type: 'SIGNED_OUT' }))
     } else {
       const startedAt = generation
       if (verifyIdentity) setTimeout(() => { if (automatic && active && generation === startedAt) void resolveSession(session, startedAt) }, 0)
@@ -151,7 +157,7 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
       const { data, error } = await readSession()
       if (!valid()) return
       if (error) {
-        if (invalidSession(error)) { invalidateSession(); return }
+        if (invalidSession(error)) { await invalidateSession(valid); return }
         throw error
       }
       await resolveSession(data.session, startedAt, valid)
@@ -232,14 +238,14 @@ export function createAuthController(client: AuthClient, onChange: (view: AuthVi
         if (!valid()) return false
         if (generation !== startedAt) continue
         if (error) {
-          if (invalidSession(error)) invalidateSession()
+          if (invalidSession(error)) await invalidateSession(valid)
           return false
         }
         if (accountIdFromSessionCandidate(data.session) !== expectedAccountId) {
           // The old workspace must close, but its scope guard must not cancel
           // the normal verification of a genuinely different saved session.
-          invalidateSession()
-          if (accountIdFromSessionCandidate(data.session)) void initialize()
+          await invalidateSession(valid)
+          if (valid() && accountIdFromSessionCandidate(data.session)) void initialize()
           return false
         }
         const confirmed = await resolveSession(data.session, startedAt, valid)

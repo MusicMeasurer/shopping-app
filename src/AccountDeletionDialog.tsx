@@ -10,7 +10,6 @@ export function AccountDeletionDialog({ api, email, account, checkDeleted, onClo
   onClose: () => void
   onDeleted: (account: string) => void
 }) {
-  const [remind, setRemind] = useState(false)
   const [challenge, setChallenge] = useState<DeletionChallenge | null>(null)
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
@@ -30,7 +29,7 @@ export function AccountDeletionDialog({ api, email, account, checkDeleted, onClo
     setError('')
     try {
       if (!challenge) {
-        const next = await api.start(remind)
+        const next = await api.start()
         if (next.status === 'wait') setError('Новый код можно запросить через минуту.')
         else setChallenge(next)
         return
@@ -61,9 +60,7 @@ export function AccountDeletionDialog({ api, email, account, checkDeleted, onClo
         <input id="account-deletion-code" autoComplete="one-time-code" inputMode="numeric" maxLength={6}
           value={code} disabled={busy} onChange={event => setCode(event.target.value.replace(/[^0-9]/g, ''))} />
       </> : <>
-        <p>Ваши личные списки, архив покупок и локальная копия будут удалены без возможности восстановления. На всех устройствах потребуется выйти из этого аккаунта.</p>
-        <label><input type="checkbox" disabled={busy} checked={remind}
-          onChange={event => setRemind(event.target.checked)} /> Напомнить мне по почте, если останутся устройства без подтверждения очистки</label>
+        <p>Все списки и история покупок будут безвозвратно удалены.</p>
       </>}
       {error && <p role="alert">{error}</p>}
       <div className="dialog-buttons">

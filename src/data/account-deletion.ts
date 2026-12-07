@@ -7,6 +7,12 @@ export interface DeletionChallenge {
 }
 
 export type DeletionStatus = 'active' | 'deleted' | 'unconfirmed'
+
+export const deletionCheckIntervalMs = 24 * 60 * 60 * 1000
+export function deletionCheckDelay(confirmedAt: number | undefined, now: number): number {
+  return confirmedAt === undefined || !Number.isFinite(confirmedAt) || confirmedAt > now
+    ? 0 : Math.max(0, deletionCheckIntervalMs - (now - confirmedAt))
+}
 type Installation = { id: string; proof: string }
 type RpcClient = Pick<SupabaseClient, 'rpc'>
 
@@ -18,8 +24,8 @@ export function accountDeletionApi(client: RpcClient, installationClient: RpcCli
   }
 
   return {
-    async start(remind: boolean): Promise<DeletionChallenge | { status: 'wait' }> {
-      const response = await request('request_account_deletion', { p_remind: remind })
+    async start(): Promise<DeletionChallenge | { status: 'wait' }> {
+      const response = await request('request_account_deletion', { p_remind: false })
       if (response?.status === 'wait') return { status: 'wait' }
       if (response?.status !== 'requested' || typeof response.id !== 'string' || typeof response.expiresAt !== 'string')
         throw new Error('Invalid account deletion response')
@@ -44,11 +50,6 @@ export function accountDeletionApi(client: RpcClient, installationClient: RpcCli
       if (status !== 'active' && status !== 'deleted' && status !== 'unconfirmed')
         throw new Error('Invalid installation status')
       return status
-    },
-    async acknowledge(account: string, device: Installation) {
-      if (await request('acknowledge_account_deletion_installation',
-        { p_account: account, p_device: device.id, p_proof: device.proof }, installationClient) !== true)
-        throw new Error('Installation cleanup was not acknowledged')
     },
   }
 }

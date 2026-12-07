@@ -74,8 +74,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const release = beginWorkspaceCloudAction(client)
     return () => { explicitActions.current--; release() }
   }
-  const deletion = useAccountDeletion(accountDeletionEnabled ? client : null, storage, !localBrowsing && foreground, permitsCloud)
-  const { check: checkDeletedAccount, watch: watchDeletion, api: deletionApi } = deletion
+  const deletion = useAccountDeletion(accountDeletionEnabled ? client : null, storage, permitsCloud)
+  const { check: checkDeletedAccount, checkStatus: checkDeletionStatus, markConfirmed: markDeletionConfirmed,
+    watch: watchDeletion, api: deletionApi } = deletion
+  const deletionActivation = useRef<{ account: string; task: Promise<boolean> }>()
+  const checkActivation = useCallback((account: string) => {
+    if (deletionActivation.current?.account === account) return deletionActivation.current.task
+    const task = checkDeletedAccount(account)
+    deletionActivation.current = { account, task }
+    return task
+  }, [checkDeletedAccount])
   const [deleteDialogAccount, setDeleteDialogAccount] = useState<string | null>(null)
   const [deletionNotice, setDeletionNotice] = useState(false)
   const [controller, setController] = useState<Controller | null>(null)
@@ -92,6 +100,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       scopeGeneration.current++
       activeAccount.current = null
       expectedAccount.current = null
+      deletionActivation.current = undefined
       controller?.setAutomatic(false)
     }
     setWorkspaceCloudActive(client, !value && document.visibilityState === 'visible')
@@ -176,7 +185,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const workspaceAccount = currentAccount ?? offlineAccount
   const cloudArchives = loadedArchive?.accountId === workspaceAccount ? loadedArchive.snapshots : null
   useEffect(() => {
-    if (currentAccount && foreground) return watchDeletion(currentAccount)
+    if (currentAccount && foreground) return watchDeletion(currentAccount, () => requestRecovery.current?.(true))
   }, [currentAccount, foreground, watchDeletion])
   useEffect(() => {
     if (localBrowsing || !accountWasDeleted || !controller || !viewAccount ||
@@ -374,6 +383,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullSemanticAccountFeed(client,storage,currentAccount,()=>!cancelled,undefined,true)):pullAccountFeed(client, storage, currentAccount, () => !cancelled))
       if(storage.scOrdinary&&!feed)throw new ScUpdateRequired()
       if (cancelled) return
+      if (feed) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud())
       const rows = feed ? await storage.readAccountFeedLists(currentAccount)
         : await fetchCloudListMetadata(client, currentAccount)
       if (!feed) {
@@ -428,7 +438,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const activeAccount = useRef<string | null>(null)
   // A verified session is not enough: the account workspace must have a
   // durable local profile before any background sync or refresh may run.
-  const nextActiveAccount = foreground && !localBrowsingRef.current && readyAccount === currentAccount ? currentAccount : null
+  const nextActiveAccount = foreground && !sessionInvalid && !localBrowsingRef.current && readyAccount === currentAccount ? currentAccount : null
   if (activeAccount.current !== nextActiveAccount) scopeGeneration.current++
   activeAccount.current = nextActiveAccount
   type FlushOutcome = 'done' | 'changed' | 'retry' | 'error' | 'cancelled'
@@ -597,6 +607,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     }
     const next = createAuthController({
       getSession: async () => {
+        const expected = expectedAccount.current
+        if (!localBrowsingRef.current && expected && await checkActivation(expected))
+          return { data: { session: null }, error: null }
         const result = await readCloudSession(client.auth)
         return { data: { session: result.data.session as SessionCandidate | null }, error: result.error }
       },
@@ -613,6 +626,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (!localBrowsingRef.current) {
           localBrowsingRef.current = true
           expectedAccount.current = null
+          deletionActivation.current = undefined
           setWorkspaceCloudActive(client, false)
           setLocalBrowsing(true)
           void storage.selectLocalWorkspace().catch(() => setError('Не удалось сохранить режим работы.'))
@@ -627,9 +641,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const id = session.user?.id?.toLowerCase()
       const allowed = () => permitsCloud() && (localBrowsingRef.current || !expectedAccount.current || id === expectedAccount.current)
       if (!allowed()) return null
-      if (id && await traceSync('deletion-check', () => checkDeletedAccount(id), {}, deleted => !deleted)) return null
+      if (id && await storage.isDeletedAccount(id)) return null
       if (!allowed()) return null
-      return verifySessionIdentity(client, session)
+      if (id && !localBrowsingRef.current && id === expectedAccount.current && await checkActivation(id)) return null
+      if (!allowed()) return null
+      const confirmed = await verifySessionIdentity(client, session)
+      return allowed() ? confirmed : null
     }, async session => {
       if (guard.isPending()) return null
       const id = session.user?.id?.toLowerCase()
@@ -637,8 +654,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (!localBrowsingRef.current && expectedAccount.current && expectedAccount.current !== id) return null
       const registry = await storage.readLocalProfiles()
       return registry?.profiles.some(profile => profile.cloudAccountId === id) ? id : null
-    }, () => setSessionInvalid(true), {
+    }, () => { scopeGeneration.current++; activeAccount.current = null; setSessionInvalid(true) }, {
       automatic: false,
+      beforeInvalidation: async (account, isCurrent) => {
+        // Proof is independent of the revoked workspace session. Do not query
+        // another profile or turn an unavailable result into deletion.
+        if (permitsCloud() && !localBrowsingRef.current && expectedAccount.current === account)
+          await checkDeletionStatus(account, () => isCurrent() && !localBrowsingRef.current && expectedAccount.current === account)
+      },
       initialView: guard.isPending() ? { status:'checking' } : initialAccount
         ? { status:'offline-account', accountId:initialAccount } : { status:'guest' },
     })
@@ -647,7 +670,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       next.dispose()
       setController(null)
     }
-  }, [client, storage, checkDeletedAccount, permitsCloud, initialAccount])
+  }, [client, storage, checkActivation, checkDeletionStatus, permitsCloud, initialAccount])
 
   // Clear transient controls on identity change; startup publishes verified
   // metadata and bindings together after the snapshot has been restored.
@@ -725,6 +748,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           setPullState({ account: accountId, status: 'syncing' })
           const pulled=await (storage.scOrdinary?serializeAccountItemFlush(storage,accountId,()=>pullSemanticAccountFeed(client,storage,accountId,stillActive,()=>requests++,true)):pullAccountFeed(client, storage, accountId, stillActive, () => requests++))
           if(storage.scOrdinary&&!pulled)throw new ScUpdateRequired()
+          if (!stillActive()) return
+          if (pulled && requests > 0) await markDeletionConfirmed(accountId, stillActive)
           if (!stillActive()) return
           const [rows, mappings] = await Promise.all([
             storage.readAccountFeedLists(accountId), storage.readAccountListMappings(accountId),
@@ -1166,7 +1191,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     setBusy(true)
     const release = beginCloudAction()
     try {
-      if (await checkDeletedAccount(account)) { setDeletionNotice(true); return }
+      if (await checkActivation(account)) { setDeletionNotice(true); return }
       try {
         await controller.confirmSession(account)
       } catch {
@@ -1230,15 +1255,12 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     let submittingCredentials = false
     const release = beginCloudAction()
     try {
-      if (target && await checkDeletedAccount(target)) {
+      if (target && await checkActivation(target)) {
         setDeletionNotice(true)
         return
       }
-      if (!target && deletionApi) {
-        const registry = await storage.readLocalProfiles()
-        const oldCopy = registry?.profiles.find(row => row.cloudAccountId && row.login?.trim().toLowerCase() === address.toLowerCase())
-        if (oldCopy?.cloudAccountId) await checkDeletedAccount(oldCopy.cloudAccountId)
-      }
+      const previousCopies = !target && deletionApi ? (await storage.readLocalProfiles())?.profiles.filter(row =>
+        row.cloudAccountId && row.login?.trim().toLowerCase() === address.toLowerCase()) ?? [] : []
       // Cold local startup intentionally did not read the SDK. At this
       // explicit action, establish whether a previous session must be
       // preserved until the replacement credentials have been validated.
@@ -1247,7 +1269,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       const previousAccount = accountIdFromSessionCandidate(saved.data.session as SessionCandidate | null) ?? sessionAccount
       offerTransfer.current = !target
       submittingCredentials = true
-      if (previousAccount || target) {
+      if (previousAccount || target || previousCopies.length) {
         if (!navigator.onLine) throw new Error('Подключитесь к интернету для смены аккаунта.')
         const isolated = createAccountEmailClient()
         if (!isolated) throw new Error('Подключение к аккаунту недоступно.')
@@ -1259,7 +1281,22 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         submittingCredentials = false
         if (!data.session || !data.user || (target && data.user.id.toLowerCase() !== target))
           throw new Error('Вход выполнен в другой аккаунт. Проверьте адрес выбранного профиля.')
+        const newAccount = data.user.id.toLowerCase()
+        for (const copy of previousCopies) {
+          const old = copy.cloudAccountId!
+          if (old === newAccount) {
+            if (await checkActivation(old)) throw new Error('Облачный аккаунт удалён.')
+            continue
+          }
+          // Credentials have proved the new UUID. A same-email copy belongs
+          // to the old UUID, never merge it into the new account.
+          if (await checkDeletionStatus(old) !== 'deleted' ||
+              (await storage.readLocalProfiles())?.profiles.some(row => row.cloudAccountId === old))
+            throw new Error('Не удалось подтвердить удаление прежнего аккаунта. Его локальные данные сохранены. Повторите вход позже.')
+        }
+        const checkedActivation = deletionActivation.current
         selectLocalBrowsing(true)
+        if (checkedActivation?.account === newAccount) deletionActivation.current = checkedActivation
         if (previousAccount && previousAccount !== data.user.id.toLowerCase()) {
           setSignOutError('')
           try {
@@ -1902,6 +1939,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const needPull = full || sent === 'changed' || !!((reasons | queuedPull) & syncReasons.pull)
         if (needPull) retain(syncReasons.pull)
         const pulled = canSync() && needPull ? await requestCloudRefresh.current?.(false) : undefined
+        // A guarded feed confirms status without a second HTTP call. If
+        // transport or rights are uncertain, fall back to installation proof.
+        if (canSync() && deletionApi && ((needPull && pulled !== 'done') || sent === 'error' || sent === 'retry'))
+          await checkDeletionStatus(account, canSync, false)
         if (canSync() && full) {
           // A cached offline archive is not the first cloud read of this
           // generation; preserve the readiness read without a second owner.
@@ -2203,7 +2244,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     </p>}
     {deletionApi && deleteDialogAccount === currentAccount && currentAccount && <AccountDeletionDialog
       api={deletionApi} email={verifiedEmail} account={currentAccount}
-      checkDeleted={async account => await deletionApi.status(account, await storage.readInstallationIdentity()) === 'deleted'}
+      checkDeleted={account => checkDeletedAccount(account)}
       onClose={() => setDeleteDialogAccount(null)}
       onDeleted={account => {
         scopeGeneration.current++
