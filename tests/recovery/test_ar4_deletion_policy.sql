@@ -19,6 +19,9 @@ declare
  challenge uuid;
  code_value text;
  lease uuid:=gen_random_uuid();
+ next_lease uuid:=gen_random_uuid();
+ independent_mail uuid:=gen_random_uuid();
+ claimed jsonb;
  old_mail uuid:=gen_random_uuid();
  new_account uuid:=gen_random_uuid();
 begin
@@ -41,8 +44,23 @@ begin
    or (select remind from shoppingapp_deletion.challenges where account_id=a)
    or public.request_account_deletion(true)->>'status'<>'wait'
  then raise exception 'Old-client challenge compatibility'; end if;
- if public.claim_account_deletion_mail(lease)->0->>'id' is distinct from challenge::text
- then raise exception 'Deletion code not leased'; end if;
+ -- The worker leases a global batch, not a single account or an ordered
+ -- JSON array. The earlier recovery rehearsal also leaves a live code.
+ -- Explicitly exercise a second account here even on a fresh isolated DB.
+ insert into shoppingapp_deletion.mail(id,account_id,kind,email,code,available_at,expires_at)
+   values(independent_mail,b,'code','ar4-other@example.test','654321',
+     now()-interval '1 minute',now()+interval '10 minutes');
+ claimed:=public.claim_account_deletion_mail(lease);
+ if not exists(select from jsonb_array_elements(claimed) job
+   where job->>'id'=challenge::text and job->>'kind'='code' and job->>'code'=code_value
+     and job->>'email'='ar4-old@example.test')
+   or not exists(select from jsonb_array_elements(claimed) job
+   where job->>'id'=independent_mail::text and job->>'kind'='code' and job->>'code'='654321'
+     and job->>'email'='ar4-other@example.test')
+   or exists(select from jsonb_array_elements(claimed) job where job->>'kind' is distinct from 'code')
+   or (select count(*) from shoppingapp_deletion.mail
+     where id in (challenge,independent_mail) and lease_id=lease and available_at=now()+interval '1 minute')<>2
+ then raise exception 'Deletion code batch membership or lease failed'; end if;
  if public.confirm_account_deletion(challenge,case when code_value='000000' then '000001' else '000000' end)<>'invalid'
    or public.account_deletion_installation_status(a,device,proof)<>'active'
  then raise exception 'Invalid code changed account status'; end if;
@@ -70,9 +88,13 @@ begin
  insert into shoppingapp_deletion.reminders(account_id,email,mail_id) values(a,'ar4-old@example.test',old_mail);
  insert into shoppingapp_deletion.mail(id,account_id,kind,email,expires_at,lease_id)
    values(old_mail,a,'reminder','ar4-old@example.test',now()+interval '1 hour',lease);
- if public.claim_account_deletion_mail(lease)<>'[]'::jsonb
+ claimed:=public.claim_account_deletion_mail(next_lease);
+ if exists(select from jsonb_array_elements(claimed) job
+   where job->>'kind' is distinct from 'code'
+     or job->>'id' in (old_mail::text,challenge::text,independent_mail::text))
    or public.reserve_account_deletion_reminder(old_mail,lease)
- then raise exception 'Reminder delivery still possible'; end if;
+   or (select lease_id from shoppingapp_deletion.mail where id=independent_mail) is distinct from lease
+ then raise exception 'Reminder or already leased code was claimable'; end if;
  perform public.retry_rejected_account_deletion_reminder(old_mail,lease);
  -- Cleanup is still restartable: an injected list failure cannot lift the
  -- separately persisted revocation, then a later worker removes only A.
@@ -96,6 +118,9 @@ begin
    or exists(select from auth.users where id=a)
    or exists(select from public.shopping_lists where owner_id=a)
    or not exists(select from public.shopping_lists where owner_id=b)
+   or not exists(select from auth.users where id=b)
+   or not exists(select from shoppingapp_deletion.mail
+     where id=independent_mail and account_id=b and kind='code' and code='654321' and lease_id=lease)
  then raise exception 'Cleanup or unrelated account isolation'; end if;
  begin
    insert into auth.users(id,email) values(new_account,'AR4-OLD@example.test');
