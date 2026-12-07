@@ -464,3 +464,36 @@ SC бюджет не расширен; при здоровом cold/linked со�
 
 
 - a6a4cbd exact CI 47940220442: unit/build, E4 and account-email 39/39 success; SC step9 fail on deleted-list iteration3. Call log add in remaining list button disabled, input enabled but valueLength=0, dialogs=[], status=synced; ack passed. 004734b actual navigation-only entry reset fix, exact CI 47941052969 and Hosted 47941052879 in progress. Existing full suite preserved.
+
+
+<a name="ar102-accepted-ci-20261208"></a>
+
+## 08.12 · AR-10.2 — итоговые доказательства
+
+Exact [004734b](https://github.com/MusicMeasurer/shopping-app/commit/004734b47909e59e37336f84ffaad3f10928fa97) [CI 47941052969](https://github.com/MusicMeasurer/shopping-app/actions/runs/47941052969) 3/3: unit-and-build job 147054357892 677 passed + 6 штатных skips, build success; E4 job 147054358851 53/53; account-email job 147054357848 step7 39/39 and step9 SC 23/23. [Exact Hosted 47941052879](https://github.com/MusicMeasurer/shopping-app/actions/runs/47941052879/job/147054357921) SC job 147054357921 1/1 no skips, fixture 46a29229-526d-49fe-96d0-b54c00881559; guarded incompatible protocol, exact replay, feed, immutable archive, A/B isolation success; v2 skipped by design. Isolated 47927673718 success на 59f5591 (не exact final); сохранённый серверный/storage/transfer contract применим, App changes доказаны final exact UI/SC. Локальный прогон не проводился (Git DNS, psql unavailable).
+
+| Критерий | Доказательство |
+|---|---|
+| Explicit independent→saved cloud, same consent/remember/reset, без пароля | account-email AR-10.2, 39/39, SC refresh/replay |
+| Scope source/target and no hidden/duplicate transfer | 2 storage unit legacy/SC, negative bound/stale selection/other UUID, repeat staging; SC actual imported state |
+| Offline/hidden/failed Auth cancel uncommitted consent, no auto re-prompt | WebKit offline dismiss/reconnect, reload, automatic recovery on failed Auth without new selection, explicit selection re-offers; existing AR-10.1 cancellation fences |
+| Transfer retention until receipt; token expiry; archive exact replay | linked-history-2-refresh and -replay success; 2 historical archives, one actual item, source retained during held receipt then removed; no password/logout |
+| Regression status | account-email reopens signed-in account, unavailable and retry; automatic recovery both passed |
+| Regression deleted list and immediate entry | held first Pull, stale input blocked, deletion notice, no old list, immediate new entry not cleared, actual item only in remaining list 3/3 |
+| Healthy/offline HTTP budgets | all 3×7 SC scenarios; zero WS in cold local and both offline paths |
+
+[Исходные 23 JSONL traces](ar102/activation.jsonl), exact SHA and 45ms loopback, WebKit iPhone13 fixture. UI ms are fixture timing, not physical iPhone/Supabase. Cold UI observes enabled input; linked UI observes mode, not directly comparable.
+
+| Scenario | HTTP | Auth GET | Pull/snapshot | Refresh | UI ms | Done ms |
+|---|---:|---:|---:|---:|---|---|
+| cold cloud | 7 | 3 | 1 | 0 | 325/324/315 | 446/452/428 |
+| cold local | 0 | 0 | 0 | 0 | 99/103/98 | 122/111/110 |
+| linked | 7 | 3 | 1 | 0 | 531/537/511 | 565/600/546 |
+| linked refresh | 8 | 3 | 1 | 1 | 525/512/521 | 559/543/569 |
+| cold cloud offline | 0 | 0 | 0 | 0 | 103/111/109 | 117/117/132 |
+| cold linked offline | 0 | 0 | 0 | 0 | 238/212/333 | 247/214/348 |
+| deleted active list (startup+actual write) | 10 | 4 | 2 | 0 | — | 975/929/870 |
+| linked history 2 refresh | 20 | 5 | 2 | 1 | 1331 | 1368 |
+| linked history 2 replay | 29 | 6 | 6 | 0 | 1026 | 1973 |
+
+Accepted AR-10.2 automatic scope, not physical acceptance or publication. Earlier transient failures and diagnoses retained above. No managed/production changes.
