@@ -1987,11 +1987,25 @@ test('AR-10.2 linked refusal, remembered preference and reset without password o
   await expect(sync).toHaveAttribute('data-sync','unavailable',{timeout:AUTH_TIMEOUT})
   await expect(consent).toHaveCount(0)
   authAvailable=true
-  // A lifecycle wake uses the existing recovery owner, without a new
-  // explicit profile choice or an offline event that would cancel consent.
-  // Do not assume a particular position in the existing retry backoff.
-  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})))
-  await settled()
+  // The explicitly exposed account retry and lifecycle recovery share the
+  // same owner; neither is a fresh profile selection or an offline event.
+  const retryFrom=calls.length
+  try {
+    await profile.click()
+    await page.getByRole('button',{name:/^Синхронизация(?: [(][0-9]+[)])?$/}).click()
+    const recovery=page.getByRole('dialog',{name:'Синхронизация',exact:true})
+    await recovery.getByRole('button',{name:'Повторить проверку аккаунта',exact:true}).click()
+    await recovery.getByRole('button',{name:'Закрыть синхронизацию',exact:true}).click()
+    await settled()
+  } catch (cause) {
+    console.log('AR-10.2 recovery diagnostic',JSON.stringify({
+      paths:calls.slice(retryFrom).map(c=>c.path),
+      stages:await page.evaluate(()=>JSON.parse(sessionStorage.getItem('shopping-app:auth-stage-trace:v1')??'[]').map(({stage,code,endpoint,elapsedMs,status}:{stage:string;code?:string;endpoint?:string;elapsedMs?:number;status?:number})=>({stage,code,endpoint,elapsedMs,status}))),
+      mode:await profile.getAttribute('data-profile-mode'),status:await sync.getAttribute('data-sync'),
+      dialogs:await page.getByRole('dialog').count()
+    }))
+    throw cause
+  }
   await expect(consent).toHaveCount(0)
   await local();await linked();await expect(consent).toBeVisible()
   await consent.getByRole('button',{name:'Не синхронизировать',exact:true}).click()
