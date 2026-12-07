@@ -148,3 +148,15 @@ it('removes cached purchases when their cloud list is retired', async () => {
   expect(await storage.readAccountItems(account)).toEqual([])
   await storage.close()
 })
+
+
+it('AR-8.2 reports a caught-up cursor only after a successful durable apply', async () => {
+  const caughtUp = vi.fn()
+  const rpc = vi.fn().mockResolvedValue({data:{position:'1',lists:[list],items:[item]},error:null})
+  const storage = {readAccountFeedPosition:vi.fn(async()=>undefined),applyAccountFeed:vi.fn(async()=>false)}
+  expect(await pullAccountFeed({rpc} as unknown as SupabaseClient,storage,account,active,undefined,caughtUp)).toBe(true)
+  expect(caughtUp).not.toHaveBeenCalled()
+  storage.applyAccountFeed.mockResolvedValueOnce(true)
+  await pullAccountFeed({rpc} as unknown as SupabaseClient,storage,account,active,undefined,caughtUp)
+  expect(caughtUp).toHaveBeenCalledExactlyOnceWith('1')
+})

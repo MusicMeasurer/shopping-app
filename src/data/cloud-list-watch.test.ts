@@ -5,7 +5,7 @@ import { watchCloudListChanges } from './cloud-list-watch'
 import { createAccountSync } from './account-sync'
 import { createStorage } from './storage'
 
-function connect(refresh = vi.fn<() => void>()) {
+function connect(refresh = vi.fn<() => void>(), onHint = vi.fn<() => void>()) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   let broadcast = () => {}
   let status = (_: 'SUBSCRIBED' | 'CHANNEL_ERROR' | 'TIMED_OUT' | 'CLOSED') => {}
@@ -14,7 +14,7 @@ function connect(refresh = vi.fn<() => void>()) {
     subscribe: vi.fn(callback => { status = callback; return channel }),
   }
   const client = { channel: vi.fn(() => channel), removeChannel: vi.fn(async () => 'ok') }
-  const stop = watchCloudListChanges(client as unknown as SupabaseClient, 'account-a', refresh)
+  const stop = watchCloudListChanges(client as unknown as SupabaseClient, 'account-a', refresh, onHint)
   return { client, channel, broadcast: () => broadcast(), status: (value: Parameters<typeof status>[0]) => status(value), refresh, stop }
 }
 afterEach(() => vi.useRealTimers())
@@ -101,4 +101,19 @@ it('waits for asynchronous removal before subscribing again to the same topic', 
   await vi.advanceTimersByTimeAsync(0)
   expect(client.channel).toHaveBeenCalledTimes(2)
   closeReplacement()
+})
+
+
+it('AR-8.2 invalidates prepared reads at signal arrival, before coalesced refresh',()=>{
+  const hint=vi.fn()
+  const {refresh,broadcast,status,stop}=connect(vi.fn(),hint)
+  status('SUBSCRIBED')
+  broadcast()
+  expect(hint).toHaveBeenCalledTimes(2)
+  expect(refresh).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(150)
+  expect(refresh).toHaveBeenCalledOnce()
+  stop()
+  broadcast()
+  expect(hint).toHaveBeenCalledTimes(2)
 })

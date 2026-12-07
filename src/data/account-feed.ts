@@ -68,6 +68,7 @@ export async function pullAccountFeed(
   accountId: string,
   isActive: () => boolean,
   onRequest: () => void = () => {},
+  onCaughtUp?: (position: string) => void,
 ): Promise<boolean> {
   let cursor = await storage.readAccountFeedPosition(accountId)
   const assertActive = () => {
@@ -81,7 +82,8 @@ export async function pullAccountFeed(
     if (error) throw error
     const { next, changes } = parseAccountFeedSnapshot(data, accountId)
     assertActive()
-    await traceSync('feed-store', () => storage.applyAccountFeed(accountId, cursor, next, changes, true, isActive), { count: changes.length }, result => result)
+    const applied = await traceSync('feed-store', () => storage.applyAccountFeed(accountId, cursor, next, changes, true, isActive), { count: changes.length }, result => result)
+    if (applied && onCaughtUp && isActive()) onCaughtUp(next)
     cursor = next
     return true
   }
@@ -104,7 +106,10 @@ export async function pullAccountFeed(
     }
     if (!await traceSync('feed-store', () => storage.applyAccountFeed(accountId, cursor, next, changes, false, isActive), { count: changes.length }, result => result)) return true
     cursor = next
-    if (data.length < pageSize) return true
+    if (data.length < pageSize) {
+      if (onCaughtUp && isActive()) onCaughtUp(next)
+      return true
+    }
   }
   throw new Error('Account changed during feed synchronization')
 }

@@ -11,13 +11,17 @@ export function watchCloudListChanges(
   client: ChannelClient,
   accountId: string,
   refresh: () => void,
+  onHint: () => void = () => {},
 ): () => void {
   let closed = false
   let pending: ReturnType<typeof setTimeout> | undefined
   let interval: ReturnType<typeof setInterval>
   let subscribed = false
   const schedule = () => {
-    if (closed || pending !== undefined) return
+    if (closed) return
+    // Invalidate any prepared-read evidence on arrival, not after debounce.
+    onHint()
+    if (pending !== undefined) return
     pending = setTimeout(() => {
       pending = undefined
       refresh()

@@ -25,6 +25,19 @@ const retryDelays = [5_000, 15_000, 30_000, 60_000]
 type RecoveryResult = 'retry' | 'paused' | void
 
 export const syncReasons = { full: 1, push: 2, pull: 4 } as const
+/** Only a completed initial feed can satisfy the immediate readiness read.
+ * Independent hints/forced requests and any write or uncertain result win. */
+export type PreparedPull = { position: string; at: number; revision: number }
+export function coversReadinessPull(prepared: PreparedPull | undefined, state: {
+  force: boolean; reasons: number; revision: number; position?: string;
+  idle: boolean; pushDone: boolean; current: boolean; deferred: boolean; now: number
+}): boolean {
+  return !!prepared && !state.force && state.reasons === syncReasons.full &&
+    state.revision === prepared.revision && state.position === prepared.position &&
+    state.idle && state.pushDone && state.current && !state.deferred &&
+    state.now >= prepared.at && state.now - prepared.at < 15_000
+}
+
 type RecoveryRequest = { force: boolean; reasons: number }
 function merge(a: RecoveryRequest | undefined, b: RecoveryRequest): RecoveryRequest {
   return { force: !!a?.force || b.force, reasons: (a?.reasons ?? 0) | b.reasons }

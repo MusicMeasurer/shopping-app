@@ -12,8 +12,9 @@ type FeedStorage = Pick<Storage, 'readAccountFeedPosition' | 'readAccountSemanti
  * later batches. A verified page advances the cursor with its evidence and
  * saved boundary, but never presents an incomplete batch. */
 export async function pullSemanticAccountFeed(client: Pick<SupabaseClient, 'rpc'>,
-  storage: FeedStorage, accountId: string, isActive: () => boolean, onRequest: () => void = () => {}, strict = false): Promise<boolean> {
-  if (!strict && unsupported.has(client)) return pullAccountFeed(client, storage, accountId, isActive, onRequest)
+  storage: FeedStorage, accountId: string, isActive: () => boolean, onRequest: () => void = () => {}, strict = false,
+  onCaughtUp?: (position: string) => void): Promise<boolean> {
+  if (!strict && unsupported.has(client)) return pullAccountFeed(client, storage, accountId, isActive, onRequest, onCaughtUp)
   for (let count = 0; count < 2;) {
     const expected = await storage.readAccountFeedPosition(accountId)
     const saved = await storage.readAccountSemanticState(accountId)
@@ -24,13 +25,16 @@ export async function pullSemanticAccountFeed(client: Pick<SupabaseClient, 'rpc'
       if (strict) return false
       unsupported.add(client)
       if (expected === undefined) return false
-      return pullAccountFeed(client, storage, accountId, isActive, onRequest)
+      return pullAccountFeed(client, storage, accountId, isActive, onRequest, onCaughtUp)
     }
     const next = batch.kind === 'snapshot' ? batch.position : batch.through
     const changes = batch.kind === 'snapshot' ? batch.changes : batch.events.map(event => event.change)
     if (!isActive()) throw new Error('Account changed during feed synchronization')
     if (!await traceSync('feed-store', () => storage.applyAccountFeed(accountId, expected, next, changes, batch.kind === 'snapshot', isActive, batch), { count: changes.length }, result => result)) return true
-    if (batch.kind === 'snapshot' || batch.head === batch.through) return true
+    if (batch.kind === 'snapshot' || batch.head === batch.through) {
+      if (onCaughtUp && isActive()) onCaughtUp(next)
+      return true
+    }
     if (!batch.batchThrough) count++
   }
   return true

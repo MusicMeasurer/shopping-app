@@ -1701,4 +1701,20 @@ test('AR-8.1 cold bound cloud profile shares verification but retains independen
   expect(trace.slice(firstPull,archive).filter(p=>p==='/auth/v1/user'),evidence).toHaveLength(1)
   expect(trace.slice(archive+1).filter(p=>p==='/auth/v1/user'),evidence).toHaveLength(1)
   expect(trace.filter(p=>p==='/auth/v1/token')).toHaveLength(0)
+  expect(trace.filter(p=>p.endsWith('/pull_e4_account_changes')||p.endsWith('/snapshot_e4_account_changes')),evidence).toHaveLength(1)
+
+  // A real reconnect must still fetch changes even though readiness reused
+  // its read. Observe the actual changed purchase, not a green indicator.
+  let pulls=0
+  await page.route(`**${fixturePath}/rest/v1/rpc/pull_e4_account_changes**`,async route=>{
+    pulls++
+    const after=route.request().postDataJSON().p_after
+    await route.fulfill({json:after==='3'?[{event_position:'4',entity:'item',list_id:itemSyncList,
+      entity_id:syncMilk,deleted:false,snapshot:{...syncSnapshot.items[0],purchased:true,version:2}}]:[]})
+  })
+  await fixtureOnline(page,false)
+  await fixtureOnline(page,true)
+  await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeChecked({timeout:REMOTE_UPDATE_TIMEOUT})
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  expect(pulls).toBeGreaterThan(0)
 })

@@ -340,3 +340,33 @@ it('SC-6: empty and rejected pulls leave the cursor usable; data and absence not
     expect(pending.fate).toMatchObject({ nextListId: a, resetViewport: false, notice: { sourceId: item, reason: 'unavailable' } })
   } finally { await storage.close() }
 })
+
+
+it('AR-8.2 distinguishes an applied head from a bounded partial batch or cursor race', async () => {
+  const {storage,rpc,api}=await setup()
+  const caughtUp=vi.fn()
+  try {
+    const filler = (start:number) => Array.from({length:200},(_,i)=>({
+      event_position:String(start+i),entity:'list',entity_id:c,list_id:c,deleted:false,snapshot:list(c)
+    }))
+    // Each fixed batch spans a page boundary. New server history appears
+    // while reading it, so even two completed batches do not reach head.
+    rpc.mockResolvedValueOnce(page(211,filler(11)))
+      .mockResolvedValueOnce(page(211,[rem(211,a)],212))
+      .mockResolvedValueOnce(page(412,filler(212)))
+      .mockResolvedValueOnce(page(412,[rem(412,b,undefined,op2)],413))
+    expect(await pullSemanticAccountFeed(api,storage,account,active,undefined,true,caughtUp)).toBe(true)
+    expect(await storage.readAccountFeedPosition(account)).toBe('412')
+    expect(caughtUp).not.toHaveBeenCalled()
+    rpc.mockResolvedValueOnce(page(413,[rem(413,c)]))
+    const apply=vi.spyOn(storage,'applyAccountFeed').mockResolvedValueOnce(false)
+    expect(await pullSemanticAccountFeed(api,storage,account,active,undefined,true,caughtUp)).toBe(true)
+    expect(caughtUp).not.toHaveBeenCalled()
+    expect(await storage.readAccountFeedPosition(account)).toBe('412')
+    rpc.mockResolvedValueOnce(page(413,[rem(413,c)]))
+    await pullSemanticAccountFeed(api,storage,account,active,undefined,true,caughtUp)
+    expect(caughtUp).toHaveBeenCalledExactlyOnceWith('413')
+    expect(await storage.readAccountFeedPosition(account)).toBe('413')
+    apply.mockRestore()
+  } finally {await storage.close()}
+})

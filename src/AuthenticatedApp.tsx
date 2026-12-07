@@ -41,7 +41,7 @@ import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
 import type { SyncWorkKind } from './data/list-sync-ledger'
 import { createAuthController, type SessionProof } from './data/auth-controller'
-import { createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type SyncPullOutcome } from './data/sync-recovery'
+import { coversReadinessPull, createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type PreparedPull, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
 import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, type VerifiedUser, SessionTimeout, SessionInterrupted } from './data/verified-account'
@@ -167,7 +167,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const deferredCloudRefresh = useRef<string | null>(null)
   const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean, reasons?: number) => void) | undefined>(undefined)
   const recoveryReadyAccount = useRef<string | null>(null)
-  const preparedRecoveryProof = useRef<{ account: string; generation: number; proof: SessionProof } | undefined>(undefined)
+  const preparedRecoveryProof = useRef<{ account: string; generation: number; proof: SessionProof; feed?: PreparedPull } | undefined>(undefined)
+  const feedInvalidation = useRef(0)
   const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
   const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
   const lastCloudCheck = useRef<{ accountId: string; at: number } | undefined>(undefined)
@@ -440,7 +441,22 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           if (selected) await storage.recordAccountSyncContext(currentAccount, selected)
         } catch { /* optional context capture; existing data synchronization remains authoritative */ }
       }
-      const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullSemanticAccountFeed(client,storage,currentAccount,preparationActive,undefined,true)):pullAccountFeed(client, storage, currentAccount, preparationActive))
+      // Only a completed, actually applied feed from this restored workspace
+      // is eligible for the first recovery. The existing boolean contract
+      // alone also accepts a bounded batch or a lost cursor comparison.
+      const canPrepareRead = reused && !restore && startup?.current() &&
+        !await storage.hasAccountSyncWork(currentAccount)
+      const revision = feedInvalidation.current
+      const prepared: { feed?: PreparedPull } = {}
+      const caughtUp = (position: string) => {
+        if (canPrepareRead && preparationCurrent() && startup?.current())
+          prepared.feed = {position, at: Date.now(), revision}
+      }
+      const feed = await (storage.scOrdinary
+        ? serializeAccountItemFlush(storage,currentAccount,()=>pullSemanticAccountFeed(client,storage,currentAccount,preparationActive,undefined,true,caughtUp))
+        : workspaceSemanticFeedEnabled
+          ? pullSemanticAccountFeed(client, storage, currentAccount, preparationActive, undefined, false, caughtUp)
+          : pullLegacyAccountFeed(client, storage, currentAccount, preparationActive, undefined, caughtUp))
       if(storage.scOrdinary&&!feed)throw new ScUpdateRequired()
       if (!preparationActive()) return
       if (feed) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud())
@@ -482,6 +498,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           expectedAccount.current === currentAccount && archiveActionGeneration.current === preparationIntent &&
           navigator.onLine && (scopeGeneration.current === preparationGeneration ||
             (scopeGeneration.current === readyGeneration && activeAccount.current === currentAccount))
+        // The first proof must still match after the feed. A changed token
+        // does not inherit the prepared-read coverage.
+        const coveredFeed = prepared.feed && startup && await startup.matchesSession() && preparationCurrent()
+          ? prepared.feed : undefined
         const handoff: { proof?: SessionProof } = {}
         const confirmed = await controller.recheckSession(currentAccount, handoffCurrent,
           (current, matchesSession) => { handoff.proof = {current, matchesSession} })
@@ -489,7 +509,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (!confirmed || !preparationCurrent()) throw new Error('Account verification changed')
         if (proof && await proof.matchesSession() && preparationCurrent()) {
           markAuthStage('startup_handoff', {code:'prepared'})
-          preparedRecoveryProof.current = {account: currentAccount, generation: readyGeneration, proof}
+          preparedRecoveryProof.current = {account: currentAccount, generation: readyGeneration, proof, feed: coveredFeed}
         } else { markAuthStage('startup_handoff', {code:'not_prepared'}); await verifyAccount() }
       } else if (preparationActive()) await verifyAccount()
       if (preparationActive()) {
@@ -551,6 +571,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
 
   const flushQueued = useCallback((notify = true, verify?: () => Promise<string | null>): Promise<FlushOutcome> | undefined => {
     if (notify) {
+      feedInvalidation.current++
       storage.listSyncLedger.changed()
       setSyncQueueRevision(revision => revision + 1)
     }
@@ -664,6 +685,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     if (!storage.scOrdinary) return flushQueued()
     // Ordinary edits only publish a durable-work hint. The recovery owner
     // selects Push and any required follow-up Pull, never a second full cycle.
+    feedInvalidation.current++
     storage.listSyncLedger.changed()
     setSyncQueueRevision(revision => revision + 1)
     if (client && currentAccount && readyAccount === currentAccount && foreground &&
@@ -936,12 +958,15 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       })
       return task
     }
-    requestCloudRefresh.current = (invalidate = true) => refresh('changed', invalidate)
+    requestCloudRefresh.current = (invalidate = true) => {
+      if (invalidate) feedInvalidation.current++
+      return refresh('changed', invalidate)
+    }
     const stopWatching = watchCloudListChanges(client, accountId, () => {
       if (disposed || activeAccount.current !== accountId) return
       if (requestRecovery.current) requestRecovery.current(false, false, syncReasons.pull)
       else deferredCloudRefresh.current = accountId
-    })
+    }, () => { if (!disposed && activeAccount.current === accountId) feedInvalidation.current++ })
     // Ready-workspace recovery is the initial read owner; watcher hints
     // are genuine invalidations rather than a second readiness read.
     return () => {
@@ -1991,6 +2016,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       setDismissedSyncError(false)
       try {
         let proof: (() => boolean) | undefined
+        let preparedFeed: PreparedPull | undefined
         let confirmed = !full
         if (full && checkingSavedSession) {
           await controller.initialize()
@@ -2003,6 +2029,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
               handoff.proof.current() && await handoff.proof.matchesSession() && valid()) {
             markAuthStage('startup_handoff', {code:'consumed'})
             proof = handoff.proof.current
+            preparedFeed = handoff.feed
             confirmed = true
           } else if (valid()) {
             if (handoff) markAuthStage('startup_handoff', {code:'rejected'})
@@ -2050,6 +2077,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           : canSync() && client ? verifiedAccountId(client, canSync) : null
         if (full) setRecoveryState({ account, status: 'syncing' })
         try {
+        const idleBeforePush = !!preparedFeed && canSync() && !automaticFlushRunning.current.has(account) &&
+          !completionWorkers.current.has(account) && !pullRunningFor.current &&
+          !await storage.hasAccountSyncWork(account)
         const queuedPush = takeQueued(syncReasons.push)
         const needPush = full || !!((reasons | queuedPush) & syncReasons.push)
         let sent = canSync() && needPush ? await latestRecovery.current.flushQueued(false, verify) : undefined
@@ -2060,10 +2090,32 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           const trailing = await push.task
           if (sent !== 'retry' && sent !== 'error') sent = trailing
         }
+        // Recheck local state after the push phase, then consume actual
+        // queued hints. A join/broadcast received during these awaits must
+        // not be treated as part of the earlier read.
+        const idleAfterPush = idleBeforePush && canSync() && !await storage.hasAccountSyncWork(account)
+        const position = idleAfterPush ? await storage.readAccountFeedPosition(account) : undefined
+        const semantic = idleAfterPush && (storage.scOrdinary || workspaceSemanticFeedEnabled)
+          ? await storage.readAccountSemanticState(account) : undefined
         const queuedPull = takeQueued(syncReasons.pull | (full ? syncReasons.full : 0))
         const needPull = full || sent === 'changed' || !!((reasons | queuedPull) & syncReasons.pull)
+        const covered = needPull && coversReadinessPull(preparedFeed, {
+          force, reasons: reasons | queuedPush | queuedPull, revision: feedInvalidation.current, position,
+          idle: !!idleAfterPush && !automaticFlushRunning.current.has(account) && !completionWorkers.current.has(account) &&
+            !pullRunningFor.current && (!storage.scOrdinary && !workspaceSemanticFeedEnabled ||
+              semantic?.evidence?.position === position && semantic?.evidence?.caughtUp === true && semantic?.ready === true),
+          pushDone: sent === 'done' && listWork !== 'retry', current: canSync() && !!proof?.(),
+          deferred: deferredCloudRefresh.current === account, now: Date.now(),
+        })
         if (needPull) retain(syncReasons.pull)
-        const pulled = canSync() && needPull ? await requestCloudRefresh.current?.(false) : undefined
+        let pulled: SyncPullOutcome | undefined
+        if (covered && preparedFeed) {
+          lastCloudCheck.current = {accountId: account, at: preparedFeed.at}
+          setPullState({account, status:'done'})
+          setCloudRefreshStatus('')
+          markSync('pull', 'skipped')
+          pulled = 'done'
+        } else if (canSync() && needPull) pulled = await requestCloudRefresh.current?.(false)
         // A guarded feed confirms status without a second HTTP call. If
         // transport or rights are uncertain, fall back to installation proof.
         if (canSync() && deletionApi) {
@@ -2115,6 +2167,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       }
     }, delayMs => markSync('recovery', 'waiting', { reason: 'retry-delay', delayMs }))
     const request = (force: boolean, workspaceReady = false, reasons: number = syncReasons.full) => {
+      if (force || (reasons & (syncReasons.push | syncReasons.pull))) feedInvalidation.current++
       const state = latestRecovery.current
       const last = lastCloudCheck.current
       const unhealthy = !account || state.pushState?.account !== account || state.pushState.status !== 'done' ||

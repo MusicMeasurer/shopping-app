@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createSyncPullRequests, createSyncRecovery, shouldRecoverSync, syncReasons, type ResumeConditions, type SyncPullOutcome } from './sync-recovery'
+import { coversReadinessPull, createSyncPullRequests, createSyncRecovery, shouldRecoverSync, syncReasons, type ResumeConditions, type SyncPullOutcome } from './sync-recovery'
 
 const healthy: ResumeConditions = {
   force: false, unhealthy: false, pending: false, working: false, deferred: false,
@@ -185,4 +185,15 @@ it('retains accepted and implicit read reasons through a failed or paused pass',
     expect(seen).toEqual([syncReasons.push, syncReasons.push | syncReasons.pull])
     runner.dispose()
   } finally { vi.useRealTimers() }
+})
+
+
+it('AR-8.2 only a complete, current, idle readiness read covers the next Pull',()=>{
+  const prepared={position:'14',revision:2,at:1_000}
+  const ready={force:false,reasons:syncReasons.full as number,revision:2,position:'14',idle:true,pushDone:true,current:true,deferred:false,now:1_100}
+  expect(coversReadinessPull(prepared,ready)).toBe(true)
+  expect(coversReadinessPull(undefined,ready)).toBe(false)
+  for(const changed of [{force:true},{reasons:syncReasons.full|syncReasons.pull},{reasons:syncReasons.full|syncReasons.push},
+    {revision:3},{position:'15'},{position:undefined},{idle:false},{pushDone:false},{current:false},{deferred:true},
+    {now:16_000},{now:999}]) expect(coversReadinessPull(prepared,{...ready,...changed})).toBe(false)
 })
