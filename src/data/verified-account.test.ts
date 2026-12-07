@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { verifiedAccountId } from './verified-account'
+import { verifiedAccountId, checkVerifiedAccountId } from './verified-account'
 
 const id = '123e4567-e89b-42d3-a456-426614174000'
 const other = '223e4567-e89b-42d3-a456-426614174001'
@@ -42,4 +42,36 @@ describe('server-verified account identity', () => {
     expect(await verifiedAccountId(client)).toBeNull()
     expect(getUser).not.toHaveBeenCalled()
   })
+})
+
+
+it('AR-6 applies one deadline to direct verification and retries without joining an expired proof',async()=>{
+  vi.useFakeTimers()
+  try{
+    const {client,getUser}=clientWithUser(id)
+    let finishRead!: (value:Awaited<ReturnType<typeof client.auth.getSession>>)=>void
+    let finishProof!: (value:{data:{user:{id:string}|null};error:null})=>void
+    vi.mocked(client.auth.getSession).mockImplementationOnce(()=>new Promise(resolve=>{finishRead=resolve}))
+    getUser.mockImplementationOnce(()=>new Promise(resolve=>{finishProof=resolve}))
+    const pending=expect(checkVerifiedAccountId(client)).rejects.toMatchObject({name:'TimeoutError'})
+    await vi.advanceTimersByTimeAsync(12_000)
+    finishRead({data:{session:{user:{id},access_token:'token'}},error:null} as never)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getUser).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(3_000)
+    await pending
+    await expect(checkVerifiedAccountId(client)).resolves.toBe(id)
+    finishProof({data:{user:null},error:null})
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getUser).toHaveBeenCalledTimes(2)
+  }finally{vi.useRealTimers()}
+})
+
+it('AR-6 distinguishes revoked session from temporary transport error',async()=>{
+  const {client,getUser}=clientWithUser(id)
+  vi.mocked(client.auth.getSession).mockResolvedValueOnce({data:{session:null},error:{message:'unavailable',status:503}} as never)
+  await expect(checkVerifiedAccountId(client)).rejects.toMatchObject({status:503})
+  vi.mocked(client.auth.getSession).mockResolvedValueOnce({data:{session:null},error:{message:'revoked',code:'refresh_token_not_found'}} as never)
+  await expect(checkVerifiedAccountId(client)).resolves.toBeNull()
+  expect(getUser).not.toHaveBeenCalled()
 })

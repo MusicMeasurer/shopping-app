@@ -677,3 +677,128 @@ it('does not reopen an invalidated session while its independent deletion proof 
   expect(views.at(-1)).toEqual({status:'account',accountId:id})
   controller.dispose()
 })
+
+
+describe('AR-6 shared deadline and late completion', () => {
+  it('uses one budget across session read and verification, fences late proof and retries immediately', async () => {
+    vi.useFakeTimers()
+    try {
+      const fake = fakeClient(session)
+      let finishRead!: (value: Awaited<ReturnType<AuthClient['getSession']>>) => void
+      let finishIdentity!: (value: string | null) => void
+      const views: AuthView[] = []
+      fake.client.getSession = vi.fn<AuthClient['getSession']>()
+        .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+        .mockResolvedValue({data:{session},error:null})
+      const verify = vi.fn((_candidate: SessionCandidate, _current?: () => boolean) => Promise.resolve<string|null>(id))
+        .mockImplementationOnce(() => new Promise(resolve => { finishIdentity = resolve }))
+      const controller = createAuthController(fake.client, v => views.push(v), undefined, verify)
+      const pending = expect(controller.confirmSession(id)).rejects.toMatchObject({name:'TimeoutError'})
+      await vi.advanceTimersByTimeAsync(12_000)
+      finishRead({data:{session},error:null})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(verify).toHaveBeenCalledOnce()
+      expect(verify.mock.calls[0][1]?.()).toBe(true)
+      await vi.advanceTimersByTimeAsync(3_000)
+      await pending
+      expect(verify.mock.calls[0][1]?.()).toBe(false)
+      expect(views).toEqual([])
+      await expect(controller.confirmSession(id)).resolves.toBe(id)
+      finishIdentity(null)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(views).toEqual([{status:'account',accountId:id}])
+      expect(verify).toHaveBeenCalledTimes(2)
+      controller.dispose()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('does not start identity proof after a timed-out session read or authorize a suspended action', async () => {
+    vi.useFakeTimers()
+    try {
+      const fake = fakeClient(session)
+      let finishRead!: (value: Awaited<ReturnType<AuthClient['getSession']>>) => void
+      fake.client.getSession = vi.fn<AuthClient['getSession']>()
+        .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+        .mockResolvedValue({data:{session},error:null})
+      const verify = vi.fn(async () => id)
+      const views: AuthView[] = []
+      const controller = createAuthController(fake.client, v=>views.push(v), undefined, verify)
+      const pending = expect(controller.confirmSession(id)).rejects.toMatchObject({name:'TimeoutError'})
+      await vi.advanceTimersByTimeAsync(15_000)
+      await pending
+      finishRead({data:{session},error:null})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(verify).not.toHaveBeenCalled()
+      expect(views).toEqual([])
+      let current = true
+      let finishProof!: (value: string) => void
+      verify.mockImplementationOnce(() => new Promise(resolve=>{finishProof=resolve}))
+      const interrupted = expect(controller.confirmSession(id,()=>current)).rejects.toBeDefined()
+      await vi.advanceTimersByTimeAsync(0)
+      current=false
+      finishProof(id)
+      await interrupted
+      expect(views).toEqual([])
+      await expect(controller.confirmSession(id)).resolves.toBe(id)
+      controller.dispose()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('finishes a definitive revocation at the deadline without accepting a late deletion callback', async () => {
+    vi.useFakeTimers()
+    try {
+      const fake=fakeClient(session)
+      const views: AuthView[]=[]
+      let finish!: ()=>void
+      const probe=vi.fn((_id:string,_current:()=>boolean)=>new Promise<void>(resolve=>{finish=resolve}))
+      const invalid=vi.fn()
+      const controller=createAuthController(fake.client,v=>views.push(v),undefined,async()=>id,undefined,invalid,{beforeInvalidation:probe})
+      await controller.initialize()
+      vi.mocked(fake.client.getSession).mockResolvedValueOnce({data:{session:null},error:{message:'revoked',code:'refresh_token_not_found'}})
+      const pending=controller.recheckSession(id)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(probe).toHaveBeenCalledOnce()
+      expect(invalid).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(await pending).toBe(false)
+      expect(probe.mock.calls[0][1]()).toBe(false)
+      expect(controller.status()).toBe('guest')
+      await controller.confirmSession(id)
+      finish()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(views.at(-1)).toEqual({status:'account',accountId:id})
+      controller.dispose()
+    } finally {vi.useRealTimers()}
+  })
+
+  it('ignores a late abandoned logout after successful retry and a new confirmed session', async () => {
+    vi.useFakeTimers()
+    try {
+      const fake=fakeClient(session)
+      let finish!: (value:{error:null})=>void
+      const values=new Map<string,string>()
+      const guard=createSignOutGuard({getItem:key=>values.get(key)??null,setItem:(key,value)=>{values.set(key,value)},removeItem:key=>{values.delete(key)}})
+      fake.client.signOut=vi.fn<AuthClient['signOut']>()
+        .mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+        .mockResolvedValue({error:null})
+      const oldSuccess=vi.fn(), retrySuccess=vi.fn()
+      const views:AuthView[]=[]
+      const controller=createAuthController(fake.client,v=>views.push(v),guard,async candidate=>candidate.user.id)
+      await controller.initialize()
+      const first=expect(controller.signOut('local',oldSuccess)).rejects.toThrow('Sign-out timed out')
+      await vi.advanceTimersByTimeAsync(12_000)
+      await first
+      expect(guard.isPending()).toBe(true)
+      await controller.signOut('local',retrySuccess)
+      expect(retrySuccess).toHaveBeenCalledOnce()
+      vi.mocked(fake.client.getSession).mockResolvedValue({data:{session:{...session,user:{id:secondId},access_token:'next'}},error:null})
+      await controller.confirmSession(secondId)
+      finish({error:null})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(oldSuccess).not.toHaveBeenCalled()
+      expect(guard.isPending()).toBe(false)
+      expect(views.at(-1)).toEqual({status:'account',accountId:secondId})
+      controller.dispose()
+    } finally {vi.useRealTimers()}
+  })
+})

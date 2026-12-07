@@ -1595,3 +1595,37 @@ test('AR-5 explicitly transfers a single archive from local mode with a retained
   expect(sent[0]).toMatchObject({p_account:accountId,p_snapshot:{lists:[],items:[],archives:[{items:[{name:'Перенесённая история AR-5'}]}]}})
   expect(calls.slice(before).filter(c=>/push_e4_account_changes|pull_e4_account_changes|snapshot_e4_account_changes|\/auth\/v1\/logout|account_deletion_installation_status/.test(c.path))).toEqual([])
 })
+
+
+test('AR-6 linked activation cannot start Auth after its shared status deadline',async({page})=>{
+  const calls=await openItemSyncFixture(page)
+  const profile=page.locator('.profile-menu-trigger')
+  await expect(profile.locator('[data-sync]')).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await profile.click()
+  await page.getByRole('button',{name:'Локальный профиль Мои покупки',exact:true}).click()
+  await expect(profile).toHaveAttribute('data-profile-mode','local')
+  await page.clock.install()
+  let observed=false,release!:()=>void
+  const held=new Promise<void>(resolve=>{release=resolve})
+  await page.route(`**${fixturePath}/rest/v1/rpc/account_deletion_installation_status`,async route=>{
+    observed=true
+    await held
+    await route.fulfill({json:'active'}).catch(()=>{})
+  })
+  const before=calls.length
+  try{
+    await profile.click()
+    await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+    await expect.poll(()=>observed).toBe(true)
+    await page.clock.runFor(15_100)
+    await expect(page.getByRole('dialog',{name:'Вход в аккаунт'})).toBeVisible({timeout:AUTH_TIMEOUT})
+    release()
+    await page.clock.runFor(200)
+    expect(calls.slice(before).filter(c=>c.path==='/auth/v1/user'||c.path==='/auth/v1/token')).toEqual([])
+    await expect(profile).not.toHaveAttribute('data-profile-mode','cloud')
+    await page.unroute(`**${fixturePath}/rest/v1/rpc/account_deletion_installation_status`)
+    await page.getByLabel('Пароль',{exact:true}).fill(password)
+    await page.getByRole('button',{name:'Войти',exact:true}).click()
+    await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
+  }finally{release()}
+})

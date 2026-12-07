@@ -88,3 +88,20 @@ it('AR-2 creates no SDK or transport before a permitted workspace action', () =>
   expect(fetcher).not.toHaveBeenCalled()
   expect(createDeferredWorkspaceClient(undefined,undefined)).toBeNull()
 })
+
+
+it('AR-6 rejects successful headers delivered after an abort instead of accepting a stale response', async()=>{
+  const deadline=new AbortController()
+  const spy=vi.spyOn(AbortSignal,'timeout').mockReturnValue(deadline.signal)
+  let respond!: (value:Response)=>void
+  const fetcher=vi.fn<typeof fetch>(()=>new Promise(resolve=>{respond=resolve}))
+  try{
+    const bounded=fetchWithCloudTimeout('https://example.supabase.co',fetcher)
+    const pending=expect(bounded('https://example.supabase.co/auth/v1/user')).rejects.toMatchObject({name:'TimeoutError'})
+    deadline.abort(new DOMException('timeout','TimeoutError'))
+    const response=new Response('not read')
+    respond(response)
+    await pending
+    expect(response.bodyUsed).toBe(false)
+  }finally{spy.mockRestore()}
+})

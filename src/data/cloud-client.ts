@@ -31,7 +31,10 @@ export function fetchWithCloudTimeout(authOrigin: string, fetcher: typeof fetch)
     const timeout = AbortSignal.timeout(timeoutMs)
     const signal = inheritedSignal ? AbortSignal.any([inheritedSignal, timeout]) : timeout
     const endpoint = diagnosticEndpoint(url)
-    if (!endpoint) return fetcher(input, { ...init, signal })
+    if (!endpoint) return fetcher(input, { ...init, signal }).then(response => {
+      signal.throwIfAborted()
+      return response
+    })
     const request = nextAuthRequest()
     const started = performance.now()
     const fields = () => ({ request, endpoint, elapsedMs: Math.max(0, Math.round(performance.now() - started)) })
@@ -47,6 +50,9 @@ export function fetchWithCloudTimeout(authOrigin: string, fetcher: typeof fetch)
     }
     try {
       return fetcher(input, { ...init, signal }).then(response => {
+        // A transport that resolves after abort (including a late WebKit
+        // callback) must not deliver successful headers to the SDK.
+        if (signal.aborted) return failure(signal.reason)
         markAuthTransport('fetch_headers', { ...fields(), status: response.status })
         return response
       }, failure)

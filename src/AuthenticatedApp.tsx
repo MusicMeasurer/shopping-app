@@ -44,7 +44,7 @@ import { createAuthController } from './data/auth-controller'
 import { createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
-import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionIdentity } from './data/verified-account'
+import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionIdentity, withSessionBudget, SessionTimeout, SessionInterrupted } from './data/verified-account'
 import type { AuthView } from './data/auth-view'
 import { accountIdFromSessionCandidate, type SessionCandidate } from './data/auth-scope'
 
@@ -80,12 +80,17 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const { check: checkDeletedAccount, checkStatus: checkDeletionStatus, markConfirmed: markDeletionConfirmed,
     watch: watchDeletion, api: deletionApi } = deletion
   const deletionActivation = useRef<{ account: string; task: Promise<boolean> } | undefined>(undefined)
-  const checkActivation = useCallback((account: string) => {
+  const checkActivation = useCallback((account: string, current: () => boolean = () => true) => {
     if (deletionActivation.current?.account === account) return deletionActivation.current.task
-    const task = checkDeletedAccount(account)
+    const task = checkDeletionStatus(account, current).then(status => {
+      // Do not let an expired activation probe authorize a later SDK read.
+      // A late positive deletion proof still cleans its own UUID in the hook.
+      if (!current() && deletionActivation.current?.task === task) deletionActivation.current = undefined
+      return status === 'deleted'
+    })
     deletionActivation.current = { account, task }
     return task
-  }, [checkDeletedAccount])
+  }, [checkDeletionStatus])
   const [deleteDialogAccount, setDeleteDialogAccount] = useState<string | null>(null)
   const [deletionNotice, setDeletionNotice] = useState(false)
   const [controller, setController] = useState<Controller | null>(null)
@@ -113,7 +118,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   useEffect(() => {
     const update = () => {
       const shown = document.visibilityState === 'visible'
-      if (!shown) { scopeGeneration.current++; activeAccount.current = null; controller?.setAutomatic(false) }
+      if (!shown) { scopeGeneration.current++; archiveActionGeneration.current++; activeAccount.current = null; controller?.setAutomatic(false) }
       setWorkspaceCloudActive(client, !localBrowsingRef.current && shown)
       setForeground(shown)
     }
@@ -304,7 +309,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     retryProfilePreparation.current = null
     markAuthStage('profile_open_start')
     const verifyAccount = async () => {
-      if (await checkVerifiedAccountId(client) !== currentAccount) throw new Error('Account verification changed')
+      if (await checkVerifiedAccountId(client, () => !cancelled && permitsCloud()) !== currentAccount) throw new Error('Account verification changed')
     }
     void (async () => {
       await verifyAccount()
@@ -453,13 +458,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const automaticFlushRunning = useRef(new Map<string, { generation: number; task: Promise<FlushOutcome> }>())
   const flushRequested = useRef(new Map<string, number>())
   async function flushScWorkspace(accountId:string,connection:SupabaseClient,stillActive:()=>boolean,onlyListId?:string,onlyItemId?:string,
-    verify:()=>Promise<string|null>=()=>verifiedAccountId(connection)){
+    verify:()=>Promise<string|null>=()=>verifiedAccountId(connection,stillActive)){
     if(!await admitScPush(storage,accountId,stillActive,verify,!!(onlyListId||onlyItemId)))return false
     let reconciled=false
     try{
       if(!onlyListId&&!onlyItemId){
         await syncScGuestImports(storage,connection,accountId,stillActive,
-          async()=>stillActive()&&await verifiedAccountId(connection)===accountId,()=>{reconciled=true})
+          async()=>stillActive()&&await verifiedAccountId(connection,stillActive)===accountId,()=>{reconciled=true})
         if(stillActive()&&!(await storage.readGuestImports(accountId)).length)setTransferError('')
       }else await flushScOrdinary(storage,connection,accountId,stillActive,()=>{reconciled=true},onlyListId,onlyItemId)
       return reconciled
@@ -614,11 +619,13 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       setView({ status:'checking' })
     }
     const next = createAuthController({
-      getSession: async () => {
+      getSession: async (current = () => true) => {
         const expected = expectedAccount.current
-        if (!localBrowsingRef.current && expected && await checkActivation(expected))
+        if (!localBrowsingRef.current && expected && await checkActivation(expected, current))
           return { data: { session: null }, error: null }
-        const result = await readCloudSession(client.auth)
+        if (!current()) throw new SessionInterrupted()
+        const result = await readCloudSession(client.auth, current)
+        if (!current()) throw new SessionInterrupted()
         return { data: { session: result.data.session as SessionCandidate | null }, error: result.error }
       },
       onAuthStateChange: callback => client.auth.onAuthStateChange((event, session) => callback(event, session as SessionCandidate | null)),
@@ -645,16 +652,17 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setLinkedLoginRequired(null)
         setSessionInvalid(false)
       }
-    }, guard, async session => {
+    }, guard, async (session, current = () => true) => {
       const id = session.user?.id?.toLowerCase()
-      const allowed = () => permitsCloud() && (localBrowsingRef.current || !expectedAccount.current || id === expectedAccount.current)
-      if (!allowed()) return null
+      const allowed = () => current() && permitsCloud() && (localBrowsingRef.current || !expectedAccount.current || id === expectedAccount.current)
+      if (!allowed()) throw new SessionInterrupted()
       if (id && await storage.isDeletedAccount(id)) return null
-      if (!allowed()) return null
-      if (id && !localBrowsingRef.current && id === expectedAccount.current && await checkActivation(id)) return null
-      if (!allowed()) return null
-      const confirmed = await verifySessionIdentity(client, session)
-      return allowed() ? confirmed : null
+      if (!allowed()) throw new SessionInterrupted()
+      if (id && !localBrowsingRef.current && id === expectedAccount.current && await checkActivation(id, allowed)) return null
+      if (!allowed()) throw new SessionInterrupted()
+      const confirmed = await verifySessionIdentity(client, session, allowed)
+      if (!allowed()) throw new SessionInterrupted()
+      return confirmed
     }, async session => {
       if (guard.isPending()) return null
       const id = session.user?.id?.toLowerCase()
@@ -1196,12 +1204,19 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const account = profile.cloudAccountId
     if (!account || !controller || busy) return
     enterLocalWorkspace()
+    const action = ++archiveActionGeneration.current
+    const actionCurrent = () => action === archiveActionGeneration.current && document.visibilityState === 'visible'
     setBusy(true)
     const release = beginCloudAction()
     try {
-      if (await checkActivation(account)) { setDeletionNotice(true); return }
       try {
-        await controller.confirmSession(account)
+        const deleted = await withSessionBudget(async current => {
+          if (await checkActivation(account, current)) return true
+          if (!current()) throw new SessionTimeout()
+          await controller.confirmSession(account, current)
+          return false
+        }, actionCurrent)
+        if (deleted) { setDeletionNotice(true); return }
       } catch {
         // A saved session is a candidate, not an authorization. Never
         // replace it on a mere profile selection or expose another UUID.
@@ -1257,7 +1272,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const target = profile?.cloudAccountId
     const address = (target ? profile.login ?? '' : email).trim()
     if (!address) { setError('Не удалось определить email этого профиля.'); return }
-    archiveActionGeneration.current++
+    const action = ++archiveActionGeneration.current
+    const actionCurrent = () => action === archiveActionGeneration.current && document.visibilityState === 'visible'
+    const assertCurrent = () => { if (!actionCurrent()) throw new SessionInterrupted() }
     localReturnProfile.current = profile?.id
     setBusy(true)
     setError('')
@@ -1266,16 +1283,18 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     const release = beginCloudAction()
     try {
       deletionActivation.current = undefined
-      if (target && await checkActivation(target)) {
-        setDeletionNotice(true)
-        return
-      }
+      // Resolve the target deletion status and saved session under one
+      // pre-credential budget. The user's password and later replacement
+      // of a distinct session are separate explicit actions.
+      const saved = await withSessionBudget(async current => {
+        if (target && await checkActivation(target, current)) return null
+        if (!current()) throw new SessionInterrupted()
+        return readCloudSession(client.auth, current)
+      }, actionCurrent)
+      if (!saved) { setDeletionNotice(true); return }
       const previousCopies = !target && deletionApi ? (await storage.readLocalProfiles())?.profiles.filter(row =>
         row.cloudAccountId && row.login?.trim().toLowerCase() === address.toLowerCase()) ?? [] : []
-      // Cold local startup intentionally did not read the SDK. At this
-      // explicit action, establish whether a previous session must be
-      // preserved until the replacement credentials have been validated.
-      const saved = await readCloudSession(client.auth)
+      assertCurrent()
       if (saved.error && !invalidSession(saved.error)) throw saved.error
       const previousAccount = accountIdFromSessionCandidate(saved.data.session as SessionCandidate | null) ?? sessionAccount
       offerTransfer.current = !target
@@ -1286,7 +1305,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         if (!isolated) throw new Error('Подключение к аккаунту недоступно.')
         // Validate credentials before replacing the currently authorized session.
         markAuthStage('credentials_requested')
-        const { data, error: credentialsError } = await isolated.auth.signInWithPassword({ email: address, password })
+        const { data, error: credentialsError } = await withSessionBudget(() => isolated.auth.signInWithPassword({ email: address, password }), actionCurrent)
+        assertCurrent()
         if (credentialsError) throw credentialsError
         markAuthStage('credentials_accepted')
         submittingCredentials = false
@@ -1296,15 +1316,16 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         for (const copy of previousCopies) {
           const old = copy.cloudAccountId!
           if (old === newAccount) {
-            if (await checkActivation(old)) throw new Error('Облачный аккаунт удалён.')
+            if (await withSessionBudget(current => checkActivation(old, current), actionCurrent)) throw new Error('Облачный аккаунт удалён.')
             continue
           }
           // Credentials have proved the new UUID. A same-email copy belongs
           // to the old UUID, never merge it into the new account.
-          if (await checkDeletionStatus(old) !== 'deleted' ||
+          if (await withSessionBudget(current => checkDeletionStatus(old, current), actionCurrent) !== 'deleted' ||
               (await storage.readLocalProfiles())?.profiles.some(row => row.cloudAccountId === old))
             throw new Error('Не удалось подтвердить удаление прежнего аккаунта. Его локальные данные сохранены. Повторите вход позже.')
         }
+        assertCurrent()
         const checkedActivation = deletionActivation.current as { account: string; task: Promise<boolean> } | undefined
         selectLocalBrowsing(true)
         if (checkedActivation?.account === newAccount) deletionActivation.current = checkedActivation
@@ -1317,17 +1338,23 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             throw cause
           }
         }
-        const result = await client.auth.setSession({
-          access_token: data.session.access_token, refresh_token: data.session.refresh_token,
-        })
-        if (result.error) throw result.error
-        if (result.data.user?.id !== data.user.id) throw new Error('Не удалось подтвердить сессию. Повторите вход.')
-        markAuthStage('linked_session_set')
-        await controller.confirmSession(data.user.id.toLowerCase())
+        assertCurrent()
+        const credentials = data.session
+        await withSessionBudget(async current => {
+          const result = await client.auth.setSession({
+            access_token: credentials.access_token, refresh_token: credentials.refresh_token,
+          })
+          if (!current()) throw new SessionInterrupted()
+          if (result.error) throw result.error
+          if (result.data.user?.id !== newAccount) throw new Error('Не удалось подтвердить сессию. Повторите вход.')
+          markAuthStage('linked_session_set')
+          await controller.confirmSession(newAccount, current)
+        }, actionCurrent)
       } else {
-        await controller.signIn(address, password)
+        await controller.signIn(address, password, actionCurrent)
         submittingCredentials = false
       }
+      assertCurrent()
       setPassword('')
       expectedAccount.current = verifiedSessionAccount.current
       selectLocalBrowsing(false)
@@ -1336,6 +1363,8 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       offerTransfer.current = false
       if (isAuthApiError(cause) && cause.code === 'invalid_credentials') {
         setError('Неверный email или пароль.')
+      } else if (cause instanceof SessionTimeout) {
+        setError('Не удалось вовремя подтвердить сессию. Проверьте подключение и повторите вход.')
       } else if (!navigator.onLine || isAuthRetryableFetchError(cause)) {
         setError('Не удалось подключиться. Проверьте интернет и повторите вход.')
       } else {
@@ -1937,7 +1966,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         // Transfer-specific and post-archive checks remain independent.
         let cycleOpen = true
         const verify = async () => canSync() && cycleOpen && proof?.() ? account
-          : canSync() && client ? verifiedAccountId(client) : null
+          : canSync() && client ? verifiedAccountId(client, canSync) : null
         if (full) setRecoveryState({ account, status: 'syncing' })
         try {
         const queuedPush = takeQueued(syncReasons.push)
@@ -2167,14 +2196,14 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (!(await storage.readGuestImports(account)).some(batch => batch.archiveOnly && batch.operationId === operationId) || !stillActive()) return
       if (await storage.isDeletedAccount(account) || !stillActive()) return
       release = beginCloudAction()
-      const saved = await readCloudSession(client.auth)
+      const saved = await readCloudSession(client.auth, stillActive)
       if (!stillActive() || saved.error || accountIdFromSessionCandidate(saved.data.session as SessionCandidate | null) !== account) return
       matchingSession = true
       const verify = async () => {
         if (!stillActive() || await storage.isDeletedAccount(account) || !stillActive()) return false
         const registry = await storage.readLocalProfiles()
         if (!stillActive() || !registry?.profiles.some(row => row.cloudAccountId === account)) return false
-        return await verifiedAccountId(client) === account && stillActive()
+        return await verifiedAccountId(client, stillActive) === account && stillActive()
       }
       const reconciled = () => {
         if (stillActive()) {
