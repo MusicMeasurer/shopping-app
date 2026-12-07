@@ -406,3 +406,34 @@ HTTP считался от начала сценария до 650 мс зати�
 - Exact [4c46fd5 CI 47923747596](https://github.com/MusicMeasurer/shopping-app/actions/runs/47923747596): 675 unit + 6 skips, 53 E4, account-email step 7 38/38; step 8 SC fail на HTTP budget expired linked. Iteration1: cold-cloud 7 HTTP/3 Auth/1 Pull (UI 347ms, done 459ms), cold-local 0 HTTP/WS (UI 95ms), linked 7/3/1, linked-refresh 9/3/1 (2 installation_status, 1 token), cold-cloud-offline 0/0 (UI 125ms), cold-linked-offline 0/0 (UI 248ms to offline mode), deleted-active-list 10 HTTP (startup 7 + 3 actual write; hold Pull, disabled input, semantic notice, no old list, actual item only in remaining list), success. Не считать 3 repetitions выполненными; assert fail после iteration1.
 - Exact [09e9493 CI 47924634905](https://github.com/MusicMeasurer/shopping-app/actions/runs/47924634905): 675 unit + 6 skips, E4 success, account-email 38/38; SC step 8 fail после iteration1. Cold 7/3/1 (UI 282ms), cold local 0, linked 8/3/1, refresh 9/3/1 (по одному лишнему installation_status), оба offline 0 HTTP/WS, deleted list actual success (10 HTTP total). Дублирование осталось в overlap runner fallback, не в Auth proof. [Exact Hosted 47924634821](https://github.com/MusicMeasurer/shopping-app/actions/runs/47924634821/job/146996536885): sc job success, steps 3 exact guard/6 real HTTP success, 1/1 no skips, fixture 9bf56fb9-12a5-412f-a3e0-5d4f18771b78; v2 skipped by design. Incompatible protocol, exact replay, feed, archive, A/B passed. Не зачтён на новом продуктовом SHA.
 - 773a9f50fe7bb096fef9e97cd2991e7ad8866d1a: исправлен overlap status; повтор exact CI/SC/Hosted запущен. Итог не подтверждён на момент записи. Локальные и isolated проверки не запускались: DNS, psql unavailable; неизменный SQL proof применим в прежнем объёме. Физическая приёмка отдельно.
+
+
+<a name="ar101-accepted-ci-20261208"></a>
+
+## 08.12 · AR-10.1 — итоговые доказательства
+
+Exact [773a9f5](https://github.com/MusicMeasurer/shopping-app/commit/773a9f50fe7bb096fef9e97cd2991e7ad8866d1a), [CI 47925356625](https://github.com/MusicMeasurer/shopping-app/actions/runs/47925356625): unit-and-build job 146999118607 success (675/6, build success), E4 WebKit job 146999117968 success (53/53), account-email job 146999118685 success (step 7 38/38; step 8 SC loopback success, 21 traces). [Exact Hosted 47925356560](https://github.com/MusicMeasurer/shopping-app/actions/runs/47925356560/job/146999117688), SC job 146999117688 steps 3 exact guard / 6 real HTTP success, 1/1 no skips, fixture bdf00fe8-1610-4264-b202-8872ddbf1866; incompatible protocol, exact replay, feed, archive and A/B passed. v2 skipped by design. Локально Git DNS недоступен, PostgreSQL отсутствует; прежние isolated SQL server guarantees не изменены и применимы в своём прежнем объёме. Новый isolated SQL не запускался; новый exact Hosted не зачёт прежнего запуска.
+
+| Критерий прежней матрицы | Доказательство |
+|---|---|
+| Независимые local UI / server admission | WebKit held Pull и post-Pull Auth, один DOM input, cold dormant candidate unit no SDK/no proof; SC cold readiness и actual deleted-list fixture. |
+| One-shot максимум 3s, offline сразу, no rearm | AR-6 held status 3100ms и expired 15s no late Auth; cold A→local→A offline release; AR-7/8 reconnect; SC cold input ready до 3s все 3. |
+| Навигация, late responses, known revoke/deletion | WebKit A→local→A два живых activation scopes, прежние SYNC-RECOVERY late/revoke/queue, unit exact UUID/guard; все 38. |
+| Удалённый активный список | SC held feed/disabled input, actual deletion notice, old list absent, add only to remaining list 3/3. |
+| HTTP baseline | SC 21/21, таблица ниже; холодный локальный запуск и обе offline activation 0 HTTP/WS; прежние AR-2/8 regression successful. |
+| Retry только SyncWorkspace | SYNC-RECOVERY и failed preparation test сохраняют UI, retry/смена профиля в новом пути; без доказанной копии safe fallback return. |
+| Итоговый CI/Hosted | Exact jobs/steps выше; без изменения SQL/managed schema/production. |
+
+Три повторения каждого сценария на одном SHA, SC flags, прежний 45ms loopback server/WebKit iPhone13, [полные JSONL-трассы](ar101/activation.jsonl). UI: cold navigation — обнаружение enabled input; linked online — cloud mode, linked offline — offline mode (не сравнивать напрямую с cold input); deleted list — полный сценарий включая запись, UI latency не измерялась. Время loopback не физическая задержка устройства/Supabase.
+
+| Сценарий | HTTP (3/3) | GET user | Pull/snapshot | Refresh | UI ms (3 повтора) | Done ms (3 повтора) |
+|---|---:|---:|---:|---:|---|---|
+| cold-cloud | 7 | 3 | 1 | 0 | 267/271/279 | 361/357/357 |
+| cold-local | 0 | 0 | 0 | 0 | 66/63/63 | 86/80/79 |
+| linked | 7 | 3 | 1 | 0 | 440/417/418 | 443/445/441 |
+| linked-refresh | 8 | 3 | 1 | 1 | 448/423/463 | 469/437/469 |
+| cold-cloud-offline | 0 | 0 | 0 | 0 | 68/90/77 | 83/101/98 |
+| cold-linked-offline | 0 | 0 | 0 | 0 | 163/137/159 | 170/149/166 |
+| deleted-active-list (startup+write) | 10 | 4 | 2 | 0 | — | 691/695/712 |
+
+SC бюджет не расширен; при здоровом cold/linked сохранён 7/3/1, refresh ровно +1. Для offline и cold-local также 0 WS. Все критерии AR-10.1 закрыты в автоматическом объёме; физическая приёмка и AR-10.4 общий контроль остаются по плану.
