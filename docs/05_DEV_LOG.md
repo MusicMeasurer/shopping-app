@@ -2,6 +2,8 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
+[AR-10.1 частично](archive/2026-W50/DEVELOPMENT.md#ar101-checkpoint-20261207): 5eb1b284, CI 3/3.
+
 ## 07.12 · AR-9
 
 [AR-9.1 аудит](archive/2026-W50/DEVELOPMENT.md#ar91-audit-20261207) на c08099a; [AR-9.2 принята](archive/2026-W50/DEVELOPMENT.md#ar92-accepted-20261207) на d00facf: 36 трасс, выбор профиля 12→7 HTTP/7→3 Auth, CI 3/3, Hosted/isolated эквивалентны. [AR-9 завершён автоматически](archive/2026-W50/TEST_RESULTS.md#ar94-final-20261207) на 3ab3ae4. [Серверный обмен](02_ARCHITECTURE.md#server-exchange-20261207). [Полигон 3ab3ae4](archive/2026-W50/DEVELOPMENT.md#ar94-preview-20261207) подтверждён HTTP; [iPhone: P2 согласован, план AR-10](archive/2026-W50/DEVELOPMENT.md#ar10-plan-20261207).
