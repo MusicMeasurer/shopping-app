@@ -299,6 +299,10 @@ jobs:
           SYNC_SC_IMPORT: '1'
           SYNC_SC_FINAL: '1'
         run: npx playwright test tests/list-intent-sql.spec.ts --project=iphone-webkit --workers=1 --grep 'SC-(3|4|5):|SC-8[.]1:'
+      - name: AR-4 deletion compatibility and no reminders on isolated 065
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -f cloud/drafts/066_ar4_deletion_reminders_disabled_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/recovery/test_ar4_deletion_policy.sql
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

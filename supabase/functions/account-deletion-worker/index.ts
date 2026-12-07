@@ -69,34 +69,17 @@ Deno.serve(async request => {
     ? Promise.allSettled(Array.from({ length: 4 }, () => sendRegistrationMail()))
     : Promise.resolve([])
 
-  const deliveries = await Promise.allSettled((data as MailJob[]).map(async job => {
-    const codeMail = job.kind === 'code'
-    if (!codeMail) {
-      const reserved = await client.rpc('reserve_account_deletion_reminder', { p_job: job.id, p_lease: lease })
-      if (reserved.error) throw new Error('Reservation not confirmed')
-      if (reserved.data !== true) return
-    }
-
-    try {
-      await smtp.sendMail({
-        from: { name: 'ShoppingApp', address: sender },
-        to: job.email,
-        messageId: '<shoppingapp-deletion-' + job.id + '@gmail.com>',
-        subject: codeMail ? 'Код удаления аккаунта ShoppingApp' : 'Удалённый аккаунт ShoppingApp',
-        text: codeMail
-          ? 'Код подтверждения удаления аккаунта: ' + job.code + '. Он действует 10 минут. Если вы не запрашивали удаление, проигнорируйте письмо.'
-          : 'Аккаунт удалён. Некоторые устройства ещё не подтвердили очистку локальных данных. Откройте ShoppingApp с интернетом на этих устройствах.',
-      })
-    } catch (cause) {
-      const failure = cause as { responseCode?: number; command?: string }
-      const explicitlyRejected = typeof failure.responseCode === 'number' &&
-        failure.responseCode >= 400 && failure.responseCode < 600
-      const beforeMessage = ['CONN', 'AUTH', 'MAIL FROM', 'RCPT TO'].includes(failure.command ?? '')
-      if (!codeMail && (explicitlyRejected || beforeMessage))
-        await client.rpc('retry_rejected_account_deletion_reminder', { p_job: job.id, p_lease: lease })
-      throw new Error('Delivery not confirmed')
-    }
-
+  // Old DBs may still return reminder jobs until the reviewed cutover.
+  // Never send them. Registration and deletion codes keep their old path.
+  const deliveries = await Promise.allSettled((data as MailJob[]).filter(job => job.kind === 'code').map(async job => {
+    if (typeof job.code !== 'string' || !/^\d{6}$/.test(job.code)) throw new Error('Invalid deletion code mail')
+    await smtp.sendMail({
+      from: { name: 'ShoppingApp', address: sender },
+      to: job.email,
+      messageId: '<shoppingapp-deletion-' + job.id + '@gmail.com>',
+      subject: 'Код удаления аккаунта ShoppingApp',
+      text: 'Код подтверждения удаления аккаунта: ' + job.code + '. Он действует 10 минут. Если вы не запрашивали удаление, проигнорируйте письмо.',
+    })
     const result = await client.rpc('complete_account_deletion_mail', { p_job: job.id, p_lease: lease })
     if (result.error) throw new Error('Mail acknowledgment failed')
   }))
