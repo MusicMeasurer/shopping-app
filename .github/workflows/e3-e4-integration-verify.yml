@@ -72,3 +72,13 @@ jobs:
         run: |
           npm run build -- --emptyOutDir --outDir ar92-sc-dist
           node scripts/ar92-activation-benchmark.mjs
+
+      - name: AR-10.2 SC linked consent and activation evidence
+        if: contains(github.event.head_commit.message, '[run ar102 trace]')
+        env:
+          VITE_SC_ORDINARY_SYNC: 'true'
+        run: |
+          npm run build -- --emptyOutDir --outDir ar92-sc-dist
+          AR93_SCENARIO=ar101 AR92_RUNS=3 node scripts/ar92-activation-benchmark.mjs
+          AR93_SCENARIO=linked-history AR92_RUNS=1 AR93_ARCHIVES=2 AR93_EXPIRE_AT_CONSENT=1 node scripts/ar92-activation-benchmark.mjs
+          AR93_SCENARIO=linked-history AR92_RUNS=1 AR93_ARCHIVES=2 AR93_REPLAY=1 node scripts/ar92-activation-benchmark.mjs

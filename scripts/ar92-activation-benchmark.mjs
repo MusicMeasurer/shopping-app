@@ -373,16 +373,30 @@ async function run(revision,iteration,consent=false){
       for(const {name,actual,expected} of measured)assert.deepEqual(actual,expected,name+' HTTP/Auth/Pull/refresh')
       return
     }
-    if(custom==='history'||custom==='local-history'){
+    if(custom==='history'||custom==='local-history'||custom==='linked-history'){
       const count=Number(process.env.AR93_ARCHIVES??2)
-      if(custom==='local-history'){
+      const linked=custom==='linked-history'
+      if(custom==='local-history'||linked){
         await fillLogin(email);await action('Войти').click();await action('Не синхронизировать').click();await done(account)
         await toLocal()
       }
+      const sourceState=()=>page.evaluate(()=>new Promise((resolve,reject)=>{
+        const request=indexedDB.open('shopping-app')
+        request.onerror=()=>reject(request.error)
+        request.onsuccess=()=>{
+          const db=request.result
+          const tx=db.transaction(['localProfileRegistry','profileItems','profileArchives'])
+          const registry=tx.objectStore('localProfileRegistry').get('device')
+          const items=tx.objectStore('profileItems').getAll(),history=tx.objectStore('profileArchives').getAll()
+          tx.oncomplete=()=>{resolve({registry:registry.result.registry,items:items.result,history:history.result});db.close()}
+          tx.onerror=()=>{reject(tx.error);db.close()}
+        }
+      }))
+      const source=linked?(await sourceState()).registry.activeProfileId:null
       for(let index=0;index<count;index++){const name='История AR-9 '+index;await add(name);await complete(name)}
       await add('Перенос AR-9.2')
-      if(custom==='history'){
-        await fillLogin(email)
+      if(custom==='history'||linked){
+        if(!linked)await fillLogin(email)
         const consentDelay=Number(process.env.AR93_CONSENT_DELAY??0)
         const expireAtConsent=process.env.AR93_EXPIRE_AT_CONSENT==='1'
         const interrupted=process.env.AR93_REPLAY==='1'
@@ -398,10 +412,19 @@ async function run(revision,iteration,consent=false){
           }
         }))
 
-        await measure('transfer-history-'+count+(expireAtConsent?'-refresh':consentDelay?'-delayed':interrupted?'-replay':''),async()=>{
-          await action('Войти').click()
+        await measure((linked?'ar102-linked-history-':'transfer-history-')+count+(expireAtConsent?'-refresh':consentDelay?'-delayed':interrupted?'-replay':''),async()=>{
+          const from=marker()
+          if(linked){
+            await profile.click()
+            await page.locator('.profile-option > button:first-child').filter({hasText:email}).click()
+          }else await action('Войти').click()
           const consent=action('Синхронизировать профиль')
           await consent.waitFor()
+          if(linked){
+            assert.equal(await page.getByRole('dialog',{name:'Вход в аккаунт'}).count(),0)
+            assert.ok((await sourceState()).registry.profiles.some(p=>p.id===source&&!p.cloudAccountId))
+            assert.ok(!(await batchState()).some(batch=>!batch.imported),'no durable transfer before consent')
+          }
           if(consentDelay)await sleep(consentDelay)
           if(expireAtConsent)await page.evaluate(()=>{
             for(const key of Object.keys(localStorage)){
@@ -415,6 +438,12 @@ async function run(revision,iteration,consent=false){
             await until(()=>replayOperation!==null)
             await until(async()=>await syncMode()==='error')
             assert.ok((await batchState()).some(batch=>!batch.imported&&batch.archives===count&&batch.items>0))
+            if(linked){
+              const state=await sourceState()
+              assert.ok(state.registry.profiles.some(p=>p.id===source&&!p.cloudAccountId),'source retained before receipt')
+              assert.ok(state.items.some(row=>row.profileId===source&&row.record.name==='Перенос AR-9.2'))
+              assert.equal(state.history.filter(row=>row.profileId===source).length,count)
+            }
             holdArchiveResponse=false
             await profile.click()
             await action('Повторить синхронизацию').click()
@@ -423,6 +452,17 @@ async function run(revision,iteration,consent=false){
           await until(()=>archives.length===count&&Object.values(items).some(row=>row.name==='Перенос AR-9.2'))
           assert.ok((await batchState()).some(batch=>batch.imported&&!batch.archives&&!batch.items))
           if(interrupted)assert.ok(replayCount>0)
+          if(linked){
+            const state=await sourceState()
+            assert.ok(!state.registry.profiles.some(p=>p.id===source),'source removed only after confirmed receipt')
+            assert.ok(!state.items.some(row=>row.profileId===source))
+            assert.ok(!state.history.some(row=>row.profileId===source))
+            assert.equal(Object.values(items).filter(row=>row.name==='Перенос AR-9.2').length,1)
+            assert.equal(archives.length,count)
+            assert.equal(await page.getByRole('dialog',{name:'Синхронизация локального профиля'}).count(),0)
+            assert.ok(!calls.slice(from).some(row=>row.path==='/auth/v1/logout'||row.grant==='password'),'no new credentials')
+            if(expireAtConsent)assert.ok(calls.slice(from).some(row=>row.grant==='refresh_token'))
+          }
         },{ui:()=>mode('cloud')})
       }else{
         await settle()
