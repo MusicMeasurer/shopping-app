@@ -1666,3 +1666,36 @@ test('AR-6 linked activation cannot start Auth after its shared status deadline'
     await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:AUTH_TIMEOUT})
   }finally{release()}
 })
+
+
+test('AR-8.1 cold bound cloud profile shares verification but retains independent post-archive check',async({page})=>{
+  const calls=await openItemSyncFixture(page)
+  const profile=page.locator('.profile-menu-trigger')
+  const sync=profile.locator('[data-sync]')
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect.poll(()=>{
+    const archive=calls.findIndex(c=>c.path==='/rest/v1/e4_archive_completions')
+    return archive>=0&&calls.slice(archive+1).some(c=>c.path==='/auth/v1/user')
+  }).toBe(true)
+  const before=calls.length
+  await page.reload()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeEnabled({timeout:INITIAL_SYNC_TIMEOUT})
+  await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect.poll(()=>{
+    const trace=calls.slice(before)
+    const archive=trace.findIndex(c=>c.path==='/rest/v1/e4_archive_completions')
+    return archive>=0&&trace.slice(archive+1).some(c=>c.path==='/auth/v1/user')
+  }).toBe(true)
+  const trace=calls.slice(before).map(c=>c.path)
+  const registration=trace.indexOf('/rest/v1/rpc/register_account_deletion_installation')
+  const archive=trace.indexOf('/rest/v1/e4_archive_completions')
+  const firstPull=trace.findIndex(p=>p.endsWith('/pull_e4_account_changes')||p.endsWith('/snapshot_e4_account_changes'))
+  expect(registration).toBeGreaterThan(0)
+  expect(firstPull).toBeGreaterThan(registration)
+  expect(trace.slice(0,registration).filter(p=>p==='/auth/v1/user')).toHaveLength(1)
+  expect(trace.slice(registration+1,firstPull).filter(p=>p==='/auth/v1/user')).toHaveLength(0)
+  expect(trace.slice(firstPull,archive).filter(p=>p==='/auth/v1/user')).toHaveLength(1)
+  expect(trace.slice(archive+1).filter(p=>p==='/auth/v1/user')).toHaveLength(1)
+  expect(trace.filter(p=>p==='/auth/v1/token')).toHaveLength(0)
+})

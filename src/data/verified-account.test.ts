@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { verifiedAccountId, checkVerifiedAccountId } from './verified-account'
+import { verifiedAccountId, checkVerifiedAccountId, verifySessionUser } from './verified-account'
 
 const id = '123e4567-e89b-42d3-a456-426614174000'
 const other = '223e4567-e89b-42d3-a456-426614174001'
@@ -74,4 +74,16 @@ it('AR-6 distinguishes revoked session from temporary transport error',async()=>
   vi.mocked(client.auth.getSession).mockResolvedValueOnce({data:{session:null},error:{message:'revoked',code:'refresh_token_not_found'}} as never)
   await expect(checkVerifiedAccountId(client)).resolves.toBeNull()
   expect(getUser).not.toHaveBeenCalled()
+})
+
+
+it('AR-8.1 carries only the server-confirmed identity and email for the exact candidate', async () => {
+  const {client} = clientWithUser(id)
+  const getUser = vi.spyOn(client.auth,'getUser').mockResolvedValue({data:{user:{id,email:'verified@example.test'}},error:null} as never)
+  const candidate = {user:{id,email:'untrusted-local@example.test'},access_token:'token'}
+  const result = await verifySessionUser(client,candidate)
+  expect(result).toEqual({id,email:'verified@example.test'})
+  expect(getUser).toHaveBeenCalledExactlyOnceWith('token')
+  getUser.mockResolvedValueOnce({data:{user:{id:other,email:'other@example.test'}},error:null} as never)
+  expect(await verifySessionUser(client,candidate)).toBeNull()
 })

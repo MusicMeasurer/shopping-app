@@ -40,11 +40,11 @@ import { ListIntentPreparationBlocked, type CloudCompletionRequest, type Storage
 import { ProfileTransferPreference, type ProfileSyncState } from './ProfileMenu'
 import type { ListOperationStatus } from './App'
 import type { SyncWorkKind } from './data/list-sync-ledger'
-import { createAuthController } from './data/auth-controller'
+import { createAuthController, type SessionProof } from './data/auth-controller'
 import { createSyncPullRequests, createSyncRecovery, isRetryableSyncFailure, shouldRecoverSync, syncReasons, type SyncPullOutcome } from './data/sync-recovery'
 import { markAuthStage, exportAuthStages } from './data/auth-flow-diagnostics'
 import { createSignOutGuard } from './data/signout-guard'
-import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionIdentity, withSessionBudget, SessionTimeout, SessionInterrupted } from './data/verified-account'
+import { checkVerifiedAccountId, invalidSession, readCloudSession, verifiedAccountId, verifySessionUser, withSessionBudget, type VerifiedUser, SessionTimeout, SessionInterrupted } from './data/verified-account'
 import type { AuthView } from './data/auth-view'
 import { accountIdFromSessionCandidate, type SessionCandidate } from './data/auth-scope'
 
@@ -167,6 +167,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const deferredCloudRefresh = useRef<string | null>(null)
   const requestRecovery = useRef<((force: boolean, workspaceReady?: boolean, reasons?: number) => void) | undefined>(undefined)
   const recoveryReadyAccount = useRef<string | null>(null)
+  const preparedRecoveryProof = useRef<{ account: string; generation: number; proof: SessionProof } | undefined>(undefined)
   const scheduleRecoveryRetry = useRef<(() => void) | undefined>(undefined)
   const [recoveryState, setRecoveryState] = useState<{ account: string | null; status: 'checking' | 'unavailable' | 'syncing' | 'done' | 'error' }>()
   const lastCloudCheck = useRef<{ accountId: string; at: number } | undefined>(undefined)
@@ -309,34 +310,61 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     setProfileError('')
     retryProfilePreparation.current = null
     markAuthStage('profile_open_start')
+    const preparationGeneration = scopeGeneration.current
+    const preparationIntent = archiveActionGeneration.current
+    const preparationCurrent = () => !cancelled && permitsCloud() && !localBrowsingRef.current &&
+      expectedAccount.current === currentAccount && scopeGeneration.current === preparationGeneration &&
+      archiveActionGeneration.current === preparationIntent
+    const startup = controller?.takeStartupIdentity(currentAccount)
+    const preparationActive = () => !cancelled && (!startup || preparationCurrent())
+    preparedRecoveryProof.current = undefined
     const verifyAccount = async () => {
-      if (await checkVerifiedAccountId(client, () => !cancelled && permitsCloud()) !== currentAccount) throw new Error('Account verification changed')
+      if (await checkVerifiedAccountId(client, () => preparationActive() && permitsCloud()) !== currentAccount) throw new Error('Account verification changed')
     }
     void (async () => {
-      await verifyAccount()
-      if (cancelled) return
+      // Only a restored, already-bound profile without transfer work may
+      // consume the first verification. Explicit sign-in/transfer keeps
+      // its original independent checks.
+      const savedRegistry = startup && deletionApi && !offerTransfer.current
+        ? await storage.readLocalProfiles() : undefined
+      const restoredProfile = savedRegistry?.workspaceMode === 'cloud' ? savedRegistry.profiles.find(p =>
+        p.id === savedRegistry.activeProfileId && p.cloudAccountId === currentAccount) : undefined
+      let reused = !!(startup && restoredProfile &&
+        !(await storage.readGuestImports(currentAccount)).length && navigator.onLine && preparationCurrent() &&
+        await startup.matchesSession() && preparationCurrent())
+      if (!preparationActive()) return
+      if (!reused) await verifyAccount()
+      if (!preparationActive()) return
       if (!await storage.readGuestCutoverOwner()) {
         await storage.migrateLegacyGuestToProfile()
         await storage.markGuestCutoverReady()
       }
-      if (cancelled) return
-      const identity = await client.auth.getUser()
-      if (cancelled) return
-      if (identity.error || identity.data.user?.id.toLowerCase() !== currentAccount) throw new Error('Account verification changed')
+      if (!preparationActive()) return
+      const freshUser = async (): Promise<VerifiedUser> => {
+        if (!preparationActive()) throw new SessionInterrupted()
+        const identity = await client.auth.getUser()
+        if (!preparationActive() || identity.error || identity.data.user?.id.toLowerCase() !== currentAccount)
+          throw new Error('Account verification changed')
+        return {id: currentAccount, email: identity.data.user.email}
+      }
+      let identity = reused && startup && preparationCurrent() && await startup.matchesSession() && preparationCurrent()
+        ? startup.user : undefined
+      if (!preparationActive()) return
+      if (!identity) { reused = false; identity = await freshUser() }
+      if (!preparationActive()) return
       let registeredAt: number | undefined
       if (deletionApi) {
         try {
           const device = await storage.readInstallationIdentity()
-          if (cancelled) return
+          if (!preparationActive()) return
           await deletionApi.register(currentAccount, device)
           registeredAt = Date.now()
         } catch {
-          if (cancelled) return
+          if (!preparationActive()) return
           throw new Error('Could not register installation')
         }
-        if (cancelled) return
+        if (!preparationActive()) return
       }
-      setVerifiedEmail(identity.data.user.email ?? '')
       const registry = await storage.readLocalProfiles()
       const source = registry?.profiles.find(p => p.id === registry.activeProfileId && !p.cloudAccountId)
       const pending = await storage.readGuestImports(currentAccount)
@@ -352,32 +380,49 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           setTransferPrompt({ ...prompt, phase, collisions })
         })
         const answer = await ask('consent')
-        if (cancelled) return
+        if (!preparationActive()) return
         if (answer === 'skip-saved') await storage.setProfileTransferPromptSkipped(source.id, true)
         if(answer==='yes'&&storage.scOrdinary)scConsent=true
         else if (answer === 'yes') {
           const [local, remote] = await Promise.all([storage.readProfileLists(source.id), fetchCloudListMetadata(client, currentAccount)])
-          if (cancelled) return
+          if (!preparationActive()) return
           const collisions = local.filter(list => remote.some(row => row.name.trim().toLowerCase() === list.name.trim().toLowerCase())).map(list => list.name)
           const choice = collisions.length ? await ask('collision', collisions) : 'separate'
-          if (cancelled) return
+          if (!preparationActive()) return
           if (choice === 'separate' || choice === 'merge') collisionMode = choice
         }
       }
-      if (cancelled) return
-      await verifyAccount()
-      if (cancelled) return
-      await storage.ensureVerifiedAccountProfile(currentAccount, { login: identity.data.user.email,
+      if (!preparationActive()) return
+      if (reused && startup) {
+        if (!preparationCurrent()) return
+        if (!restoredProfile || registry?.workspaceMode !== 'cloud' || registry.activeProfileId !== restoredProfile.id ||
+            !registry.profiles.some(p => p.id === restoredProfile.id && p.cloudAccountId === currentAccount))
+          throw new SessionInterrupted()
+        // Registration is an independently guarded server action. Reuse
+        // only if the exact original token remains current after it.
+        if (registeredAt === undefined || !navigator.onLine || !await startup.matchesSession() || !preparationCurrent() ||
+            source && offerTransfer.current || pending.length) {
+          reused = false
+          if (!preparationCurrent()) return
+          await verifyAccount()
+          identity = await freshUser()
+        }
+      } else await verifyAccount()
+      if (!preparationActive()) return
+      setVerifiedEmail(identity.email ?? '')
+      await storage.ensureVerifiedAccountProfile(currentAccount, { login: identity.email,
+        ...(reused && startup && restoredProfile ? {restoredSelection: {profileId: restoredProfile.id,
+          isCurrent: () => preparationCurrent() && startup.current()}} : {}),
         ...(source && scConsent ? {sourceProfileId:source.id,scConsent:true as const}:source && collisionMode ? { sourceProfileId: source.id, collisionMode } : {}) })
       if (registeredAt !== undefined) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud(), registeredAt)
-      if (cancelled) return
+      if (!preparationActive()) return
       try {
         markAuthStage('merge_sync_start')
         if(storage.scOrdinary){
-          if((await storage.readGuestImports(currentAccount)).length)await syncScGuestImports(storage,client,currentAccount,()=>!cancelled,
-            async()=>!cancelled&&await verifiedAccountId(client)===currentAccount)
+          if((await storage.readGuestImports(currentAccount)).length)await syncScGuestImports(storage,client,currentAccount,preparationActive,
+            async()=>preparationActive()&&await verifiedAccountId(client,preparationActive)===currentAccount)
         }else await syncGuestImports(storage, client, currentAccount,
-          async () => !cancelled && await verifiedAccountId(client) === currentAccount, 'profile')
+          async () => preparationActive() && await verifiedAccountId(client, preparationActive) === currentAccount, 'profile')
         markAuthStage('merge_sync_complete')
       } catch (error) {
         markAuthStage('merge_sync_failed', error)
@@ -385,6 +430,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           ? 'Перенос остановлен: в аккаунте уже есть список с таким названием. Локальные данные сохранены.'
           : 'Перенос локального профиля не завершён. Данные сохранены. Повторите вход после восстановления связи.')
       }
+      if (!preparationActive()) return
       const restore = await storage.needsAccountCacheRestore(currentAccount)
       if (storage.scOrdinary || workspaceSemanticFeedEnabled) {
         try {
@@ -392,9 +438,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           if (selected) await storage.recordAccountSyncContext(currentAccount, selected)
         } catch { /* optional context capture; existing data synchronization remains authoritative */ }
       }
-      const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullSemanticAccountFeed(client,storage,currentAccount,()=>!cancelled,undefined,true)):pullAccountFeed(client, storage, currentAccount, () => !cancelled))
+      const feed = await (storage.scOrdinary?serializeAccountItemFlush(storage,currentAccount,()=>pullSemanticAccountFeed(client,storage,currentAccount,preparationActive,undefined,true)):pullAccountFeed(client, storage, currentAccount, preparationActive))
       if(storage.scOrdinary&&!feed)throw new ScUpdateRequired()
-      if (cancelled) return
+      if (!preparationActive()) return
       if (feed) await markDeletionConfirmed(currentAccount, () => !cancelled && permitsCloud())
       const rows = feed ? await storage.readAccountFeedLists(currentAccount)
         : await fetchCloudListMetadata(client, currentAccount)
@@ -403,7 +449,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         const byRemote = new Map(mappings.map(row => [row.remoteListId, row]))
         const hydrate = restore ? rows : rows.filter(row => !byRemote.get(row.id)?.metadata)
         for (let offset = 0; offset < hydrate.length; offset += 8) {
-          if (cancelled) return
+          if (!preparationActive()) return
           await verifyAccount()
           await Promise.all(hydrate.slice(offset, offset + 8).map(async row => {
             const localListId = byRemote.get(row.id)?.localListId ?? row.id
@@ -414,11 +460,11 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
             }).importRemoteOnly()
           }))
         }
-        if (cancelled) return
+        if (!preparationActive()) return
         await verifyAccount()
         await storage.cacheAccountListMetadata(currentAccount, rows)
       }
-      if (cancelled) return
+      if (!preparationActive()) return
       if (restore) await storage.confirmAccountCacheRestore(currentAccount)
       const confirmedMappings = await storage.readAccountListMappings(currentAccount)
       if (!cancelled) {
@@ -426,8 +472,24 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
         setCloudLists(rows.map(row => ({ id: row.id, name: row.name })))
         setCloudBindings(Object.fromEntries(confirmedMappings.map(row => [row.localListId, row.remoteListId])))
       }
-      if (!cancelled) await verifyAccount()
-      if (!cancelled) {
+      if (preparationActive() && reused && controller && preparationCurrent()) {
+        // Keep one fresh verification after the preparation Pull. Hand it
+        // to the very first recovery, not to an arbitrary later cycle.
+        const readyGeneration = preparationGeneration + 1
+        const handoffCurrent = () => !cancelled && permitsCloud() && !localBrowsingRef.current &&
+          expectedAccount.current === currentAccount && archiveActionGeneration.current === preparationIntent &&
+          navigator.onLine && (scopeGeneration.current === preparationGeneration ||
+            (scopeGeneration.current === readyGeneration && activeAccount.current === currentAccount))
+        const handoff: { proof?: SessionProof } = {}
+        const confirmed = await controller.recheckSession(currentAccount, handoffCurrent,
+          (current, matchesSession) => { handoff.proof = {current, matchesSession} })
+        const proof = handoff.proof
+        if (!confirmed || !preparationCurrent()) throw new Error('Account verification changed')
+        if (proof && await proof.matchesSession() && preparationCurrent())
+          preparedRecoveryProof.current = {account: currentAccount, generation: readyGeneration, proof}
+        else await verifyAccount()
+      } else if (preparationActive()) await verifyAccount()
+      if (preparationActive()) {
         offerTransfer.current = false
         markAuthStage('profile_open_ready')
         setReadyAccount(currentAccount)
@@ -661,7 +723,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (!allowed()) throw new SessionInterrupted()
       if (id && !localBrowsingRef.current && id === expectedAccount.current && await checkActivation(id, allowed)) return null
       if (!allowed()) throw new SessionInterrupted()
-      const confirmed = await verifySessionIdentity(client, session, allowed)
+      const confirmed = await verifySessionUser(client, session, allowed)
       if (!allowed()) throw new SessionInterrupted()
       return confirmed
     }, async session => {
@@ -1926,9 +1988,20 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       setDismissedSyncError(false)
       try {
         let proof: (() => boolean) | undefined
-        const confirmed = !full ? true : checkingSavedSession
-          ? (await controller.initialize(), controller.status() === 'account')
-          : await controller.recheckSession(account, valid, value => { proof = value })
+        let confirmed = !full
+        if (full && checkingSavedSession) {
+          await controller.initialize()
+          confirmed = controller.status() === 'account'
+        } else if (full && account) {
+          const handoff = preparedRecoveryProof.current
+          preparedRecoveryProof.current = undefined
+          if (!force && !preparingProfile && handoff && account === handoff.account &&
+              activeAccount.current === account && scopeGeneration.current === handoff.generation &&
+              handoff.proof.current() && await handoff.proof.matchesSession() && valid()) {
+            proof = handoff.proof.current
+            confirmed = true
+          } else if (valid()) confirmed = await controller.recheckSession(account, valid, value => { proof = value })
+        }
         if (!valid()) { finish('cancelled', { reason: 'scope-changed' }); return }
         if (!confirmed) {
           if (account && deletionApi && valid() && controller.status() !== 'guest' && navigator.onLine &&

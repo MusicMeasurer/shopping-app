@@ -893,3 +893,25 @@ it('AR-2 persists profile and workspace intent together, including restart and d
     expect(await storage.readProfileItems(source)).toHaveLength(1)
   } finally { await storage.close() }
 })
+
+
+it('AR-8.1 restored-profile proof cannot activate a changed local selection or commit after scope loss',async()=>{
+  const storage=createStorage('ar81-restore-'+crypto.randomUUID(),true)
+  try {
+    const source=await storage.migrateLegacyGuestToProfile()
+    await storage.markGuestCutoverReady()
+    const account=crypto.randomUUID()
+    const {activeProfileId:profileId}=await storage.ensureVerifiedAccountProfile(account,{login:'old@example.test'})
+    const restoredSelection={profileId,isCurrent:()=>true}
+    await storage.ensureVerifiedAccountProfile(account,{login:'new@example.test',restoredSelection})
+    expect((await storage.readLocalProfiles())?.profiles.find(p=>p.id===profileId)?.login).toBe('new@example.test')
+    let checks=0
+    await expect(storage.ensureVerifiedAccountProfile(account,{login:'stale@example.test',
+      restoredSelection:{profileId,isCurrent:()=>++checks<3}})).rejects.toThrow('Restored cloud selection changed')
+    expect((await storage.readLocalProfiles())?.profiles.find(p=>p.id===profileId)?.login).toBe('new@example.test')
+    await storage.switchLocalProfile(source)
+    await expect(storage.ensureVerifiedAccountProfile(account,{restoredSelection})).rejects.toThrow('Restored cloud selection changed')
+    expect(await storage.restoreWorkspaceSelection()).toEqual({mode:'local',accountId:null})
+    expect((await storage.readLocalProfiles())?.activeProfileId).toBe(source)
+  } finally {await storage.close()}
+})

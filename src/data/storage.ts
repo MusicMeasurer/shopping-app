@@ -1286,6 +1286,7 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
     /** Consent is explicit and belongs to the active unbound source, never another account. */
     async ensureVerifiedAccountProfile(verifiedAccountId: string, options: {
       login?: string; sourceProfileId?: string; collisionMode?: 'separate' | 'merge'; scConsent?: true
+      restoredSelection?: { profileId: string; isCurrent: () => boolean }
     } = {}): Promise<LocalProfileRegistry> {
       if (!verifiedAccountId.trim()) throw new Error('Verified account required')
       const db = await database
@@ -1300,6 +1301,10 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         current.registry = { ...current.registry, profiles: current.registry.profiles.map((p, index) =>
           p.cloudAccountId ? p : { ...p, name: profileName(p, index) }) }
         const existing = current.registry.profiles.find(p => p.cloudAccountId === verifiedAccountId)
+        const restored = options.restoredSelection
+        if (restored && (!restored.isCurrent() || options.sourceProfileId || existing?.id !== restored.profileId ||
+            current.registry.activeProfileId !== restored.profileId || current.registry.workspaceMode !== 'cloud'))
+          throw new Error('Restored cloud selection changed')
         if (options.sourceProfileId) {
           const source = current.registry.profiles.find(p => p.id === options.sourceProfileId)
           if (!source || source.cloudAccountId || current.registry.activeProfileId !== source.id || (scMode?!options.scConsent||!!options.collisionMode:!options.collisionMode||!!options.scConsent))
@@ -1324,7 +1329,9 @@ export function createStorage(name = 'shopping-app', scMode = scOrdinaryEnabled(
         const activatedAt = Date.now()
         registry = { ...registry, workspaceMode: 'cloud', profiles: registry.profiles.map(p => p.cloudAccountId === verifiedAccountId
           ? { ...p, login: options.login?.trim() || p.login, lastActivatedAt: activatedAt, lastCloudActivatedAt: activatedAt } : p) }
+        if (restored && !restored.isCurrent()) throw new Error('Restored cloud selection changed')
         await tx.objectStore('localProfileRegistry').put({ key: 'device', registry })
+        if (restored && !restored.isCurrent()) throw new Error('Restored cloud selection changed')
         await done
         return registry
       } catch (error) {

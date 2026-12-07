@@ -802,3 +802,60 @@ describe('AR-6 shared deadline and late completion', () => {
     } finally {vi.useRealTimers()}
   })
 })
+
+
+describe('AR-8.1 one-shot startup proof', () => {
+  const verified = {id,email:'server@example.test'}
+  it('passes the server response once and rejects silent same-UUID token replacement, even if the old token returns', async () => {
+    const fresh={...session,expires_at:Date.now()/1000+60}
+    const fake=fakeClient(fresh)
+    const verify=vi.fn(async()=>verified)
+    const controller=createAuthController(fake.client,()=>{},undefined,verify,undefined,undefined,
+      {initialView:{status:'offline-account',accountId:id}})
+    await controller.initialize()
+    const proof=controller.takeStartupIdentity(id)
+    expect(proof?.user).toEqual(verified)
+    expect(controller.takeStartupIdentity(id)).toBeUndefined()
+    expect(await proof?.matchesSession()).toBe(true)
+    expect(verify).toHaveBeenCalledOnce()
+    vi.mocked(fake.client.getSession).mockResolvedValue({data:{session:{...fresh,access_token:'replacement'}},error:null})
+    expect(await proof?.matchesSession()).toBe(false)
+    expect(proof?.current()).toBe(false)
+    vi.mocked(fake.client.getSession).mockResolvedValue({data:{session:fresh},error:null})
+    expect(await proof?.matchesSession()).toBe(false)
+    controller.dispose()
+  })
+
+  it.each(['expiry','refresh','hidden','logout','dispose'] as const)('invalidates an issued startup proof on %s',async event=>{
+    vi.useFakeTimers()
+    try {
+      const fresh={...session,expires_at:Date.now()/1000+60}
+      const fake=fakeClient(fresh)
+      const controller=createAuthController(fake.client,()=>{},undefined,async()=>verified,undefined,undefined,
+        {initialView:{status:'offline-account',accountId:id}})
+      await controller.initialize()
+      const proof=controller.takeStartupIdentity(id)
+      expect(proof?.current()).toBe(true)
+      if(event==='expiry')await vi.advanceTimersByTimeAsync(15_000)
+      if(event==='refresh')fake.notify('TOKEN_REFRESHED',{...fresh,access_token:'new-token'})
+      if(event==='hidden')controller.setAutomatic(false)
+      if(event==='logout')await controller.signOut()
+      if(event==='dispose')controller.dispose()
+      expect(proof?.current()).toBe(false)
+      expect(await proof?.matchesSession()).toBe(false)
+      controller.dispose()
+    }finally{vi.useRealTimers()}
+  })
+
+  it('does not hand off cached view, unverified user, or expired token',async()=>{
+    const fresh={...session,expires_at:Date.now()/1000+60}
+    for(const result of [null,{id:secondId,email:'other@example.test'},id]){
+      const fake=fakeClient(fresh)
+      const controller=createAuthController(fake.client,()=>{},undefined,async()=>result,undefined,undefined,
+        {initialView:{status:'offline-account',accountId:id}})
+      await controller.initialize()
+      expect(controller.takeStartupIdentity(id)).toBeUndefined()
+      controller.dispose()
+    }
+  })
+})

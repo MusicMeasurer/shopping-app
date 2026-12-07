@@ -87,10 +87,11 @@ export async function checkVerifiedAccountId(client: Pick<SupabaseClient, 'auth'
   }, isCurrent)
 }
 
-const identities = new WeakMap<Auth, Map<string, Pending<string | null>>>()
+export type VerifiedUser = Readonly<{ id: string; email?: string }>
+const identities = new WeakMap<Auth, Map<string, Pending<VerifiedUser | null>>>()
 
 /** Share only in-progress proof for the same client and candidate token. */
-export async function verifySessionIdentity(client: Pick<SupabaseClient, 'auth'>, session: SessionCandidate, isCurrent: () => boolean = () => true): Promise<string | null> {
+export async function verifySessionUser(client: Pick<SupabaseClient, 'auth'>, session: SessionCandidate, isCurrent: () => boolean = () => true): Promise<VerifiedUser | null> {
   const candidate = accountIdFromSessionCandidate(session)
   if (!candidate) return null
   const auth = client.auth
@@ -110,12 +111,16 @@ export async function verifySessionIdentity(client: Pick<SupabaseClient, 'auth'>
       return traceSync('identity', () => auth.getUser(token), {}, result => !result.error)
     }, isCurrent).then(({ data, error }) => {
       if (error && !invalidSession(error)) throw error
-      return error ? null : data.user?.id.toLowerCase() ?? null
+      return error || !data.user ? null : Object.freeze({ id: data.user.id.toLowerCase(), email: data.user.email })
     }).finally(() => { if (requests.get(token)?.task === task) requests.delete(token) })
     running = {task, current}
     requests.set(token, running)
   }
   const result = await running.task
   if (!isCurrent()) throw new SessionInterrupted()
-  return result === candidate ? candidate : null
+  return result?.id === candidate ? result : null
+}
+
+export async function verifySessionIdentity(client: Pick<SupabaseClient, 'auth'>, session: SessionCandidate, isCurrent: () => boolean = () => true): Promise<string | null> {
+  return (await verifySessionUser(client, session, isCurrent))?.id ?? null
 }
