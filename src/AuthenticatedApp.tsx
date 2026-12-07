@@ -2346,7 +2346,10 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
       if (force || (reasons & (syncReasons.push | syncReasons.pull))) feedInvalidation.current++
       const state = latestRecovery.current
       const last = lastCloudCheck.current
-      const unhealthy = !account || state.pushState?.account !== account || state.pushState.status !== 'done' ||
+      // A prior successful cycle for the same UUID must not suppress the
+      // initial recovery owner for a newly selected, unconfirmed workspace.
+      const unhealthy = !account || !!state.offlineAccount || state.currentAccount !== account ||
+        state.readyAccount !== account || state.pushState?.account !== account || state.pushState.status !== 'done' ||
         state.pullState?.account !== account || state.pullState.status !== 'done' ||
         (state.recoveryState?.account === account && state.recoveryState.status !== 'done') ||
         !!state.cloudArchiveError || !!state.completionError

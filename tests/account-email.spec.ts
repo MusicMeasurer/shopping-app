@@ -1987,15 +1987,10 @@ test('AR-10.2 linked refusal, remembered preference and reset without password o
   await expect(sync).toHaveAttribute('data-sync','unavailable',{timeout:AUTH_TIMEOUT})
   await expect(consent).toHaveCount(0)
   authAvailable=true
-  // The explicitly exposed account retry and lifecycle recovery share the
-  // same owner; neither is a fresh profile selection or an offline event.
+  // No new profile selection, manual retry or artificial lifecycle event:
+  // the existing bounded recovery owner must resume by itself.
   const retryFrom=calls.length
   try {
-    await profile.click()
-    await page.getByRole('button',{name:/^Синхронизация(?: [(][0-9]+[)])?$/}).click()
-    const recovery=page.getByRole('dialog',{name:'Синхронизация',exact:true})
-    await recovery.getByRole('button',{name:'Повторить проверку аккаунта',exact:true}).click()
-    await recovery.getByRole('button',{name:'Закрыть синхронизацию',exact:true}).click()
     await settled()
   } catch (cause) {
     console.log('AR-10.2 recovery diagnostic',JSON.stringify({
