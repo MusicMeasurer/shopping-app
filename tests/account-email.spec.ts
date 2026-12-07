@@ -1987,6 +1987,10 @@ test('AR-10.2 linked refusal, remembered preference and reset without password o
   await expect(sync).toHaveAttribute('data-sync','unavailable',{timeout:AUTH_TIMEOUT})
   await expect(consent).toHaveCount(0)
   authAvailable=true
+  // A lifecycle wake uses the existing recovery owner, without a new
+  // explicit profile choice or an offline event that would cancel consent.
+  // Do not assume a particular position in the existing retry backoff.
+  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})))
   await settled()
   await expect(consent).toHaveCount(0)
   await local();await linked();await expect(consent).toBeVisible()
