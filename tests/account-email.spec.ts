@@ -316,11 +316,15 @@ test('syncs once after reconnect with a verified session after ten quick returns
   const source = { id: listId, owner_id: accountId, name: 'Продукты', kind: 'permanent', position: 0, revision: 1 }
   const target = { ...source, id: targetId, name: 'Покупки на завтра', position: 1 }
   const snapshot = { position: '1', lists: [source, target], items: [row] }
+  let snapshots = 0
   let pulls = 0
   let changed = false
   await page.route(`**${fixturePath}/rest/v1/rpc/*account_changes`, async route => {
     const path = new URL(route.request().url()).pathname
-    if (path.endsWith('/snapshot_e4_account_changes')) return route.fulfill({ json: snapshot })
+    if (path.endsWith('/snapshot_e4_account_changes')) {
+      snapshots++
+      return route.fulfill({ json: snapshot })
+    }
     if (!path.endsWith('/pull_e4_account_changes')) return route.fallback()
     pulls++
     const cursor = route.request().postDataJSON().p_after
@@ -341,7 +345,6 @@ test('syncs once after reconnect with a verified session after ten quick returns
   await expect(decline.or(accountButton)).toBeVisible()
   if (await decline.isVisible()) await decline.click()
   await expect(page.getByRole('checkbox', { name: 'Молоко' })).toBeVisible()
-  await expect.poll(() => pulls).toBeGreaterThan(0)
   // The throttle applies only to a healthy, idle workspace, not startup
   // requests that are still settling. Confirm the archive and sync state
   // before measuring the unchanged zero-extra-requests budget.
@@ -351,6 +354,8 @@ test('syncs once after reconnect with a verified session after ten quick returns
   await page.getByRole('button', { name: 'Основные списки' }).click()
   await expect(profileStatus).toHaveAttribute('data-sync', 'synced')
   await page.clock.runFor(400)
+  expect(snapshots).toBe(1)
+  expect(pulls).toBe(0)
   const before = pulls
   const authBefore = calls.filter(call => call.path === '/auth/v1/user').length
   for (let index = 0; index < 10; index++) {
