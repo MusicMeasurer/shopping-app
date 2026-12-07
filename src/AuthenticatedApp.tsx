@@ -77,7 +77,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
   const deletion = useAccountDeletion(accountDeletionEnabled ? client : null, storage, permitsCloud)
   const { check: checkDeletedAccount, checkStatus: checkDeletionStatus, markConfirmed: markDeletionConfirmed,
     watch: watchDeletion, api: deletionApi } = deletion
-  const deletionActivation = useRef<{ account: string; task: Promise<boolean> }>()
+  const deletionActivation = useRef<{ account: string; task: Promise<boolean> } | undefined>(undefined)
   const checkActivation = useCallback((account: string) => {
     if (deletionActivation.current?.account === account) return deletionActivation.current.task
     const task = checkDeletedAccount(account)
