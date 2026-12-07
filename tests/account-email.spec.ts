@@ -1752,3 +1752,34 @@ test('AR-8.1 cold bound cloud profile shares verification but retains independen
   await expect(sync).toHaveAttribute('data-sync','synced',{timeout:INITIAL_SYNC_TIMEOUT})
   expect(pulls).toBeGreaterThan(0)
 })
+
+test('AR-9.2 renews only the expired admission after a long transfer decision',async({page})=>{
+  const calls=await mockCloud(page)
+  let firstSnapshotAt=-1
+  await page.route(`**${fixturePath}/rest/v1/rpc/snapshot_e4_account_changes**`,route=>{
+    if(firstSnapshotAt<0)firstSnapshotAt=calls.length
+    return route.fulfill({json:syncSnapshot})
+  })
+  await page.clock.install()
+  await page.goto('/shopping-app/')
+  const profile=page.locator('.profile-menu-trigger')
+  await profile.click()
+  await page.getByLabel('Email',{exact:true}).fill(email)
+  await page.getByLabel('Пароль',{exact:true}).fill(password)
+  await page.getByRole('button',{name:'Войти',exact:true}).click()
+  const decline=page.getByRole('button',{name:'Не синхронизировать',exact:true})
+  await expect(decline).toBeVisible({timeout:AUTH_TIMEOUT})
+  const before=calls.length
+  expect(calls.filter(c=>c.path.endsWith('/register_account_deletion_installation'))).toHaveLength(1)
+  await page.clock.runFor(15_100)
+  await decline.click()
+  await expect(profile).toHaveAttribute('data-profile-mode','cloud',{timeout:INITIAL_SYNC_TIMEOUT})
+  await expect.poll(()=>firstSnapshotAt).toBeGreaterThanOrEqual(before)
+  const beforeSnapshot=calls.slice(before,firstSnapshotAt)
+  expect(beforeSnapshot.filter(c=>c.path==='/auth/v1/user')).toHaveLength(1)
+  expect(beforeSnapshot.filter(c=>c.path==='/auth/v1/token'||c.path.endsWith('/register_account_deletion_installation'))).toEqual([])
+  await page.getByRole('button',{name:'Проверка товаров',exact:true}).click()
+  await expect(page.getByRole('checkbox',{name:'Молоко · 1 л',exact:true})).toBeEnabled({timeout:UI_TIMEOUT})
+  expect(calls.filter(c=>c.path.endsWith('/register_account_deletion_installation'))).toHaveLength(1)
+  expect(calls.filter(c=>c.path==='/auth/v1/token')).toHaveLength(1)
+})
