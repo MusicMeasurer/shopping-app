@@ -933,6 +933,12 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
   const [name, setName] = useState('')
   const [itemNotice, setItemNotice] = useState('')
   const [itemInputError, setItemInputError] = useState('')
+  // List entry belongs to the committed selection, not to an asynchronous
+  // semantic action. Reset before the new selection is painted exactly once.
+  // A later acknowledgement of that selection must never erase new typing.
+  useLayoutEffect(() => {
+    setName(''); setItemNotice(''); setItemInputError('')
+  }, [active])
   const [editingId, setEditingId] = useState<string | null>(null)
   const itemEditorHeading = useRef<HTMLHeadingElement>(null)
   const [editorExitMotion, setEditorExitMotion] = useState(false)
@@ -1431,9 +1437,6 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
           }
           markSync('selection-recovery','queued',{count:selectionRevision})
           clearLostEditor()
-          // Reset the lost context's entry before exposing its replacement.
-          // The later durable-state read must not erase text entered there.
-          setName(''); setItemNotice(''); setItemInputError('')
           pendingViewport.current = result.resetViewport ? { x: 0, y: 0, rail: 0 } : lastLiveViewport.current
           const id = localSyncListId(result.nextListId, latestBindings.current, latestContextLists.current)
           if (id !== null) {
@@ -1500,12 +1503,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
       return
     }
     const next = target ?? ''
-    if (latestActive.current !== next) {
-      // If the target was not available at acknowledgement, this is the
-      // actual list change. Do not clear the already-selected target again.
-      setName(''); setItemNotice(''); setItemInputError('')
-      setActive(next)
-    }
+    if (latestActive.current !== next) setActive(next)
     // Never auto-create a list after remote deletion of the last one.
     setSemanticNavigation(undefined)
   }, [semanticNavigation, semanticLoaded, semanticPending, semanticPresented, semanticState, cloudBoundLists, contextLists])

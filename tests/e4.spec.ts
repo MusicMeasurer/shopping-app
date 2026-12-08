@@ -1563,7 +1563,11 @@ test('AR-10.3: restored cloud card, manual rail position across Pull and semanti
   await expect(selected).toHaveCount(0)
   await notice.getByRole('button',{name:'Понятно',exact:true}).click()
   await expect(fallback).toHaveAttribute('aria-pressed','true')
+  await input.fill('Не стирать новый ввод')
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
+  await expect(input).toHaveValue('Не стирать новый ввод')
+  await expect(page.getByRole('button',{name:'Добавить товар',exact:true})).toBeEnabled()
+  await input.fill('')
   expect(await order()).toEqual(lists.slice(0,5).map(row=>row.name))
   // A queued local deletion hides the selected card without replacing its
   // active ID. Cancelling restores that card, not a new selection/reveal.
