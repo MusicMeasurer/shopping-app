@@ -300,23 +300,6 @@ test('signs into a saved cloud profile using only its password', async ({ page }
   await menu.click()
   await page.getByRole('button', { name: 'Выйти', exact: true }).click()
   await expect(menu).toHaveAttribute('data-profile-mode', 'linked')
-  // Selecting a signed-out local copy is not an explicit request to sign in.
-  for (const online of [true, false]) {
-    await fixtureOnline(page, online)
-    await menu.click()
-    await page.getByRole('button', { name: 'Локальный профиль Мои покупки', exact: true }).click()
-    await expect(menu).toHaveAttribute('data-profile-mode', 'local')
-    await expect(menu).toHaveAttribute('aria-expanded', 'false')
-    const before = calls.length
-    await menu.click()
-    await page.locator('.profile-option > button:first-child').filter({ hasText: email }).click()
-    await expect(menu).toHaveAttribute('data-profile-mode', 'linked')
-    await expect(menu).toHaveAttribute('aria-expanded', 'false')
-    await expect(panel).toHaveCount(0)
-    await expect(page.getByLabel('Что нужно купить?', { exact: false })).toBeEnabled()
-    expect(calls.slice(before)).toEqual([])
-  }
-  await fixtureOnline(page, true)
   await page.reload()
   await expect(menu).toHaveAttribute('data-profile-mode', 'linked')
   await menu.click()
@@ -570,7 +553,7 @@ test('recovers a temporary installation registration failure before linking the 
 })
 
 test('reopens a signed-out linked account on the first restart after offline local edits', async ({ page }) => {
-  await mockCloud(page)
+  const calls = await mockCloud(page)
   await page.goto('/shopping-app/')
   const profile = page.locator('.profile-menu-trigger')
   await page.getByRole('button', { name: /Войти в аккаунт/ }).click()
@@ -592,6 +575,24 @@ test('reopens a signed-out linked account on the first restart after offline loc
   await page.getByLabel('Что нужно купить?', { exact: false }).fill('Сохранить локально после выхода')
   await page.getByRole('button', { name: 'Добавить товар' }).click()
   await expect(page.getByRole('checkbox', { name: 'Сохранить локально после выхода' })).toBeVisible()
+  // Selecting a signed-out local copy is not an explicit request to sign in.
+  for (const online of [true, false]) {
+    await fixtureOnline(page, online)
+    await profile.click()
+    await page.getByRole('button', { name: 'Локальный профиль Мои покупки', exact: true }).click()
+    await expect(profile).toHaveAttribute('data-profile-mode', 'local')
+    await expect(profile).toHaveAttribute('aria-expanded', 'false')
+    const before = calls.length
+    await profile.click()
+    await page.locator('.profile-option > button:first-child').filter({ hasText: email }).click()
+    await expect(profile).toHaveAttribute('data-profile-mode', 'linked')
+    await expect(profile).toHaveAttribute('aria-expanded', 'false')
+    await expect(page.getByRole('dialog', { name: 'Вход в аккаунт' })).toHaveCount(0)
+    await expect(page.getByRole('checkbox', { name: 'Сохранить локально после выхода' })).toBeVisible()
+    await expect(page.getByLabel('Что нужно купить?', { exact: false })).toBeEnabled()
+    expect(calls.slice(before)).toEqual([])
+  }
+  await fixtureOnline(page, true)
   await page.reload()
   await expect(profile).toHaveAttribute('data-profile-mode', 'linked')
   await expect(page.getByRole('checkbox', { name: 'Сохранить локально после выхода' })).toBeVisible()
