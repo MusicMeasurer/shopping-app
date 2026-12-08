@@ -504,3 +504,6 @@ Accepted AR-10.2 automatic scope, not physical acceptance or publication. Earlie
 ## 08.12 · AR-10.3 — промежуточный результат
 
 c1c7d4e [CI 47984240907](https://github.com/MusicMeasurer/shopping-app/actions/runs/47984240907) unit/build and E4 success, [Hosted 47984240897](https://github.com/MusicMeasurer/shopping-app/actions/runs/47984240897) SC success. Account-email pending at checkpoint. 3cb10b4 test-only adds cloud restore/manual Pull/semantic replacement and standard geometry variation; exact CI 47984486049/Hosted 47984485978 launched, no acceptance yet. Local Git DNS unavailable; psql absent.
+
+
+- c1c7d4e CI 47984240907 3/3, Hosted 47984240897 success. 3cb10b4 exact CI E4 53/54 failure (new cloud fixture expected server order not local preference; restored card visibility assertion passed). Hosted 47984485978 SC success; remaining job SC pending at checkpoint. d2a4cae fixture local order + inventoryReady guard + additional controlled readiness/hidden/cancel stages, CI 47984977644, isolated 47984977612 launched. Not accepted yet.
