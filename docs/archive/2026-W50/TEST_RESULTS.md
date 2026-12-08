@@ -513,3 +513,6 @@ c1c7d4e [CI 47984240907](https://github.com/MusicMeasurer/shopping-app/actions/r
 
 
 - 26c1071 E4 53/54 fail only new fixture cancellation spec:1581: raw request without .sc selected legacy key, all preceding cloud rail assertions passed. cc72aeb reads exact persisted SC request before cancellation; no product change. CI 47985815803 in progress. Isolated PostgreSQL 47984977612 on d2a4cae success, job 147203108998 incl final SC-8.1 on 065; apply equivalence only after tree and final CI.
+
+
+- cc72aeb exact CI 47985815803 E4 54/54, account-email 39/39, unit/build success, SC step8 failed first deleted-list scenario (7 startup HTTP, synced, enabled input cleared to zero length). 17c8e0a moves input reset exclusively to committed active ID change; exact CI 47986486428 running, no acceptance yet.
