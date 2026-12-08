@@ -6,7 +6,7 @@
 
 | Контур | Подтверждённое состояние |
 |---|---|
-| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), `17c8e0a` — [AR-10.4 принята](archive/2026-W50/DEVELOPMENT.md#ar104-independent-20261208). AR-10.5: iPhone открыт. 066/worker отдельно. |
+| Разработка | [feature/e4-accepted-reintegration](https://github.com/MusicMeasurer/shopping-app/tree/feature/e4-accepted-reintegration), `17c8e0a` — [AR-10.5: 4/4, дефект меню](archive/2026-W50/DEVELOPMENT.md#ar105-iphone-result-20261208). 066/worker отдельно. |
 | Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), **17c8e0a**, lab 065/feed v2/writer v3/GC disabled, IDB26. [Публикация](archive/2026-W50/DEVELOPMENT.md#ar105-preview-20261208). |
 | Production | [Основная PWA](https://musicmeasurer.github.io/shopping-app/), исходники в main, БД **shoppingapp-security-lab**. Последнее зафиксированное изменение БД по инциденту A — 20261127223717, восстановлена видимость tombstones. Работоспособность восстановлена по сообщению пользователя. Повторный сбой и сценарии проверки открыты. Релиз и изменение рабочей БД требуют отдельного поручения. [Инцидент и остаток](archive/2026-W48/INCIDENTS.md#log-320-h3) · [инструкция 5](04_WORK_INSTRUCTIONS.md#инструкция-5--подготовка-выпуска). |
 
