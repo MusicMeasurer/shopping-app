@@ -497,3 +497,10 @@ Exact [004734b](https://github.com/MusicMeasurer/shopping-app/commit/004734b4790
 | linked history 2 replay | 29 | 6 | 6 | 0 | 1026 | 1973 |
 
 Accepted AR-10.2 automatic scope, not physical acceptance or publication. Earlier transient failures and diagnoses retained above. No managed/production changes.
+
+
+<a name="ar103-implementation-ci-20261208"></a>
+
+## 08.12 · AR-10.3 — промежуточный результат
+
+c1c7d4e [CI 47984240907](https://github.com/MusicMeasurer/shopping-app/actions/runs/47984240907) unit/build and E4 success, [Hosted 47984240897](https://github.com/MusicMeasurer/shopping-app/actions/runs/47984240897) SC success. Account-email pending at checkpoint. 3cb10b4 test-only adds cloud restore/manual Pull/semantic replacement and standard geometry variation; exact CI 47984486049/Hosted 47984485978 launched, no acceptance yet. Local Git DNS unavailable; psql absent.
