@@ -2,7 +2,7 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-[AR-10.5: меню принято автоматически](archive/2026-W50/DEVELOPMENT.md#ar105-menu-fix-accepted-20261208). 54c769f; iPhone повтор открыт.
+[AR-10.5: 54c769f на полигоне](archive/2026-W50/DEVELOPMENT-02.md#ar105-menu-fix-preview-20261208). iPhone: повтор меню.
 
 ## 07.12 · AR-9
 

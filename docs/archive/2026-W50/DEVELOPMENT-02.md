@@ -1,0 +1,9 @@
+# 2026-W50 · Разработка ShoppingApp, часть 2
+
+Продолжение [DEVELOPMENT.md](DEVELOPMENT.md). Первая часть сохранена целиком (261327 байт, близко к лимиту 256 КиБ по инструкции 6); существующие ссылки не изменены.
+
+<a name="ar105-menu-fix-preview-20261208"></a>
+
+### 08.12 · AR-10.5 — публикация исправления меню по инструкции 4
+
+07:09 UTC владелец разрешил публикацию «Публикуем по инструкции 4 👍🏻». Сверены START_HERE, инструкция 4, рабочий HEAD `54c769f0a9a8293b5d2ff68c52556cfad14c9b39` (tree c6a7bfea703e1d286e18a88e2af92dfc1a0bc5b6), [автоматическая приёмка](DEVELOPMENT.md#ar105-menu-fix-accepted-20261208). Перед выкладкой назван исходный SHA, адрес https://musicmeasurer.github.io/shopping-app-preview/integration/ и БД shoppingapp-migration-lab. Существующие настройки 065/feed v2/writer v3/IDB26/GC disabled сохранены; отдельная live-инвентаризация БД не проводилась. В preview изменён исключительно pinned ref с 17c8e0a на 54c769f, остальные настройки сохранены. [Preview commit 9178ee6](https://github.com/MusicMeasurer/shopping-app-preview/commit/9178ee69ba7286b48c955144063c6aedd5cfb58f), readback exact. [Pages 48008306868](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/48008306868): build 147279802142, deploy 147280004046 success. Прямой curl текущего чата: Could not resolve host musicmeasurer.github.io. Переиспользован read-only probe [22f61d9](https://github.com/MusicMeasurer/shopping-app/commit/22f61d9a459b3527ede1ca44efdf5c62d0c9dbfe), [HTTP 48008440717](https://github.com/MusicMeasurer/shopping-app/actions/runs/48008440717/job/147280234566), step 2 success, 07:11:11 UTC verified exact revision; index/manifest id/start_url/scope и entry assets PASS. Продуктовая ветка, managed БД, production, 066/worker и GC не изменялись. Четыре физических сценария ранее приняты; открыт только [целевой повтор меню](../../08_IPHONE_ACCEPTANCE.md#ar104-iphone-plan-20261208). HTTP не доказывает обновление установленной PWA.
