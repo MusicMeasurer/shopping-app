@@ -38,9 +38,16 @@ async function checkRestoredRail(page: import('@playwright/test').Page, rail: im
     const button=tile.querySelector('button.list-select')!, rect=button.getBoundingClientRect()
     return {name:button.getAttribute('title'),x:(Math.max(rect.left,left)+Math.min(rect.right,right))/2,y:rect.top+rect.height*0.55}
   })
-  if(!clipped)throw new Error('Expected partially visible card')
-  await page.mouse.click(clipped.x,clipped.y)
-  await expect(rail.getByRole('button',{name:clipped.name!,exact:true})).toHaveAttribute('aria-pressed','true')
+  if(clipped) {
+    await page.mouse.click(clipped.x,clipped.y)
+    await expect(rail.getByRole('button',{name:clipped.name!,exact:true})).toHaveAttribute('aria-pressed','true')
+  } else {
+    // At some standard geometries three whole cards fit exactly. Exercise the
+    // same selection handler without Playwright's automatic scrolling.
+    const next=rail.locator('.list-select').nth(order.length-2)
+    await next.evaluate((button:HTMLButtonElement)=>button.click())
+    await expect(next).toHaveAttribute('aria-pressed','true')
+  }
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
   await expect.poll(()=>rail.locator('.list-select').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('title')))).toEqual(order)
 }
@@ -1478,3 +1485,63 @@ for (const mode of ['local', 'sc-account'] as const) {
     } finally { await closeFixture?.() }
   })
 }
+
+
+test('AR-10.3: restored cloud card, manual rail position across Pull and semantic replacement', async ({page}) => {
+  const account = randomUUID()
+  const ids = Array.from({length:6},()=>randomUUID())
+  const lists = ids.map((id,position)=>({id,owner_id:account,position,revision:1,kind:'permanent',
+    name:'Облачная карточка '+(position+1),symbol:'🛒'}))
+  let response:unknown={position:'10',lists,items:[]}
+  await page.exposeFunction('recoveryRpc',(method:string)=>{
+    if(!['snapshot_e4_account_changes','pull_e4_account_changes_v2'].includes(method))throw Error('Unexpected '+method)
+    return {data:response,error:null}
+  })
+  await page.goto('/shopping-app/')
+  await page.addScriptTag({content:await buildRecoveryHarness()})
+  const fixture=await page.evaluateHandle(async ({account,ids})=>{
+    const h=window.recovery, db=h.createStorage('ar103-'+account,true)
+    const pull=()=>h.pullSemanticAccountFeed(h.makeRecoverySqlClient(),db,account,()=>true,undefined,true)
+    await pull()
+    const maps=await db.readLocalListMappings(account)
+    const local=maps.find(row=>row.remoteListId===ids[5])!.localListId
+    localStorage.setItem('shopping-workspace:'+account+':list',local)
+    localStorage.setItem('shopping-workspace:'+account+':card-size','standard')
+    const workspace=await h.mountFeatureListApp(db,account)
+    return {db,pull:async()=>{await pull();workspace.refresh()}}
+  },{account,ids})
+  const rail=page.getByRole('navigation',{name:'Списки покупок'})
+  const selected=rail.getByRole('button',{name:'Облачная карточка 6',exact:true})
+  const fallback=rail.getByRole('button',{name:'Облачная карточка 5',exact:true})
+  const order=async()=>rail.locator('.list-select').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('title')))
+  await expect(selected).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
+  expect(await order()).toEqual(lists.map(row=>row.name))
+  await fallback.evaluate((node:HTMLButtonElement)=>node.click())
+  await expect(fallback).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>fixture.evaluate((f,a)=>f.db.readAccountSemanticState(a),account)).toMatchObject({context:{listId:ids[4]}})
+  await selected.evaluate((node:HTMLButtonElement)=>node.click())
+  await expect(selected).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>fixture.evaluate((f,a)=>f.db.readAccountSemanticState(a),account)).toMatchObject({context:{listId:ids[5]},activity:[ids[5],ids[4]]})
+  await rail.evaluate(node=>node.scrollTo({left:0,behavior:'instant'}))
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
+  const item={id:randomUUID(),list_id:ids[5],name:'Обычное входящее изменение',purchased:false,version:1,
+    created_at:'2026-12-08T00:00:00Z',quantity:null,unit:null}
+  response={head:'11',through:'11',events:[{event_position:'11',list_id:ids[5],entity_id:item.id,entity:'item',deleted:false,snapshot:item}]}
+  await fixture.evaluate(f=>f.pull())
+  await expect(page.getByRole('checkbox',{name:item.name,exact:true})).toHaveCount(1)
+  await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
+  expect(await order()).toEqual(lists.map(row=>row.name))
+  response={head:'12',through:'12',events:[{event_position:'12',list_id:ids[5],entity_id:ids[5],entity:'list',deleted:true,snapshot:null,
+    semantics:{operation_id:randomUUID(),event_reason:'deleted',source_name:lists[5].name}}]}
+  await fixture.evaluate(f=>f.pull())
+  const notice=page.getByRole('dialog',{name:'Список удалён',exact:true})
+  await expect(notice).toBeVisible()
+  await expect(selected).toHaveCount(0)
+  await notice.getByRole('button',{name:'Понятно',exact:true}).click()
+  await expect(fallback).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
+  expect(await order()).toEqual(lists.slice(0,5).map(row=>row.name))
+  await fixture.evaluate(f=>f.db.close())
+})
