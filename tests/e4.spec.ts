@@ -1518,6 +1518,11 @@ test('AR-10.3: restored cloud card, manual rail position across Pull and semanti
   const input=page.getByLabel('Что нужно купить?',{exact:false})
   await expect(selected).toHaveAttribute('aria-pressed','true')
   await expect(input).toBeDisabled()
+  await expect.poll(order).toEqual(lists.map(row=>row.name))
+  // Native scroll anchoring may already show the selected card. Establish
+  // a clipped geometry without sending an intentional user-scroll event.
+  await rail.evaluate(node=>node.scrollTo({left:0,behavior:'instant'}))
+  await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
   await fixture.evaluate(f=>f.setLocked(false))
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
