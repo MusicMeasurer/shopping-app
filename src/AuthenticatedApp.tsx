@@ -1409,7 +1409,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     selectLocalBrowsing(true)
     setAccountDialogOpen(false)
   }
-  async function openLinkedWorkspace(profile: LocalProfile, previousProfileId?: string, independentSourceId?: string) {
+  async function openLinkedWorkspace(profile: LocalProfile, previousProfileId?: string, independentSourceId?: string, promptForCredentials = false) {
     const account = profile.cloudAccountId
     if (!account || !controller || busy) return
     enterLocalWorkspace()
@@ -1423,7 +1423,9 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
     if (sessionInvalid || !controller.canActivateSavedCopy(account)) {
       setLinkedLoginRequired(account)
       setEmail(profile.login ?? '')
-      setAccountDialogOpen(true)
+      // Selecting a saved local copy has already succeeded. Only an explicit
+      // account-opening action should keep the credential menu open.
+      if (promptForCredentials) setAccountDialogOpen(true)
       return
     }
     try {
@@ -2836,7 +2838,7 @@ export function AuthenticatedApp({ storage, client, initialWorkspace }: { storag
           <button type="button" disabled={busy} onClick={() => void signOut()}>Выйти</button>
         </div>) : <>
           {profile?.cloudAccountId && profile.cloudAccountId !== sessionAccount && !sessionInvalid &&
-            <button type="button" disabled={busy || !controller} onClick={() => void openLinkedWorkspace(profile)}>Открыть сохранённый аккаунт</button>}
+            <button type="button" disabled={busy || !controller} onClick={() => void openLinkedWorkspace(profile, undefined, undefined, true)}>Открыть сохранённый аккаунт</button>}
           {(!profile?.cloudAccountId || profile.cloudAccountId !== sessionAccount || linkedLoginRequired === profile.cloudAccountId) &&
           <form className="profile-login" onSubmit={event => void signIn(event, profile)}>
             {profile?.cloudAccountId ?
