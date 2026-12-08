@@ -2,11 +2,11 @@
 
 ## Единый список открытой физической приёмки
 
-**Актуальный план на 02.12.2026.** Это единственный рабочий чек-лист; исторические протоколы сохранены в документе и архиве. Нумерация ФТ-01–17 сохранена. Проверенные ранее сценарии не повторяем без основания.
+**Актуальная контрольная точка 08.12.2026: 54c769f, IDB26, lab 065/feed v2/writer v3/GC disabled.** [AR-10 завершён](archive/2026-W50/DEVELOPMENT-02.md#ar10-final-20261208); [сверка открытого остатка](archive/2026-W50/DEVELOPMENT-02.md#post-ar10-review-20261208). Чек-лист ФТ-01–17 и исторические протоколы ниже сохраняются; выполнять только актуальные критерии после сверки с SC. Не повторять принятые или отменённые сценарии без основания. Порядок следующего цикла приёмки ещё не согласован.
 
 ### С чего начать сегодня
 
-**02.12 · Текущая опубликованная сборка 2e6080a, IndexedDB v25, полигон 060 (v2, GC disabled).** [Pages success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46840212615); [revision.txt](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=2e6080aa6d30f6c1a14fe9448bd570d9f60d1629) HTTP exact. [П3.5 принят](#sync-recovery-p35-iphone); П4.1 частично, П4.2 принят; [пакет замечаний и целевой повтор](#sync-ui-52-followup-iphone). 5.1 закрыта, 5.2 открыта. [Текущая последовательность П1–П4](#sync-ui-52-physical-20261202). ФТ-16.1–4 приняты ранее, не повторять целиком. Старая 49242d5/v21 не является новой сборкой; не применять на ней новые destructive операции.
+**Историческая контрольная точка 02.12 · опубликованная тогда сборка 2e6080a, IndexedDB v25, полигон 060 (v2, GC disabled).** [Pages success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46840212615); [revision.txt](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=2e6080aa6d30f6c1a14fe9448bd570d9f60d1629) HTTP exact. [П3.5 принят](#sync-recovery-p35-iphone); П4.1 частично, П4.2 принят; [пакет замечаний и целевой повтор](#sync-ui-52-followup-iphone). 5.1 закрыта, 5.2 открыта. [Текущая последовательность П1–П4](#sync-ui-52-physical-20261202). ФТ-16.1–4 приняты ранее, не повторять целиком. Старая 49242d5/v21 не является новой сборкой; не применять на ней новые destructive операции.
 
 **[Открыть тестовое приложение](https://musicmeasurer.github.io/shopping-app-preview/integration/)** · [ревизия опубликованной сборки](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt).
 
@@ -20,7 +20,7 @@
 
 <a name="sync-ui-52-physical-20261202"></a>
 
-### 02.12 · 5.2 — текущая последовательность (не повторять принятые ФТ)
+### 02.12 · 5.2 — историческая последовательность (не запускать без сверки с SC)
 
 **Допуск:** опубликована exact 435b3d9, lab 060/v2/GC disabled, сборка IDB v25, пять feature flags включены. [Pages success](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46742154726), [revision.txt](https://musicmeasurer.github.io/shopping-app-preview/integration/revision.txt?v=435b3d9) подтвердил точный SHA. Установленная PWA пока не проверена. Все задания ниже открыты; названия П1–П4 — объединённые задания 5.2, не новая нумерация ФТ. Только полигон и тестовый облачный аккаунт. Не удалять установленный значок/хранилище, не использовать production. При старом UI сообщить, не инициировать destructive v2 до обновления.
 

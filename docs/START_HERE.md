@@ -1,6 +1,6 @@
 # С чего начать работу над ShoppingApp
 
-**SYNC-UI 4.3.4 и 5.1 приняты в автоматическом объёме.** На полигоне опубликована 5.2; физическая приёмка открыта. [Переход и доказательства](archive/2026-W49/SYNC_UI_43_CUTOVER.md).
+**AR-10 принят.** [Сверка остатка и дальнейший план (обсуждение)](archive/2026-W50/DEVELOPMENT-02.md#post-ar10-review-20261208).
 
 ## Ветка и среды
 
@@ -10,7 +10,7 @@
 | Полигон | [Интеграционная PWA](https://musicmeasurer.github.io/shopping-app-preview/integration/), **54c769f**, lab 065/feed v2/writer v3/GC disabled, IDB26. [Публикация](archive/2026-W50/DEVELOPMENT-02.md#ar105-menu-fix-preview-20261208). |
 | Production | [Основная PWA](https://musicmeasurer.github.io/shopping-app/), исходники в main, БД **shoppingapp-security-lab**. Последнее зафиксированное изменение БД по инциденту A — 20261127223717, восстановлена видимость tombstones. Работоспособность восстановлена по сообщению пользователя. Повторный сбой и сценарии проверки открыты. Релиз и изменение рабочей БД требуют отдельного поручения. [Инцидент и остаток](archive/2026-W48/INCIDENTS.md#log-320-h3) · [инструкция 5](04_WORK_INSTRUCTIONS.md#инструкция-5--подготовка-выпуска). |
 
-## Продолжение SYNC-UI
+## История SYNC-UI → SC (не текущий план)
 
 1. Прочитать [план SYNC-UI 3–5](03_ROADMAP.md#2811--план-реализации-и-испытаний-sync-ui-35) вместе с [уточнением блокировки и старта задачи 3](03_ROADMAP.md#2811--уточнение-плана-и-старт-задачи-3), [согласованным интерфейсом](01_REQUIREMENTS.md#2026-11-28--sync-ui--согласованный-интерфейс-единого-режима) и [контрактом блокировки и отмены](01_REQUIREMENTS.md#2026-11-28--sync-ui--блокировка-товаров-и-отмена-операции-списка).
 2. Задача 3 автоматически принята на 3e84a45; 4.1, серверная 4.2 и исправления A1–A5 также приняты в проверенном объёме. [Испытания](archive/2026-W49/TEST_RESULTS.md#sync-ui-task-3-final-acceptance) · [Контракт 4](archive/2026-W49/SYNC_UI_4_CONTRACT.md) · [INC-A1](archive/2026-W48/DEVELOPMENT-04.md#log-327-h8). Сохранять прежние защитные барьеры и неизменяемость архива.
@@ -19,13 +19,13 @@
 5. **5.1-А–Д закрыта в согласованном автоматическом объёме.** Exact [435b3d9](https://github.com/MusicMeasurer/shopping-app/commit/435b3d9c49be9e6022630ecd43e027e7039484d4): [CI 3/3](https://github.com/MusicMeasurer/shopping-app/actions/runs/46738424774), 589 unit / 5 skipped, WebKit 48+22; [Recovery](https://github.com/MusicMeasurer/shopping-app/actions/runs/46738424821), step 63 21/21, 64–67 success, 68 5/5; [Hosted v2](https://github.com/MusicMeasurer/shopping-app/actions/runs/46740628684) success, real HTTP 057–060, scoped cleanup: 0 active fixture lists/items. [Итог, границы и остаток](archive/2026-W49/DEVELOPMENT-02.md#sync-ui-51-final-accepted-20261202). Lab 060/v2, GC disabled. **5.2: публикация разрешена и успешна**, [Pages](https://github.com/MusicMeasurer/shopping-app-preview/actions/runs/46742154726), exact HTTP revision подтверждена; [единый перечень физической приёмки](08_IPHONE_ACCEPTANCE.md#sync-ui-52-physical-20261202), П1 и П2 приняты (П2 с UX замечанием); П3 не принят: обмен позднее восстановился, дефект выхода из offline-account открыт. [Диагностика](archive/2026-W49/TEST_RESULTS-02.md#sync-ui-52-p3-recovered-20261202). П4 отложен; код не менять до поручения. Не повторять принятые A/B, idle/frequency и late add/type без причины. Production, GC, выпуск отдельно. SEC-PWA-DEPS: exact audit 5 moderate dev, runtime 0, critical/high 0; Workbox отложен, оценить актуальные advisories до релиза.
 
 
-**5.2:** на полигоне 2e6080a, П4.1 открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
+**Историческая 5.2:** 2e6080a, П4.1 тогда открыт. **SYNC-AUTO:** рабочий кандидат [14fee1c](https://github.com/MusicMeasurer/shopping-app/commit/14fee1c4eb0d735faf07ae98c837432dd30c8f0c), 061/v2/GC disabled на полигоне, exact Hosted success, postflight чист. Остаток T1–T6; [аудит унификации, 062 отложена](archive/2026-W49/DEVELOPMENT-03.md#sync-unification-audit-20261202). Публикация отдельно. [Итог и следующий шаг](archive/2026-W49/DEVELOPMENT-03.md#sync-auto-hosted-20261202).
 
 **SYNC-CORE:** SC-1–8.3 приняты; [SC-8.4: опубликована `463e9f1`](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-preview-20261205), lab 065/feed v2/writer v3, IDB26, GC disabled. [Физический прогон](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-physical-summary-20261205): тесты 1–2, 3.1/3.4–3.8 приняты. [3.2 принята физически; 3.3 — остаточные рывки](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-ui-physical-20261205). [3.3: пилот не устранил дефект, отложено](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-editor-motion-deferred-20261205); приоритет AUTH/PROFILE/RECOVERY — [аудит](archive/2026-W49/SYNC_CORE_CUTOVER.md#sc8-4-sync-runtime-audit-20261205), [AR-1–7](archive/2026-W50/DEVELOPMENT.md#ar-plan-20261207). SC-8.4 не закрыта; production неизменён.
 
-## Открытые задачи и ограничения
+## Сохраняемые вопросы (сверять с итогом AR-10)
 
-- **Замечания UX от 30.11 по физической приёмке:** убрать автозакрытие режима «Синхронизация» через 3 s, заменить «Назад» на крестик справа сверху без возврата в меню профиля, создавать постоянный «Список» сразу по кнопке «Новый список» с автоматически выбранной пиктограммой. [Требования](01_REQUIREMENTS.md#ux-1130) · [Журнал](archive/2026-W49/DEVELOPMENT.md#ux-1130). При занятом имени автоматически выбирать первый свободный постфикс (2), (3) и далее; согласовано. Все изменения автоматически приняты на fd8ae1e/v22; физическая приёмка открыта.
+- **Замечания UX от 30.11 по физической приёмке:** убрать автозакрытие режима «Синхронизация» через 3 s, заменить «Назад» на крестик справа сверху без возврата в меню профиля, создавать постоянный «Список» сразу по кнопке «Новый список» с автоматически выбранной пиктограммой. [Требования](01_REQUIREMENTS.md#ux-1130) · [Журнал](archive/2026-W49/DEVELOPMENT.md#ux-1130). При занятом имени автоматически выбирать первый свободный постфикс (2), (3) и далее; согласовано. Автоприёмка fd8ae1e/v22; П2 физически принят 02.12 с замечанием клавиатуры.
 
 - **Нагрузочная проверка на iPhone (30.11):** массовое серверное удаление A принято в наблюдавшемся объёме: 383 списка, 229 товаров, архив сохранён, 612 событий, 6 pull, окно edge 3,563 с без HTTP-ошибок. [Метрики и ограничения](archive/2026-W49/TEST_RESULTS.md#mass-delete-a-iphone-20261130). Остальные физические сценарии остаются открытыми.
 
