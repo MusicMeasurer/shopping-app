@@ -1578,7 +1578,11 @@ test('AR-10.3: restored cloud card, manual rail position across Pull and semanti
   await expect(fallback).toHaveCount(0)
   await expect(page.getByText('Список скрыт до подтверждения операции.',{exact:false})).toBeVisible()
   expect(await page.evaluate(a=>localStorage.getItem('shopping-workspace:'+a+':list'),account)).toBe(request.localListId)
-  await fixture.evaluate(async(f,r)=>{if(!await f.db.cancelUnsentAccountCompletion(r))throw Error('Cancellation failed');f.refresh()},request)
+  await fixture.evaluate(async(f,r)=>{
+    const saved=(await f.db.readAccountCompletionRequests(r.accountId)).find(row=>row.operationId===r.operationId)
+    if(!saved?.sc||!await f.db.cancelUnsentAccountCompletion(saved))throw Error('Cancellation of stored SC request failed')
+    f.refresh()
+  },request)
   await expect(fallback).toHaveAttribute('aria-pressed','true')
   await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
