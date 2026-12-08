@@ -507,3 +507,6 @@ c1c7d4e [CI 47984240907](https://github.com/MusicMeasurer/shopping-app/actions/r
 
 
 - c1c7d4e CI 47984240907 3/3, Hosted 47984240897 success. 3cb10b4 exact CI E4 53/54 failure (new cloud fixture expected server order not local preference; restored card visibility assertion passed). Hosted 47984485978 SC success; remaining job SC pending at checkpoint. d2a4cae fixture local order + inventoryReady guard + additional controlled readiness/hidden/cancel stages, CI 47984977644, isolated 47984977612 launched. Not accepted yet.
+
+
+- 3cb10b4 and d2a4cae: account-email 39/39, SC 21/21; all 7/8/0 budgets and deleted list 3/3. d2a4cae 679 unit +6 skips/build success, Hosted 47984977604 SC 1/1 success, fixture cd221cd5-e0bf-4c67-9529-50411f6aef63. E4 53/54, new test spec:1521 expected clipping before unlock but geometry already fully visible. 26c1071 test-only explicit rail position and order, exact CI 47985446810 running. Isolated 47984977612 in progress.
