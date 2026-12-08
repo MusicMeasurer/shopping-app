@@ -510,3 +510,6 @@ c1c7d4e [CI 47984240907](https://github.com/MusicMeasurer/shopping-app/actions/r
 
 
 - 3cb10b4 and d2a4cae: account-email 39/39, SC 21/21; all 7/8/0 budgets and deleted list 3/3. d2a4cae 679 unit +6 skips/build success, Hosted 47984977604 SC 1/1 success, fixture cd221cd5-e0bf-4c67-9529-50411f6aef63. E4 53/54, new test spec:1521 expected clipping before unlock but geometry already fully visible. 26c1071 test-only explicit rail position and order, exact CI 47985446810 running. Isolated 47984977612 in progress.
+
+
+- 26c1071 E4 53/54 fail only new fixture cancellation spec:1581: raw request without .sc selected legacy key, all preceding cloud rail assertions passed. cc72aeb reads exact persisted SC request before cancellation; no product change. CI 47985815803 in progress. Isolated PostgreSQL 47984977612 on d2a4cae success, job 147203108998 incl final SC-8.1 on 065; apply equivalence only after tree and final CI.
