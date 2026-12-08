@@ -516,3 +516,33 @@ c1c7d4e [CI 47984240907](https://github.com/MusicMeasurer/shopping-app/actions/r
 
 
 - cc72aeb exact CI 47985815803 E4 54/54, account-email 39/39, unit/build success, SC step8 failed first deleted-list scenario (7 startup HTTP, synced, enabled input cleared to zero length). 17c8e0a moves input reset exclusively to committed active ID change; exact CI 47986486428 running, no acceptance yet.
+
+
+<a name="ar103-accepted-ci-20261208"></a>
+
+## 08.12 · AR-10.3 — итоговые доказательства
+
+Exact [17c8e0a](https://github.com/MusicMeasurer/shopping-app/commit/17c8e0aba8142832875581031e9c47d0f6b69ebb) [CI 47986486428](https://github.com/MusicMeasurer/shopping-app/actions/runs/47986486428) 3/3: unit-and-build job 147208079121 679 passed +6 штатных skips, build success; E4 job 147208079664 54/54; account-email job 147208079525 step7 39/39, step8 21/21 SC, step9 skipped by marker (AR-10.2 transfer trace on accepted 004734b, full integrated repetition AR-10.4). Exact [Hosted 47986486420](https://github.com/MusicMeasurer/shopping-app/actions/runs/47986486420/job/147208079625) SC job 147208079625 1/1 no skips, fixture 67439765-22dc-4db6-a38c-633198f2f15e, v2 skipped by design. Isolated 47984977612 on d2a4cae success through final 065 (not exact final UI, unchanged SQL/storage/transport scope). Local run not available (Git DNS, psql missing).
+
+| Критерий | Доказательство |
+|---|---|
+| Mount/restore and actual selection, both sizes, unchanged order | strengthened E4 large/standard rail tests, 54/54; geometry via rect, no locator auto-scroll for partial selection; standard offscreen DOM click when no partial card |
+| Ordinary re-render/manual rail/archive | same local tests: deliberate scroll away, typing, archive return preserves position; actual SC cloud test normal item Pull preserves rail/order |
+| Deferred readiness and manual cancellation | cloud harness six cards, known local order, activationLocked hold/release, horizontal wheel cancels pending reveal; next actual selection reveals |
+| Semantic navigation and pending hidden | cloud test deletion/ack/replacement revealed, input retained; actual SC stored delete hides active ID, cancellation restores same ID without reveal; inventoryReady guard |
+| AR-10.2 regression | SC deleted-active-list 3/3 actual write, no new input clearing; all 39 account-email |
+| HTTP budgets | exact 21 SC traces, all 3×7 scenarios, budgets preserved |
+
+[Исходные 21 трасса](ar103/activation.jsonl), exact SHA, 45ms loopback, WebKit iPhone13 fixture (not physical iPhone).
+
+| Scenario | HTTP | Auth GET | Pull | UI ms | Done ms |
+|---|---:|---:|---:|---|---|
+| cold cloud | 7 | 3 | 1 | 306/301/291 | 399/390/379 |
+| cold local | 0 | 0 | 0 | 73/82/77 | 84/87/81 |
+| linked | 7 | 3 | 1 | 450/473/461 | 479/494/492 |
+| linked refresh | 8 | 3 | 1 | 460/464/434 | 488/495/478 |
+| cold cloud offline | 0 | 0 | 0 | 121/102/101 | 134/127/109 |
+| cold linked offline | 0 | 0 | 0 | 190/168/186 | 187/170/183 |
+| deleted active list (startup+write) | 10 | 4 | 2 | — | 788/786/777 |
+
+AR-10.3 accepted automatic scope, not physical or publication. Earlier fixture failures and product input race retained in journal.
