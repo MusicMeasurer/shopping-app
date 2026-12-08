@@ -2,7 +2,7 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-[AR-10.3 принята](archive/2026-W50/DEVELOPMENT.md#ar103-accepted-20261208): 17c8e0a, CI/Hosted OK.
+[AR-10.4 завершена](archive/2026-W50/TEST_RESULTS.md#ar104-final-20261208): 17c8e0a, CI/Hosted OK. AR-10.5 отдельно.
 
 ## 07.12 · AR-9
 

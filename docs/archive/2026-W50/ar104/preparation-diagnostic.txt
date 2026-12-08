@@ -1,0 +1,234 @@
+WebKit 27.2
+passwordFor failed 1fc6fe3b-1eab-456c-939f-3e2f0da33528 linked ☰
+Локальная копия аккаунта
+ar7@example.test
+Локальные данные
+▾
+Локальная копия аккаунта
+ar7@example.test
+Локальные данные
+×
+СинхронизацияОткрыть сохранённый аккаунт
+Пароль
+Войти
+Забыли пароль?
+Локальная копия аккаунта
+ar92-other@example.test
+Локальная копия аккаунта
+ar7@example.test
+Ещё
+Добавить профиль
+Надо купить
+
+Версия 0.0.1
+
+●
+●
+🛒
+Список AR-7
+⋯
++
+Новый список
+Список AR-7
+✎
+Осталось: 1
+Войдите для синхронизации
+✓
+⋯
++
+Молоко
+✎
+×
+Списки сохраняются на этом устройстве.
+После первого открытия приложение работает без интернета.
+
+Демонстрация индикаторов
+
+Ожидание синхронизации
+Выполняется синхронизация
+Конфликт синхронизации
+Ошибка синхронизации
+Успешная синхронизация
+
+Пример анимаций, не состояние данных. Успех повторяется для просмотра. [
+  {
+    stage: 'credentials_requested',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'fetch_start', code: undefined, endpoint: 'password' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'password' },
+  {
+    stage: 'credentials_accepted',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'session_recheck', code: undefined, endpoint: undefined },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  { stage: 'session_confirmed', code: undefined, endpoint: undefined },
+  {
+    stage: 'startup_proof',
+    code: 'explicit_issued',
+    endpoint: undefined
+  },
+  { stage: 'profile_open_start', code: undefined, endpoint: undefined },
+  { stage: 'startup_proof', code: 'taken', endpoint: undefined },
+  { stage: 'auth_event', code: undefined, endpoint: undefined },
+  { stage: 'startup_proof', code: 'initial_echo', endpoint: undefined },
+  {
+    stage: 'fetch_start',
+    code: undefined,
+    endpoint: 'installation_status'
+  },
+  {
+    stage: 'fetch_headers',
+    code: undefined,
+    endpoint: 'installation_status'
+  },
+  { stage: 'startup_reuse', code: 'accepted', endpoint: undefined },
+  { stage: 'merge_sync_start', code: undefined, endpoint: undefined },
+  {
+    stage: 'merge_sync_complete',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'identity_check', code: undefined, endpoint: undefined },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  { stage: 'identity_verified', code: undefined, endpoint: undefined },
+  { stage: 'startup_handoff', code: 'prepared', endpoint: undefined },
+  { stage: 'profile_open_ready', code: undefined, endpoint: undefined },
+  { stage: 'startup_handoff', code: 'consumed', endpoint: undefined },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  {
+    stage: 'local_profile_selected',
+    code: undefined,
+    endpoint: undefined
+  },
+  {
+    stage: 'credentials_requested',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'fetch_start', code: undefined, endpoint: 'password' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'password' },
+  {
+    stage: 'credentials_accepted',
+    code: undefined,
+    endpoint: undefined
+  },
+  {
+    stage: 'signout_local_requested',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'fetch_start', code: undefined, endpoint: 'logout' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'logout' },
+  {
+    stage: 'signout_sdk_success',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  { stage: 'linked_session_set', code: undefined, endpoint: undefined },
+  { stage: 'session_recheck', code: undefined, endpoint: undefined },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  { stage: 'session_confirmed', code: undefined, endpoint: undefined },
+  {
+    stage: 'startup_proof',
+    code: 'explicit_issued',
+    endpoint: undefined
+  },
+  { stage: 'profile_open_start', code: undefined, endpoint: undefined },
+  { stage: 'startup_proof', code: 'taken', endpoint: undefined },
+  { stage: 'auth_event', code: undefined, endpoint: undefined },
+  { stage: 'startup_proof', code: 'initial_echo', endpoint: undefined },
+  {
+    stage: 'fetch_start',
+    code: undefined,
+    endpoint: 'installation_status'
+  },
+  {
+    stage: 'fetch_headers',
+    code: undefined,
+    endpoint: 'installation_status'
+  },
+  { stage: 'startup_reuse', code: 'accepted', endpoint: undefined },
+  { stage: 'merge_sync_start', code: undefined, endpoint: undefined },
+  {
+    stage: 'merge_sync_complete',
+    code: undefined,
+    endpoint: undefined
+  },
+  { stage: 'identity_check', code: undefined, endpoint: undefined },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  { stage: 'identity_verified', code: undefined, endpoint: undefined },
+  { stage: 'startup_handoff', code: 'prepared', endpoint: undefined },
+  { stage: 'profile_open_ready', code: undefined, endpoint: undefined },
+  { stage: 'startup_handoff', code: 'consumed', endpoint: undefined },
+  { stage: 'fetch_start', code: undefined, endpoint: 'user' },
+  { stage: 'fetch_headers', code: undefined, endpoint: 'user' },
+  {
+    stage: 'local_profile_selected',
+    code: undefined,
+    endpoint: undefined
+  },
+  {
+    stage: 'local_profile_selected',
+    code: undefined,
+    endpoint: undefined
+  }
+]
+AR92 scenario failed Condition timed out [
+  [ '/auth/v1/token', 200, 'password' ],
+  [ '/auth/v1/user', 200, undefined ],
+  [
+    '/rest/v1/rpc/account_deletion_installation_status',
+    200,
+    undefined
+  ],
+  [
+    '/rest/v1/rpc/register_account_deletion_installation',
+    200,
+    undefined
+  ],
+  [ '/rest/v1/rpc/snapshot_e4_account_changes', 200, undefined ],
+  [ '/auth/v1/user', 200, undefined ],
+  [ '/rest/v1/e4_archive_completions', 200, undefined ],
+  [ '/auth/v1/user', 200, undefined ],
+  [ '/auth/v1/token', 200, 'password' ],
+  [ '/auth/v1/logout', 200, undefined ],
+  [ '/auth/v1/user', 200, undefined ],
+  [ '/auth/v1/user', 200, undefined ],
+  [
+    '/rest/v1/rpc/account_deletion_installation_status',
+    200,
+    undefined
+  ],
+  [
+    '/rest/v1/rpc/register_account_deletion_installation',
+    200,
+    undefined
+  ],
+  [ '/rest/v1/rpc/snapshot_e4_account_changes', 200, undefined ],
+  [ '/auth/v1/user', 200, undefined ],
+  [ '/rest/v1/e4_archive_completions', 200, undefined ],
+  [ '/auth/v1/user', 200, undefined ]
+]
+file:///workspace/scratch/921bbe785d5c/ar104/.ar104-boundaries.mjs:175
+  throw Error('Condition timed out')
+        ^
+
+Error: Condition timed out
+    at until (file:///workspace/scratch/921bbe785d5c/ar104/.ar104-boundaries.mjs:175:9)
+    at async done (file:///workspace/scratch/921bbe785d5c/ar104/.ar104-boundaries.mjs:273:31)
+    at async passwordFor (file:///workspace/scratch/921bbe785d5c/ar104/.ar104-boundaries.mjs:307:13)
+    at async run (file:///workspace/scratch/921bbe785d5c/ar104/.ar104-boundaries.mjs:322:27)
+    at async file:///workspace/scratch/921bbe785d5c/ar104/.ar104-boundaries.mjs:657:5
+
+Node.js v24.22.3

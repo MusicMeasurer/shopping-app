@@ -1,0 +1,95 @@
+--- a/scripts/ar92-activation-benchmark.mjs
++++ b/scripts/ar92-activation-benchmark.mjs
+@@ -10 +10 @@
+-const origin = 'http://127.0.0.1:4189'
++const origin = 'http://127.0.0.1:4196'
+@@ -37,0 +38 @@
++let heldStatus, statusWaiting=false
+@@ -54,0 +56,6 @@
++  if(endpoint.endsWith('/account_deletion_installation_status')&&body.p_account===account&&heldStatus){
++    const waiting=heldStatus
++    heldStatus=null
++    statusWaiting=true
++    await waiting
++  }
+@@ -161 +168 @@
+-await new Promise(resolve=>server.listen(4189,'127.0.0.1',resolve))
++await new Promise(resolve=>server.listen(4196,'127.0.0.1',resolve))
+@@ -290,0 +298,77 @@
++    if(custom==='ar104-boundaries'){
++      const choose=async address=>{
++        await profile.click()
++        await page.locator('.profile-option > button:first-child').filter({hasText:address}).click()
++      }
++      const passwordFor=async expected=>{
++        const dialog=page.getByRole('dialog',{name:'Вход в аккаунт'})
++        await dialog.getByLabel('Пароль',{exact:true}).fill('Test8765')
++        const form=dialog.locator('form')
++        await form.evaluate(node=>{
++          if(!(node instanceof HTMLFormElement)||!node.reportValidity())throw Error('Fixture login form is invalid')
++          node.requestSubmit()
++        })
++        try{await done(expected);await settle()}
++        catch(error){
++          console.error('passwordFor failed',expected,await profile.getAttribute('data-profile-mode'),
++            await page.locator('body').innerText(),
++            await page.evaluate(()=>JSON.parse(sessionStorage.getItem('shopping-app:auth-stage-trace:v1')??'[]').map(({stage,code,endpoint})=>({stage,code,endpoint}))))
++          throw error
++        }
++      }
++      await fillLogin(email);await action('Войти').click()
++      await page.getByRole('checkbox',{name:/Больше не спрашивать/}).check()
++      await action('Не синхронизировать').click()
++      await done(account);await settle()
++      await toLocal()
++      await fillLogin(otherEmail);await action('Войти').click();await done(otherAccount);await settle()
++      await toLocal()
++      await choose(email);await passwordFor(account)
++
++      let releasePull
++      pullHold=new Promise(resolve=>{releasePull=resolve})
++      try{
++        const before=marker()
++        const capped=await measure('ar104-held-feed-edit-cap',async()=>{
++          await page.reload()
++          await until(()=>calls.slice(before).some(row=>row.path.endsWith('/pull_e4_account_changes_v2')))
++          const first=await input.elementHandle()
++          assert.equal(await input.isDisabled(),true)
++          await sleep(2200)
++          assert.equal(await input.isDisabled(),true,'online barrier must still be held before 3s')
++          await ready()
++          assert.equal(await first.evaluate(node=>node.isConnected),true)
++          assert.equal(await profile.getAttribute('data-profile-mode'),'offline')
++          releasePull();pullHold=null
++          await done(account)
++          assert.equal(await first.evaluate(node=>node.isConnected),true)
++        },{ui:null,navigation:true})
++        assert.ok(capped.uiMs>=2850&&capped.uiMs<=3400,'held feed: input readiness must follow the 3s cap')
++      }finally{releasePull();pullHold=null}
++
++      await toLocal()
++      statusWaiting=false
++      let releaseStatus
++      heldStatus=new Promise(resolve=>{releaseStatus=resolve})
++      try{
++        await measure('ar104-a-b-a-held-status',async()=>{
++          await choose(email)
++          await until(()=>statusWaiting)
++          await mode('offline')
++          assert.equal(await input.isDisabled(),true)
++          await choose(otherEmail);await passwordFor(otherAccount)
++          await action('Список AR-9 B').waitFor()
++          assert.equal(await action('Список AR-7').count(),0)
++          await choose(email);await passwordFor(account)
++          await action('Список AR-7').waitFor()
++          assert.equal(await action('Список AR-9 B').count(),0)
++          const after=marker()
++          releaseStatus()
++          await settle()
++          await assertOwner(account)
++          assert.equal(await syncMode(),'synced')
++          assert.equal(calls.slice(after).filter(row=>row.path==='/auth/v1/user'||row.path.endsWith('/pull_e4_account_changes_v2')).length,0)
++        },{ui:null})
++      }finally{releaseStatus()}
++      return
++    }

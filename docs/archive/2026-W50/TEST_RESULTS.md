@@ -546,3 +546,67 @@ Exact [17c8e0a](https://github.com/MusicMeasurer/shopping-app/commit/17c8e0aba81
 | deleted active list (startup+write) | 10 | 4 | 2 | — | 788/786/777 |
 
 AR-10.3 accepted automatic scope, not physical or publication. Earlier fixture failures and product input race retained in journal.
+
+
+<a name="ar104-final-20261208"></a>
+
+## 08.12 · AR-10.4 — комплексная автоматическая приёмка
+
+**Статус:** обязательный автоматический объём выполнен. Кандидат 17c8e0aba8142832875581031e9c47d0f6b69ebb, tree 597cd444cea706981f4e87dc5290dee3f0316abb, рабочая feature/e4-accepted-reintegration. База комплекса 3ab3ae430050ad65a2a29509731b0b163de3776c. Штатные HTTPS ls-remote и clone в Work подтвердили SHA. Продуктовое дерево точное, AR-10.4 добавляет доказательства в main/docs.
+
+### Конечная матрица
+
+| Критерий | Доказательства до AR-10.4 и применимость | Оставшийся риск и минимальная проверка | Результат на 17c8e0a |
+|---|---|---|---|
+| 10.1 UI непрерывен при запуске/reconnect; данные доступны отдельно от Auth | AR-10.1 held Pull + held post-Pull Auth, SYNC-RECOVERY; точный CI 17c8e0a повторяет оба | Повторить целевой WebKit с сохранённой копией на финальной сборке. | Пройдено. Held Pull/post-Pull: прежние покупки и тот же DOM-ввод, edit ready до post-Pull Auth, отдельное synced; recovery после временной ошибки и очередь сохранены. |
+| 10.1 Online: applied feed или предельные 3 с; быстрый feed без задержки; offline сразу | AR-10.1 WebKit и SC; локальная готовность менялась вместе с App в AR-10.3 | Контролируемый held feed, виртуальная граница 3 с, быстрый выпуск отдельно; SC cold/offline. | Пройдено. Cold/linked offline без обмена. При удержанном Pull до истечения UI-срока ввод заблокирован, около 3 с доступен при всё ещё offline-mode; при быстром Pull редактирование за 298–327 мс от navigation. 3 с не меняют сетевой допуск. |
+| 10.1 Смена профиля, A→B→A, отзыв/удаление, данные/очередь/контекст; retry только SyncWorkspace | Exact account-email A→local→A, held late checks, revocation, deletion, offline queue и retry. Auth-controller A→B→A proof. | Повторить затронутые fixtures; проверить настоящее A→B→A с сохранёнными копиями и поздним A-status. | Пройдено. Controlled A→B→A 3/3 и A→local→A WebKit. В B нет списка A, после возврата в A нет списка B. Поздний A-status не меняет выбранный UUID и не запускает Auth/Pull. Revocation/deletion/retry — точная account-email suite, targeted offline/late/revoke сохранности видны локально. |
+| 10.2 Явное согласие, отказ/remember/reset, нет пароля; offline/error/context-loss и отсутствие автоматического диалога | AR-10.2 exact WebKit и unit подготовки и привязки, повторены на 17c8e0a. | Перенос в новой UI-связке: точные SC linked history refresh и receipt replay. | Пройдено. Linked consent, remembered skip, reset, offline отмена, recover after temporary Auth failure без авто-диалога; SC при настоящем refresh 20 HTTP без password/logout. |
+| 10.2 Сохранность источника, UUID, replay и отсутствие дублей | Isolated d2a4cae SC-5, AR-10.2 SC linked history. После isolated менялись App и E4-спека. | Зачесть транзакции/сервер, локально повторить настоящий browser-linked переход и потерю ответа на финале. | Пройдено. SC replay 29 HTTP, payload/receipt неизменны, исходные данные до квитанции и ровно две записи истории после; изолированные SC-5 и Hosted подтверждают неизменяемость, транзакции и A/B. |
+| 10.3 Оба размера, видимость при mount/selection/restore; порядок, ручная прокрутка, архив, отмена pending reveal | Exact AR-10.3 E4 54/54, контролируемый SC rail. | Целевой WebKit rail, оба размера; обзор viewport/focus совместно с новым вводом. | Пройдено. Локальные standard/large и cloud rail в обоих размерах. Видимость/порядок, mount/restore, ожидание готовности, отмена колесом, архив и сохранение ручной позиции. |
+| 10.3 Semantic replacement, скрытая карточка, ввод/фокус/вертикаль | Exact E4 cloud fixture, SC-6 viewport/editor и common modal; 17c8e0a reset только при committed ID. | Повторить WebKit barrier/semantic сценарии и три SC прохода с реальной записью в replacement. | Пройдено. Оба размера cloud rail, скрытая карточка и отмена локального удаления из точного persisted SC request. Правильный replacement, немедленный ввод сохраняется; обычный Pull сохраняет текст, фокус и вертикальную позицию, SC-6 отдельно проверяет прокрученный viewport. |
+| Интеграция: конкурентный recovery, checking, late actions, исчезновение старого списка | История 10.1/2/3, exact account-email и 21 SC трасса. | Повторить 7 SC сценариев + 2 transfer, отдельно проверить ready, Auth и synced. | Пройдено. Controlled held feed: старая карточка видна при заблокированном вводе; после актуальной ленты старая карточка исчезает, семантический переход приводит к одному Push только в replacement. 3/3, 10 HTTP. Checking снимается своим owner, бюджеты 7/8/0 восстановлены и стабильны. |
+| CI / Hosted / PostgreSQL | Exact 17c8e0a CI/Hosted; d2a4cae isolated. | Самостоятельная сверка SHA/jobs/steps; новый запуск БД только при изменении затронутой области или новом дефекте. | Пройдено. Exact CI/Hosted на 17c8e0a и scoped reuse isolated d2a4cae; см. jobs/steps. |
+
+### Конкретные прогоны
+
+| Контур и ревизия | Проверенные задания и шаги |
+|---|---|
+| AR-10.1 — 773a9f5 | [CI 47925356625](https://github.com/MusicMeasurer/shopping-app/actions/runs/47925356625) jobs 146999118607 (unit/build step 6/7), 146999117968 (E4 step 7), 146999118685 (email step 7, SC loopback step 8), success. [Hosted 47925356560](https://github.com/MusicMeasurer/shopping-app/actions/runs/47925356560/job/146999117688), guard step 3 и HTTP step 6 success. |
+| AR-10.2 — 004734b | [CI 47941052969](https://github.com/MusicMeasurer/shopping-app/actions/runs/47941052969) jobs 147054357892 (unit/build), 147054358851 (E4 step 7), 147054357848 (email step 7, SC consent step 9), success. [Hosted 47941052879](https://github.com/MusicMeasurer/shopping-app/actions/runs/47941052879/job/147054357921) steps 3/6 success. |
+| Итог — 17c8e0a, точный CI | [47986486428](https://github.com/MusicMeasurer/shopping-app/actions/runs/47986486428), 3/3 success. Unit 679/6 штатных skips и build job 147208079121 steps 6/7. E4 WebKit 54/54 job 147208079664 step 7. Account-email 39/39 и SC loopback 21/21 job 147208079525 steps 7/8. Step 9 (linked transfer) пропущен по маркеру. В AR-10.4 он восполнен локальной точной SC сборкой. |
+| Итог — 17c8e0a, точный Hosted | [47986486420](https://github.com/MusicMeasurer/shopping-app/actions/runs/47986486420/job/147208079625), SC 1/1, guard step 3 и HTTP step 6 success, fixture 67439765-22dc-4db6-a38c-633198f2f15e. Legacy v2 штатно skipped при 065. Это точный SHA, повторного Hosted не требовалось. |
+| Isolated — d2a4cae | [47984977612](https://github.com/MusicMeasurer/shopping-app/actions/runs/47984977612/job/147203108998), success. Steps 34/49 (ownership, replay, deletion fence), 71/73/75 (очередь, завершение, перенос), 76/78 (065 cutover и SC WebKit), 79 (AR-4 политика в изоляции) success. Точный diff до 17c8e0a — только src/App.tsx и tests/e4.spec.ts. Зачтены SQL, transport, IDB, квитанции и транзакционные гарантии; финальный интерфейс подтверждён exact CI/WebKit и новыми локальными проверками. |
+| Локально — 17c8e0a | 679 unit / 6 штатных skips; обычная, email и SC сборки успех. Целевой WebKit 7 E4 + 10 account-email + 2 параметризованных rail. SC loopback 21 + 2 transfer + 6 controlled barriers. [Результаты команд](ar104/local-tests.txt). |
+
+### HTTP и готовность
+
+29 локальных успешных наблюдений на одном SHA. SC, сохранённая сессия/профиль и пустая очередь для cold/linked, без transfer/новых данных кроме специально обозначенных случаев. WebKit 27.2 iPhone 13, 45 мс искусственной задержки ответа, тот же benchmark, что в AR-10.3. Сравнение числа запросов с таблицами AR-10.1/2/3 и baseline AR-9 подтверждает сохранение бюджетов. Полные 252 наблюдения AR-9 не повторялись. Cold UI измеряет доступность ввода от browser navigation (включает загрузку и запуск движка). Linked UI в исходном сценарии измеряет смену mode: cloud означает допуск, offline — доступность сохранённой копии. Для offline или перехода с ошибкой столбец результата относится к достижению проверяемого состояния. Для held feed отсчёт 3 с начинается при инициализации App после bootstrap. Зафиксирован тот же DOM-ввод до/после снятия барьера и до post-Pull Auth. HTTP и WS — реальные соединения с синтетическим loopback-сервером. Сеть iPhone, фактическое время Supabase и живой Realtime в этих таймингах отсутствуют.
+
+| Сценарий | HTTP | GET user | Pull | Snapshot | Refresh | WS upgrade | UI, мс | Результат, мс | Последний HTTP, мс |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Холодный облачный, сохранённая копия | 7 | 3 | 1 | 0 | 0 | 1 | 298/327/303 | 382/417/398 | 462/497/462 |
+| Холодный локальный | 0 | 0 | 0 | 0 | 0 | 0 | 201/94/68 | 230/111/86 | — |
+| Выбор связанного, действующая сессия | 7 | 3 | 1 | 0 | 0 | 1 | 500/446/419 | 553/498/445 | 638/576/518 |
+| Выбор связанного, истёкший токен | 8 | 3 | 1 | 0 | 1 | 1 | 460/434/566 | 463/468/570 | 547/543/652 |
+| Облачный холодный offline | 0 | 0 | 0 | 0 | 0 | 0 | 114/84/135 | 158/114/152 | — |
+| Выбор связанного offline | 0 | 0 | 0 | 0 | 0 | 0 | 412/281/241 | 443/278/245 | — |
+| Удалённый список: запуск + запись в замещающий | 10 | 4 | 2 | 0 | 0 | 2 | — | 968/772/855 | 939/753/830 |
+| Согласие на перенос двух архивов, refresh | 20 | 5 | 1 | 1 | 1 | 2 | 1450 | 1511 | 1627 |
+| Согласие на перенос двух архивов, потеря квитанции | 29 | 6 | 3 | 3 | 0 | 2 | 791 | 1691 | 1792 |
+| Холодный облачный, удержанный Pull | 7 | 3 | 1 | 0 | 0 | 3 | 3075/3071/3061 | 3224/3229/3221 | 3293/3296/3306 |
+| A→B→A, старый status удержан до конечной A | 21 | 8 | 2 | 0 | 0 | 3 | — | 3412/3470/3355 | 2788/2841/2730 |
+
+Cold/linked 7 HTTP: scoped статус удаления, Auth, регистрация, Pull, Auth после подготовки, чтение пустого архива и независимая Auth после архивного ответа. Refresh добавляет один token. Удалённый список: стартовый обмен 7 + Auth/Push/Pull действительной записи в замещающий. Linked transfer: проверка согласованного источника и назначения, Push, актуальные snapshot/лента, отдельные import/read доказательства двух архивов и финальные проверки. При потере ответа записанная операция повторяется с прежним ID и payload. A→B→A: два явных password, два logout, по отдельному допуску и восстановлению двух сохранённых профилей, плюс удержанный первоначальный A-status. Изоляция подтверждена сервером фикстуры и локальным IDB. После выпуска позднего ответа дополнительных Auth/Pull не было. Дополнительные WS upgrades в длительном held feed — попытки reconnect при 503 на синтетическом стенде, не HTTP и не дополнительные Pull.
+
+[29 сырых трасс и воспроизведение](ar104/README.md) · [Активация](ar104/activation.jsonl) · [Transfer refresh](ar104/refresh.jsonl) · [Transfer replay](ar104/replay.jsonl) · [Удержанные ответы](ar104/boundaries.jsonl).
+
+### Регрессии и границы доказательства
+
+- Конкурирующие recovery wake: повторялся installation status для той же активной области; 773a9f5 переиспользует живой scoped probe. Повторный запуск предсказуемого healthy сценария вернул 7/8/0, без лишних повторов.
+- Checking: 257ab21 снимает только собственный завершённый checking после передачи подготовки. WebKit подтвердил unavailable/retry и автоматическое восстановление без повторного consent. 7debeac помечает неподготовленный/неподтверждённый профиль как требующий recovery, даже если предыдущий цикл был healthy.
+- Поздний semantic reset: на cc72aeb подтверждено исчезновение свежего ввода после ack. На 17c8e0a сброс привязан к фактически закоммиченному ID активного списка. Проверено обычным Pull и replacement, в обоих размерах карточек, плюс фактическая запись в replacement 3/3.
+- Дополнительная A/B-фикстура дважды остановилась до барьера при подготовительном входе по кнопке. После выбора A форма оставалась открыта; диагностика не фиксирует запуск credential flow или HTTP. Путь позднего ответа в этих попытках не был выполнен. Для контролируемой проверки использована проверка валидности и штатный DOM requestSubmit, чтобы явно доставить событие форме, без имитации успешной Auth. Получены три законченные A→B→A с явной проверкой позднего ответа. Причина отсутствия submit при координатном клике на уровне WebKit не доказана. Обычные сценарии входа в exact WebKit 39/39. [Диагностика подготовки](ar104/preparation-diagnostic.txt).
+- Принятый кандидат сохранён без новых продуктовых правок. Задержка физического iPhone, физический tap/setup двух аккаунтов и сеть/Realtime устройства остаются за пределами автоматических гарантий. Новые managed SQL/Hosted не запускались: точный Hosted уже успешен, серверная область между isolated и финалом не менялась.
+
+Граница: независимая приёмка результатов в основном чате, затем отдельное решение о публикации AR-10.5 и [iPhone](../../08_IPHONE_ACCEPTANCE.md#ar104-iphone-plan-20261208). Полигон остаётся 3ab3ae4 / 065 / feed v2 / writer v3 / IDB26 / GC disabled. 066, worker, managed schema и production вне выполненных работ.

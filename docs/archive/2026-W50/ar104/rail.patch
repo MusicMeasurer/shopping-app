@@ -1,0 +1,23 @@
+--- a/tests/e4.spec.ts
++++ b/tests/e4.spec.ts
+@@ -1490,0 +1491 @@
++  const cardSize = process.env.AR104_CARD_SIZE === 'large' ? 'large' : 'standard'
+@@ -1502 +1503 @@
+-  const fixture=await page.evaluateHandle(async ({account,ids})=>{
++  const fixture=await page.evaluateHandle(async ({account,ids,cardSize})=>{
+@@ -1510 +1511 @@
+-    localStorage.setItem('shopping-workspace:'+account+':card-size','standard')
++    localStorage.setItem('shopping-workspace:'+account+':card-size',cardSize)
+@@ -1513 +1514 @@
+-  },{account,ids})
++  },{account,ids,cardSize})
+@@ -1514,0 +1516 @@
++  await expect(rail).toHaveClass(new RegExp(cardSize))
+@@ -1552,0 +1555,3 @@
++  await input.fill('Сохранить текущий ввод')
++  await expect(input).toBeFocused()
++  const viewportBefore = await page.evaluate(()=>window.scrollY)
+@@ -1557,0 +1563,3 @@
++  await expect(input).toHaveValue('Сохранить текущий ввод')
++  await expect(input).toBeFocused()
++  expect(await page.evaluate(()=>window.scrollY)).toBe(viewportBefore)

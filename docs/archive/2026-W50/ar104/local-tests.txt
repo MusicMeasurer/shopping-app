@@ -1,0 +1,46 @@
+SHA 17c8e0aba8142832875581031e9c47d0f6b69ebb
+ Test Files  82 passed | 4 skipped (86)
+      Tests  679 passed | 6 skipped (685)
+
+build
+✓ built in 2.19s
+precache  12 entries (1068.17 KiB)
+
+email-build
+✓ built in 1.72s
+precache  12 entries (1070.28 KiB)
+
+sc-build
+✓ built in 1.85s
+precache  12 entries (1070.28 KiB)
+
+account
+  ✓   1 [iphone-webkit] › tests/account-email.spec.ts:199:1 › reopens the signed-in account by its profile row with several empty local profiles (3.6s)
+  ✓   2 [iphone-webkit] › tests/account-email.spec.ts:323:1 › syncs once after reconnect with a verified session after ten quick returns (1.4s)
+  ✓   3 [iphone-webkit] › tests/account-email.spec.ts:398:1 › deletes the cloud workspace after a lost confirmation response and keeps local purchases (1.6s)
+  ✓   4 [iphone-webkit] › tests/account-email.spec.ts:1166:1 › SYNC-RECOVERY retries the saved session and sends its persisted queue after restart (6.9s)
+  ✓   5 [iphone-webkit] › tests/account-email.spec.ts:1241:1 › SYNC-RECOVERY keeps the chosen local profile when cloud verification finishes late (1.3s)
+  ✓   6 [iphone-webkit] › tests/account-email.spec.ts:1700:1 › AR-6 linked activation cannot start Auth after its shared status deadline (1.7s)
+  ✓   7 [iphone-webkit] › tests/account-email.spec.ts:1823:1 › AR-10.1 cold and matching linked activation are editable offline without HTTP (2.2s)
+  ✓   8 [iphone-webkit] › tests/account-email.spec.ts:1857:1 › AR-10.1 cold cached UI remains mounted during applied Pull and independent archive verification (1.6s)
+  ✓   9 [iphone-webkit] › tests/account-email.spec.ts:1897:1 › AR-10.1 cold local activation cancels on local choice and does not revive after A-local-A (2.4s)
+  ✓  10 [iphone-webkit] › tests/account-email.spec.ts:1946:1 › AR-10.2 linked refusal, remembered preference and reset without password or hidden transfer (10.3s)
+  10 passed (34.2s)
+
+rail
+  ✓  1 [iphone-webkit] › tests/e4.spec.ts:238:1 › E4: archive navigation hides the card rail and returns to the main lists (833ms)
+  ✓  2 [iphone-webkit] › tests/e4.spec.ts:269:1 › E4: the large list rail keeps its swipe while a swipe outside opens the archive (610ms)
+  ✓  3 [iphone-webkit] › tests/e4.spec.ts:724:1 › iPhone WebKit: common modal freezes and restores a scrolled workspace across viewport and focus changes (1.6s)
+  ✓  4 [iphone-webkit] › tests/e4.spec.ts:927:1 › E4: the standard rail scrolls and each local profile keeps its own card style (2.5s)
+  ✓  5 [iphone-webkit] › tests/e4.spec.ts:1134:1 › touch and dialog autofocus avoid focus rings while keyboard focus remains visible (1.1s)
+  ✓  6 [iphone-webkit] › tests/e4.spec.ts:1331:1 › SC-6: incoming updates keep the viewport and preserve editor intent without a conflict menu (3.4s)
+  ✓  7 [iphone-webkit] › tests/e4.spec.ts:1490:1 › AR-10.3: restored cloud card, manual rail position across Pull and semantic replacement (1.9s)
+  7 passed (13.2s)
+
+rail-standard
+  ✓  1 [iphone-webkit] › tests/ar104-rail.spec.ts:1490:1 › AR-10.3: restored cloud card, manual rail position across Pull and semantic replacement (2.8s)
+  1 passed (3.8s)
+
+rail-large
+  ✓  1 [iphone-webkit] › tests/ar104-rail.spec.ts:1490:1 › AR-10.3: restored cloud card, manual rail position across Pull and semantic replacement (2.1s)
+  1 passed (3.0s)
