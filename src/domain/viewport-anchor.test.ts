@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { anchorCandidates, anchoredOffset } from './viewport-anchor'
+import { cardRevealOffset, anchorCandidates, anchoredOffset } from './viewport-anchor'
 const row = (id: string, start: number, end = start + 40) => ({ id, start, end })
 describe('stable viewport anchors', () => {
   const rows = [row('a', -60), row('b', -20), row('c', 20), row('d', 60), row('e', 100)]
@@ -21,5 +21,22 @@ describe('stable viewport anchors', () => {
   })
   it('does not anchor off-screen rows', () => {
     expect(anchorCandidates(rows, 200, 300)).toEqual([])
+  })
+})
+
+
+describe('AR-10.3 clipped-card reveal', () => {
+  const view = { left: 10, right: 370 }
+  it('does not reposition a fully visible card or a zero-size layout', () => {
+    expect(cardRevealOffset({left:10,right:170},view,220,900)).toBeUndefined()
+    expect(cardRevealOffset({left:9,right:371},view,220,900)).toBeUndefined()
+    expect(cardRevealOffset({left:30,right:30},view,220,900)).toBeUndefined()
+    expect(cardRevealOffset({left:30,right:180},{left:10,right:10},220,900)).toBeUndefined()
+  })
+  it('reveals either clipped edge with snap padding and clamps both ends', () => {
+    expect(cardRevealOffset({left:250,right:410},view,220,900)).toBe(456)
+    expect(cardRevealOffset({left:-50,right:110},view,220,900)).toBe(156)
+    expect(cardRevealOffset({left:-50,right:110},view,25,900)).toBe(0)
+    expect(cardRevealOffset({left:700,right:860},view,220,650)).toBe(650)
   })
 })

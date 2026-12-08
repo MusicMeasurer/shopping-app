@@ -25,6 +25,7 @@ import { ListHeading } from './ListHeading'
 import { WorkspaceDialog } from './WorkspaceDialog'
 import { scrollWorkspaceTo, workspaceScrollPosition } from './workspace-scroll'
 import { WorkspaceViewport } from './WorkspaceViewport'
+import { cardRevealOffset } from './domain/viewport-anchor'
 import { SyncIndicatorPreview } from './SyncIndicatorPreview'
 import { SyncIndicator, SyncIndicatorIcon, type DisplaySyncIndicatorState } from './SyncIndicator'
 import { SyncWorkspace } from './SyncWorkspace'
@@ -551,6 +552,25 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
   const [renaming, setRenaming] = useState<ListId | null>(null)
   const [renameName, setRenameName] = useState('')
   const listRail = useRef<HTMLElement>(null)
+  // One intent per actual selected ID, not per render, feed or card layout.
+  const selectionReveal = useRef({ id: active, pending: true })
+  const archivedRail = useRef<{ id: ListId; left: number } | null>(null)
+  const railTouch = useRef<{ x:number; y:number } | null>(null)
+  function cancelSelectionReveal() {
+    if (selectionReveal.current.id === latestActive.current)
+      selectionReveal.current.pending = false
+  }
+  function revealClippedCard(rail: HTMLElement, id: ListId) {
+    const card = Array.from(rail.querySelectorAll<HTMLElement>('[data-list-id]'))
+      .find(node => node.dataset.listId === id)
+    if (!card || !rail.clientWidth || !card.getClientRects().length) return false
+    const rect = card.getBoundingClientRect()
+    const left = rail.getBoundingClientRect().left + rail.clientLeft
+    const target = cardRevealOffset(rect, {left,right:left + rail.clientWidth},
+      rail.scrollLeft, rail.scrollWidth - rail.clientWidth)
+    if (target !== undefined) rail.scrollTo({left:target,behavior:'instant'})
+    return true
+  }
   const [revealCard, setRevealCard] = useState<{ id: ListId; previousLeft?: number } | null>(null)
   const movingCard = useRef(false)
   const [renameReveal, setRenameReveal] = useState<{ id: ListId; selectionRevision: number }>()
@@ -563,16 +583,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
     // Wait for that layout, then repair only an actually clipped active card.
     const frame = requestAnimationFrame(() => {
       if (latestActive.current === target.id && explicitSelection.current.revision === target.selectionRevision) {
-        const card = Array.from(rail.querySelectorAll<HTMLElement>('[data-list-id]'))
-          .find(node => node.dataset.listId === target.id)
-        if (card) {
-          const rect = card.getBoundingClientRect()
-          const viewport = rail.getBoundingClientRect()
-          const left = viewport.left + rail.clientLeft
-          const right = left + rail.clientWidth
-          if (rect.left < left - 1 || rect.right > right + 1)
-            rail.scrollTo({ left: rail.scrollLeft + rect.left - left - 4, behavior: 'instant' })
-        }
+        revealClippedCard(rail, target.id)
       }
       setRenameReveal(undefined)
     })
@@ -581,6 +592,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
   useLayoutEffect(() => {
     const rail = listRail.current
     if (!revealCard || !rail) return
+    if (revealCard.id !== latestActive.current) { setRevealCard(null); return }
     const tile = Array.from(rail.querySelectorAll<HTMLElement>('[data-list-id]'))
       .find(element => element.dataset.listId === revealCard.id)
     if (!tile) return
@@ -689,19 +701,16 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
         else await storage.saveList(list)
         setLocalLists(previous => previous ? [...previous, list] : [list])
         selectExplicitList(list.id)
-        setRevealCard({ id: list.id })
       } else if (localCopy || cloudListSymbolsEnabled() || storage.scOrdinary) {
         const id = crypto.randomUUID()
         await storage.saveAccountDraftList(accountId, { id, ...defaults, createdAt: Date.now() })
         setDrafts(await storage.readAccountDraftLists(accountId))
         selectExplicitList(id)
-        setRevealCard({ id })
         refreshDrafts()
       } else {
         const id = await onCreateCloudList?.(defaults.name, defaults.kind, defaults.symbol)
         if (!id) return
         selectExplicitList(id)
-        setRevealCard({ id })
       }
       setName(''); setItemNotice(''); setItemInputError('')
       setMenuTarget(null)
@@ -763,6 +772,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
   }
   function openArchive() {
     setMenuTarget(null)
+    if (listRail.current) archivedRail.current = {id:active,left:listRail.current.scrollLeft}
     setShowArchive(true)
     onOpenCloudArchive?.()
   }
@@ -1191,7 +1201,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
       const listId=item?.listId??actionId.slice('open-list:'.length)
       if(!visibleLists.some(value=>value.id===listId)) throw new Error('List no longer visible')
       if(active!==listId) {setName('');setItemNotice('');setItemInputError('')}
-      setShowArchive(false);selectExplicitList(listId);setMenuTarget(null);setSyncEntry(undefined);setRevealCard({id:listId})
+      setShowArchive(false);selectExplicitList(listId);setMenuTarget(null);setSyncEntry(undefined)
       if(item) setSyncNavigationTarget({listId,itemId:item.id})
       return
     }
@@ -1506,6 +1516,28 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
     scrollWorkspaceTo(target.x, target.y)
     if (listRail.current) listRail.current.scrollLeft = target.rail
   }, [semanticNavigation, semanticPending, semanticPresented, active, shopping.loading])
+  // Run after semantic viewport restoration. An actual change supersedes
+  // an older pending intent; ordinary Pull and manual scrolling do not.
+  useLayoutEffect(() => {
+    const intent = selectionReveal.current
+    if (intent.id !== active) selectionReveal.current = {id:active,pending:true}
+    const current = selectionReveal.current
+    const rail = listRail.current
+    if (showArchive || !rail) return
+    if (activationLocked || (accountId === null && localLists === null) ||
+        (semanticEnabled && (!semanticLoaded || semanticPending || semanticPresented || semanticNavigation)) ||
+        pendingViewport.current) return
+    const previousRail = archivedRail.current
+    archivedRail.current = null
+    if (!current.pending) {
+      if (previousRail?.id === active) rail.scrollTo({left:previousRail.left,behavior:'instant'})
+      return
+    }
+    // A hidden pending card is not a request to change the selected list.
+    if (activeHiddenByIntent) { current.pending = false; return }
+    if (!activeVisible || revealCard || renameReveal || movingCard.current) return
+    if (revealClippedCard(rail, active)) current.pending = false
+  })
   const editingItem = recoveredEditor ? undefined : rows.find(item => item.id === editingId)
   const deletionItems = deleteListId ? itemsForList(visibleItems, deleteListId) : []
   const hasMarkedItems = deletionItems.some(item => item.purchased)
@@ -1699,7 +1731,19 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
       </div>
     </WorkspaceDialog>}
     {(accountId === null || cloudArchive) && <div className="section-switch" aria-label="Разделы приложения"><button type="button" aria-label="Основные списки" aria-current={!showArchive ? 'page' : undefined} className={!showArchive ? 'current' : ''} onClick={() => setShowArchive(false)}>●</button><button type="button" aria-label={`Архив, ${accountId === null ? archives.length : (cloudArchiveCount ?? 0)} завершённых списков`} aria-current={showArchive ? 'page' : undefined} className={showArchive ? 'current' : ''} onClick={openArchive}>●</button></div>}
-    {!showArchive && <nav ref={listRail} className={`lists-grid ${cardSize} list-rail`} aria-label="Списки покупок">
+    {!showArchive && <nav ref={listRail} className={`lists-grid ${cardSize} list-rail`} aria-label="Списки покупок"
+      onTouchStart={event => {
+        railTouch.current = event.touches.length === 1 ? {x:event.touches[0].clientX,y:event.touches[0].clientY} : null
+      }}
+      onTouchMove={event => {
+        const start = railTouch.current
+        if (!start || event.touches.length !== 1) return
+        const dx = Math.abs(event.touches[0].clientX-start.x), dy = Math.abs(event.touches[0].clientY-start.y)
+        if (dx > 4 && dx > dy) cancelSelectionReveal()
+      }}
+      onWheel={event => { if (Math.abs(event.deltaX)>0 || (event.shiftKey && Math.abs(event.deltaY)>0)) cancelSelectionReveal() }}
+      onPointerDown={event => { if (event.target === event.currentTarget) cancelSelectionReveal() }}
+      onKeyDown={event => { if (['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) cancelSelectionReveal() }}>
       {visibleLists.map((row, index) => {
         const { indicator, state, action } = listIndicator(row)
         const conflict = itemConflicts.find(value => value.localListId === row.id)

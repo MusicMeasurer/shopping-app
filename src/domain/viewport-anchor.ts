@@ -23,3 +23,14 @@ export function anchoredOffset(candidates: readonly AxisAnchor[], current: reado
   const target = anchor ? offset + byId.get(anchor.id)!.start - anchor.start : previousOffset
   return Math.min(Math.max(0, maximum), Math.max(0, target))
 }
+
+
+/** Reveal a clipped card without changing the order, vertical scroll or focus.
+ * Start-align within the existing snap padding, rather than scrolling a
+ * fully visible card (which would disturb a manually positioned rail). */
+export function cardRevealOffset(card: { left: number; right: number }, viewport: { left: number; right: number },
+  offset: number, maximum: number, padding = 4): number | undefined {
+  if (viewport.right <= viewport.left || card.right <= card.left) return undefined
+  if (card.left >= viewport.left - 1 && card.right <= viewport.right + 1) return undefined
+  return Math.min(Math.max(0, maximum), Math.max(0, offset + card.left - viewport.left - padding))
+}

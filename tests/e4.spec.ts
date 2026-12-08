@@ -3,6 +3,47 @@ import { checkStandardCardLabels } from './card-label-layout'
 import { test, expect } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { buildRecoveryHarness } from './support/recovery-harness'
+
+async function activeCardFullyVisible(rail: import('@playwright/test').Locator) {
+  return rail.evaluate(element => {
+    const selected = element.querySelector('.list-tile:has(.list-select[aria-pressed="true"])')
+    if (!selected) return false
+    const card=selected.getBoundingClientRect(), left=element.getBoundingClientRect().left+element.clientLeft
+    return card.width>0 && card.left>=left-1 && card.right<=left+element.clientWidth+1
+  })
+}
+async function checkRestoredRail(page: import('@playwright/test').Page, rail: import('@playwright/test').Locator, order: string[]) {
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
+  await expect.poll(()=>rail.locator('.list-select').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('title')))).toEqual(order)
+  // Move away from the restored last active card. Neither a repeat render nor
+  // archive round-trip without selection change may reveal it again.
+  await rail.evaluate(node=>node.scrollTo({left:0,behavior:'instant'}))
+  await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
+  await page.getByLabel('Что нужно купить?',{exact:false}).fill('Проверка положения ленты')
+  await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
+  await page.getByRole('button',{name:/^Архив,/}).click()
+  await expect(rail).toHaveCount(0)
+  await page.getByRole('button',{name:'Основные списки'}).click()
+  await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
+  // Use an actual pointer at the visible part of a clipped card. Locator.click
+  // auto-scrolls the element into view and cannot prove our reveal behavior.
+  const clipped = await rail.evaluate(element=>{
+    const bounds=element.getBoundingClientRect(), left=bounds.left+element.clientLeft,right=left+element.clientWidth
+    const tile=Array.from(element.querySelectorAll<HTMLElement>('.list-tile')).find(node=>{
+      const r=node.getBoundingClientRect();return r.left<right-8&&r.right>right+2&&r.left>=left-1
+    })
+    if(!tile)return null
+    const button=tile.querySelector('button.list-select')!, rect=button.getBoundingClientRect()
+    return {name:button.getAttribute('title'),x:(Math.max(rect.left,left)+Math.min(rect.right,right))/2,y:rect.top+rect.height*0.55}
+  })
+  if(!clipped)throw new Error('Expected partially visible card')
+  await page.mouse.click(clipped.x,clipped.y)
+  await expect(rail.getByRole('button',{name:clipped.name!,exact:true})).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
+  await expect.poll(()=>rail.locator('.list-select').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('title')))).toEqual(order)
+}
 test('SC-1: completion archives edited quantities and retains the list', async ({ page }) => {
   await page.goto('/shopping-app/')
   await createNamedList(page, 'Для поездки')
@@ -280,8 +321,12 @@ test('E4: large cards scroll beyond four lists, reveal new cards and move the se
   await page.reload()
   await expect(cards.nth(4)).toHaveText(/Праздник/)
   await expect(last).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
   await rail.getByRole('button', { name: 'Переместить список вправо' }).click()
   await expect(cards.nth(5)).toHaveText(/Праздник/)
+  await page.reload()
+  await expect(last).toHaveAttribute('aria-pressed','true')
+  await checkRestoredRail(page,rail,order)
 })
 
 test('E4: card and content sizing are independent', async ({ page }) => {
@@ -901,7 +946,8 @@ test('E4: the standard rail scrolls and each local profile keeps its own card st
   await profileMenu.click()
   await page.getByRole('group', { name: 'Локальные профили' }).getByRole('button', { name: /Мои покупки/ }).first().click()
   await expect(rail).toHaveClass(/standard.*list-rail/)
-  await expect(rail.getByRole('button', { name: 'Пятая карточка', exact: true })).toBeVisible()
+  await expect(rail.getByRole('button', { name: 'Пятая карточка', exact: true })).toHaveAttribute('aria-pressed','true')
+  await checkRestoredRail(page,rail,order)
 })
 
 test('SC-1: local lists remain independent and have no merge command', async ({ page }) => {
