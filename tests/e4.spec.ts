@@ -1504,24 +1504,41 @@ test('AR-10.3: restored cloud card, manual rail position across Pull and semanti
     const pull=()=>h.pullSemanticAccountFeed(h.makeRecoverySqlClient(),db,account,()=>true,undefined,true)
     await pull()
     const maps=await db.readLocalListMappings(account)
-    const local=maps.find(row=>row.remoteListId===ids[5])!.localListId
-    localStorage.setItem('shopping-workspace:'+account+':list',local)
+    const localIds=ids.map(id=>maps.find(row=>row.remoteListId===id)!.localListId)
+    localStorage.setItem('shopping-workspace:'+account+':list',localIds[5])
+    localStorage.setItem('shopping-workspace:'+account+':list-preferences',JSON.stringify({order:localIds,sorts:{}}))
     localStorage.setItem('shopping-workspace:'+account+':card-size','standard')
-    const workspace=await h.mountFeatureListApp(db,account)
-    return {db,pull:async()=>{await pull();workspace.refresh()}}
+    const workspace=await h.mountFeatureListApp(db,account,true)
+    return {db,localIds,setLocked:workspace.setLocked,refresh:workspace.refresh,pull:async()=>{await pull();workspace.refresh()}}
   },{account,ids})
   const rail=page.getByRole('navigation',{name:'Списки покупок'})
   const selected=rail.getByRole('button',{name:'Облачная карточка 6',exact:true})
   const fallback=rail.getByRole('button',{name:'Облачная карточка 5',exact:true})
   const order=async()=>rail.locator('.list-select').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('title')))
+  const input=page.getByLabel('Что нужно купить?',{exact:false})
   await expect(selected).toHaveAttribute('aria-pressed','true')
+  await expect(input).toBeDisabled()
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
+  await fixture.evaluate(f=>f.setLocked(false))
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
   expect(await order()).toEqual(lists.map(row=>row.name))
+  // While a new selection waits for readiness, a horizontal gesture takes
+  // precedence; unlocking must not drag the user's rail back.
+  await fixture.evaluate(f=>f.setLocked(true))
+  await expect(input).toBeDisabled()
   await fallback.evaluate((node:HTMLButtonElement)=>node.click())
   await expect(fallback).toHaveAttribute('aria-pressed','true')
+  await rail.evaluate(node=>{
+    node.dispatchEvent(new WheelEvent('wheel',{deltaX:-100,bubbles:true}))
+    node.scrollTo({left:0,behavior:'instant'})
+  })
+  await fixture.evaluate(f=>f.setLocked(false))
+  await expect(input).toBeEnabled()
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
   await expect.poll(()=>fixture.evaluate((f,a)=>f.db.readAccountSemanticState(a),account)).toMatchObject({context:{listId:ids[4]}})
   await selected.evaluate((node:HTMLButtonElement)=>node.click())
   await expect(selected).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
   await expect.poll(()=>fixture.evaluate((f,a)=>f.db.readAccountSemanticState(a),account)).toMatchObject({context:{listId:ids[5]},activity:[ids[5],ids[4]]})
   await rail.evaluate(node=>node.scrollTo({left:0,behavior:'instant'}))
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
@@ -1542,6 +1559,24 @@ test('AR-10.3: restored cloud card, manual rail position across Pull and semanti
   await notice.getByRole('button',{name:'Понятно',exact:true}).click()
   await expect(fallback).toHaveAttribute('aria-pressed','true')
   await expect.poll(()=>activeCardFullyVisible(rail)).toBe(true)
+  expect(await order()).toEqual(lists.slice(0,5).map(row=>row.name))
+  // A queued local deletion hides the selected card without replacing its
+  // active ID. Cancelling restores that card, not a new selection/reveal.
+  await rail.evaluate(node=>node.scrollTo({left:0,behavior:'instant'}))
+  const request=await fixture.evaluate(async (f,{account,id,operationId})=>{
+    const request={accountId:account,localListId:f.localIds[4],remoteListId:id,
+      operationId,mode:'delete_list' as const,name:'Облачная карточка 5',confirmedMarked:false,createdAt:Date.now()}
+    await f.db.queueScComposition(request,true)
+    f.refresh()
+    return request
+  },{account,id:ids[4],operationId:randomUUID()})
+  await expect(fallback).toHaveCount(0)
+  await expect(page.getByText('Список скрыт до подтверждения операции.',{exact:false})).toBeVisible()
+  expect(await page.evaluate(a=>localStorage.getItem('shopping-workspace:'+a+':list'),account)).toBe(request.localListId)
+  await fixture.evaluate(async(f,r)=>{if(!await f.db.cancelUnsentAccountCompletion(r))throw Error('Cancellation failed');f.refresh()},request)
+  await expect(fallback).toHaveAttribute('aria-pressed','true')
+  await expect.poll(()=>rail.evaluate(node=>node.scrollLeft)).toBeLessThan(2)
+  await expect.poll(()=>activeCardFullyVisible(rail)).toBe(false)
   expect(await order()).toEqual(lists.slice(0,5).map(row=>row.name))
   await fixture.evaluate(f=>f.db.close())
 })

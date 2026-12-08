@@ -1524,7 +1524,7 @@ function ShoppingWorkspace({ storage, accountId, cloudStatus, activationLocked =
     const current = selectionReveal.current
     const rail = listRail.current
     if (showArchive || !rail) return
-    if (activationLocked || (accountId === null && localLists === null) ||
+    if (activationLocked || (accountId === null ? localLists === null : !syncView.inventoryReady) ||
         (semanticEnabled && (!semanticLoaded || semanticPending || semanticPresented || semanticNavigation)) ||
         pendingViewport.current) return
     const previousRail = archivedRail.current

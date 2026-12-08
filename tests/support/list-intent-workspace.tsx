@@ -90,22 +90,25 @@ export function mountNameConflictApp(storage:Storage,client:Pick<SupabaseClient,
 
 /** Feature-on production App and IndexedDB with explicit test orchestration.
  * No AuthenticatedApp/network/session mock is represented as Hosted proof. */
-export async function mountFeatureListApp(storage:Storage,accountId:string){
+export async function mountFeatureListApp(storage:Storage,accountId:string,initialActivationLocked=false){
   await storage.migrateLegacyGuestToProfile()
   await storage.markGuestCutoverReady()
   await storage.ensureVerifiedAccountProfile(accountId)
   const container=document.createElement('div')
   document.body.replaceChildren(container)
   let refreshMounted=()=>{}
+  let lockMounted=(_value:boolean)=>{}
   function Harness(){
     const [revision,setRevision]=useState(0)
+    const [activationLocked,setActivationLocked]=useState(initialActivationLocked)
+    useEffect(()=>{lockMounted=setActivationLocked},[])
     const [maps,setMaps]=useState<Awaited<ReturnType<Storage['readLocalListMappings']>>>([])
     const refresh=useCallback(()=>{
       void storage.readLocalListMappings(accountId).then(rows=>{setMaps(rows);setRevision(n=>n+1)})
     },[])
     useEffect(()=>{refreshMounted=refresh;refresh()},[refresh])
     const lists=maps.flatMap(row=>row.metadata?[{id:row.localListId,name:row.metadata.name,kind:row.metadata.kind,symbol:row.metadata.symbol}]:[])
-    return <App storage={storage} accountId={accountId} accountCloudLists={lists}
+    return <App storage={storage} accountId={accountId} accountCloudLists={lists} activationLocked={activationLocked}
       cloudBoundLists={Object.fromEntries(maps.map(row=>[row.localListId,row.remoteListId]))}
       refreshRevision={revision} onQueued={refresh}
       onCreateCloudList={async()=>{throw new Error('Legacy create is not allowed in feature-on test')}}
@@ -115,5 +118,5 @@ export async function mountFeatureListApp(storage:Storage,accountId:string){
       }}/>
   }
   createRoot(container).render(<Harness/>)
-  return {refresh:()=>refreshMounted()}
+  return {refresh:()=>refreshMounted(),setLocked:(value:boolean)=>lockMounted(value)}
 }
