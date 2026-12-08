@@ -712,3 +712,10 @@ cc72aeb exact E4 54/54 (полный новый cloud rail scenario including hi
 
 
 08.12 · Exact CI 48006692565: unit 679+6 штатных skips, build, E4 54/54 success; Auth 38/39, отказ account-email:316 — элемент ввода не найден (не disabled); до него linked и aria-expanded=false, panel count=0 подтверждены. Фикстура password-only mockCloud возвращает пустые списки после отказа от переноса, не предоставляет активный список; проверка редактируемости требует populated workspace. SC step9 пропущен вследствие отказа step7. Exact Hosted 48006692571 SC 1/1 success. [54c769f0a9a8293b5d2ff68c52556cfad14c9b39](https://github.com/MusicMeasurer/shopping-app/commit/54c769f0a9a8293b5d2ff68c52556cfad14c9b39) изменяет только тест: проверка closed/0 HTTP/editable online/offline перенесена в уже существующий signed-out fixture с сохранённой покупкой; отдельный password-only тест сохраняет проверку явного открытия и ошибок. Новый exact CI/Hosted запрошены; не считать исправление принятым до результата. Полигон прежний.
+
+
+<a name="ar105-menu-fix-accepted-20261208"></a>
+
+### 08.12 · AR-10.5 — исправление меню принято автоматически
+
+Exact HEAD `54c769f0a9a8293b5d2ff68c52556cfad14c9b39`. [CI 48007216794](https://github.com/MusicMeasurer/shopping-app/actions/runs/48007216794) 3/3: unit 679+6 skips/build, E4 54/54, Auth 39/39; account-email job 147276226879 steps 7/9 success. Исправленная проверка populated linked copy online/offline, closed, editable, 0 HTTP и явный вход прошли. SC loopback 23/23: cold/linked 7 HTTP (3 Auth/1 Pull), refresh 8, local/offline 0, replacement 10 — по 3; transfer refresh 20/replay 29. [Hosted 48007216742](https://github.com/MusicMeasurer/shopping-app/actions/runs/48007216742/job/147276227980) exact SC 1/1, guard/HTTP steps 3/6 success. SQL/storage неизменны, прежнее isolated доказательство сохраняется; локальный прогон недоступен. Полигон 17c8e0a; отдельное разрешение на публикацию, затем только физический повтор меню. 4/4 прежних сценария приняты. Production/066/worker неизменны.
