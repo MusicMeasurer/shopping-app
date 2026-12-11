@@ -2,7 +2,7 @@
 
 Значимые решения, результаты и открытые вопросы. [Текущее состояние](START_HERE.md) · [Недельный архив](archive/INDEX.md) · [Инструкция 6](04_WORK_INSTRUCTIONS.md#инструкция-6--ведение-и-архивация-журнала).
 
-[Новый план: аудит → релиз](archive/2026-W50/DEVELOPMENT-02.md#release-sequence-20261209). AR-10 принят; 54c769f.
+[Аудит → релиз](archive/2026-W50/DEVELOPMENT-02.md#release-sequence-20261209). AR-10 принят; 54c769f. [E8](01_REQUIREMENTS.md#e8).
 
 ## 07.12 · AR-9
 
